@@ -270,6 +270,18 @@ impl ShimMock {
                         "HTTP/1.1 {status} {reason}\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}",
                         body.len()
                     );
+                } else if path.ends_with("/chat/completions") {
+                    // Shim-mode routing probe: a minimal streamed completion.
+                    let sse = concat!(
+                        "data: {\"id\":\"ray-l7-shim\",\"model\":\"shim\",",
+                        "\"choices\":[{\"index\":0,\"delta\":{\"content\":\"ray-l7 shim ok\"},",
+                        "\"finish_reason\":null}]}\n\ndata: [DONE]\n\n"
+                    );
+                    let _ = write!(
+                        sock,
+                        "HTTP/1.1 200 OK\r\ncontent-type: text/event-stream\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{sse}",
+                        sse.len()
+                    );
                 } else {
                     let _ = write!(
                         sock,
@@ -496,6 +508,22 @@ fn native_config(shim_url: &str) -> String {
             "base_url": format!("{shim_url}/v1"),
             "fallback_model": "ray-l7-solo",
             "local_models": [],
+        },
+        "bonsai": { "enabled": false, "fork_path": "/nonexistent/ray-l7-no-bonsai" },
+        "review": {},
+    }))
+    .unwrap()
+}
+
+/// Shim-mode config (the default): every local route must dial the shim.
+fn shim_config(shim_url: &str, fallback: &str) -> String {
+    serde_yaml::to_string(&json!({
+        "manifest": { "enabled": false, "base_url": "http://127.0.0.1:1/cloud/v1" },
+        "swap": {
+            "mode": "shim",
+            "base_url": format!("{shim_url}/v1"),
+            "fallback_model": fallback,
+            "local_models": [fallback],
         },
         "bonsai": { "enabled": false, "fork_path": "/nonexistent/ray-l7-no-bonsai" },
         "review": {},
@@ -851,6 +879,51 @@ async fn l7_groups_gate_native() {
             "group member got an endpoint: {row}"
         );
     }
+}
+
+/// L7 §mode pinning (shim side): a catalogued alias whose entry belongs to an
+/// undecided group must still be served BY THE SHIM in shim mode. The native
+/// supervisor is not authoritative there, so `ensure` must never be consulted —
+/// the pre-fix behavior was `blocked:groups-pending` on every `local` route once
+/// the shim-side prune left the catalog stale.
+#[tokio::test]
+async fn l7_shim_mode_serves_catalog_alias_without_the_supervisor() {
+    let _guard = gate().await;
+    let env = TestEnv::new("shimroute");
+    let mock = ShimMock::default();
+    let mut d = Daemon::start(&env, &shim_config(&mock.url, "ray-l7-ga"));
+    d.ready().await;
+
+    let mut entry = fake_entry("ray-l7-ga", &[]);
+    entry["groups"] = json!(["ray-l7-pair"]);
+    add_entry(&d, entry).await;
+
+    let resp = http()
+        .post(format!("{}/v1/chat/completions", d.url))
+        .json(&json!({
+            "model": "ray-l7-ga",
+            "messages": [{"role": "user", "content": "ray-l7 shim route"}],
+            "stream": true,
+        }))
+        .send()
+        .await
+        .expect("chat request");
+    let status = resp.status().as_u16();
+    let body = resp.text().await.unwrap_or_default();
+    assert_eq!(
+        status, 200,
+        "shim mode must serve the catalog alias, not refuse it: {body}"
+    );
+    assert!(
+        !body.contains("groups-pending"),
+        "the native group gate must not fire in shim mode: {body}"
+    );
+    assert!(
+        mock.take_hits()
+            .iter()
+            .any(|path| path.ends_with("/chat/completions")),
+        "shim mode must dial the llama-swap shim"
+    );
 }
 
 // ── Mode pinning ────────────────────────────────────────────────────────────

@@ -1376,7 +1376,12 @@ impl Router {
         // v2 L4: catalogued models resolve through the swap supervisor's
         // `ensure` (Residency-first attach / budget-admitted spawn / queue).
         // Catalogued models only — every v1 selector/key keeps the old path.
-        if let Some(swap) = &self.swap {
+        // L7: the supervisor is authoritative ONLY in native mode. In shim
+        // mode the shim owns every local model, so a catalog-resolved alias
+        // must never enter `ensure`: that would spawn a second engine for a
+        // shim-served model (double budget use / per-GGUF flock collision) and
+        // dies with `blocked:groups-pending` for imported group members.
+        if let Some(swap) = self.swap.as_ref().filter(|_| self.swap_mode.is_native()) {
             if let Some(resolved) = swap.catalog().resolve_alias(&requested) {
                 use crate::residency::ResidentSource;
                 // The in-flight row makes a routed queue/load wait abortable.
@@ -1885,6 +1890,7 @@ impl Router {
             crate::provider::ProviderError {
                 message: format!("provider `{}`: {error}", record.id),
                 is_backend_fault: false,
+                status: None,
             }
         })?;
         let mut request = request.clone();

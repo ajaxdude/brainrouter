@@ -1,10 +1,12 @@
 //! `review.fallback_selector` — infra reviewer failover.
 //!
-//! Contract (config.rs `ReviewConfig::fallback_selector`): when the primary
-//! reviewer backend fails, the review retries ONCE on the configured cloud
-//! selector; a second failure escalates; a healthy primary never dials the
-//! fallback; a local review never migrates. Driven through the real
-//! ReviewService → review_loop → Router path against synthetic providers.
+//! Contract (config.rs `ReviewConfig::fallback_selector`): the reviewer primary
+//! is Synthetic; the DeepInfra hop is licensed ONLY when that primary fails
+//! because it is out of credit/quota. The review then retries ONCE on the
+//! configured cloud selector; a second failure escalates; a healthy primary
+//! never dials the fallback; a non-credit failure (unreachable, 5xx) escalates
+//! without switching vendors; a local review never migrates. Driven through the
+//! real ReviewService → review_loop → Router path against synthetic providers.
 
 use brainrouter::{
     classifier::Classifier,
@@ -76,6 +78,12 @@ impl MockFleet {
                                     ));
                                     let (status, text) = if path.contains("/down") {
                                         (503, "{}".to_string())
+                                    } else if path.contains("/credit") {
+                                        (
+                                            402,
+                                            r#"{"error":{"message":"insufficient credit"}}"#
+                                                .to_string(),
+                                        )
                                     } else {
                                         (200, approved_sse(&body["model"]))
                                     };
@@ -131,6 +139,7 @@ fn fleet(url: &str) -> Arc<ProviderStore> {
     Arc::new(ProviderStore::in_memory_with(vec![
         record("syn", format!("{url}/syn/v1")),
         record("down", format!("{url}/down/v1")),
+        record("credit", format!("{url}/credit/v1")),
         record("deep", format!("{url}/deep/v1")),
     ]))
 }
@@ -267,11 +276,11 @@ fn config_with_fallback(fallback: Option<&str>) -> ReviewConfig {
 }
 
 #[tokio::test]
-async fn dead_primary_retries_once_on_the_fallback_selector() {
+async fn credit_exhausted_primary_retries_once_on_the_fallback_selector() {
     let fleet = MockFleet::start().await;
     let (result, sessions) = run_review(
         &fleet.url,
-        "cloud/down/dead-reviewer",
+        "cloud/credit/dead-reviewer",
         config_with_fallback(Some("cloud/deep/model-b")),
         false,
     )
@@ -286,7 +295,7 @@ async fn dead_primary_retries_once_on_the_fallback_selector() {
         fleet.calls(),
         vec![
             (
-                "/down/v1/chat/completions".to_string(),
+                "/credit/v1/chat/completions".to_string(),
                 "dead-reviewer".into()
             ),
             ("/deep/v1/chat/completions".to_string(), "model-b".into()),
@@ -339,8 +348,8 @@ async fn double_failure_escalates_naming_both_backends() {
     let fleet = MockFleet::start().await;
     let (result, sessions) = run_review(
         &fleet.url,
-        "cloud/down/dead-reviewer",
-        config_with_fallback(Some("cloud/down/model-b")),
+        "cloud/credit/dead-reviewer",
+        config_with_fallback(Some("cloud/credit/model-b")),
         true,
     )
     .await;
@@ -355,7 +364,7 @@ async fn double_failure_escalates_naming_both_backends() {
     );
     let feedback = session.llm_feedback.unwrap_or_default();
     assert!(
-        feedback.contains("fallback `cloud/down/model-b` failed too"),
+        feedback.contains("fallback `cloud/credit/model-b` failed too"),
         "escalation must report the fallback attempt: {feedback}"
     );
     assert_eq!(
@@ -366,6 +375,35 @@ async fn double_failure_escalates_naming_both_backends() {
             .count(),
         2,
         "one primary + one fallback attempt, then stop"
+    );
+}
+
+#[tokio::test]
+async fn non_credit_primary_failure_escalates_without_switching_vendors() {
+    let fleet = MockFleet::start().await;
+    let (result, sessions) = run_review(
+        &fleet.url,
+        "cloud/down/dead-reviewer",
+        config_with_fallback(Some("cloud/deep/model-b")),
+        true,
+    )
+    .await;
+    let session = sessions.get_session(&result.session_id).unwrap();
+    assert_eq!(
+        session
+            .escalation_reason
+            .map(|r| format!("{r:?}"))
+            .as_deref(),
+        Some("LlmError"),
+        "an unreachable primary is an outage, not a credit hop"
+    );
+    assert_eq!(
+        fleet.calls(),
+        vec![(
+            "/down/v1/chat/completions".to_string(),
+            "dead-reviewer".into()
+        )],
+        "no fallback dial unless the primary is out of credit"
     );
 }
 

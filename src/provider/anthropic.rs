@@ -110,10 +110,12 @@ impl AnthropicProvider {
                     RESPONSE_HEADER_TIMEOUT.as_secs()
                 ),
                 is_backend_fault: true,
+                status: None,
             })?
             .map_err(|e| ProviderError {
                 message: format!("Failed to connect to {}: {}", self.name, e),
                 is_backend_fault: true,
+                status: None,
             })?;
 
         let status = response.status();
@@ -130,6 +132,7 @@ impl AnthropicProvider {
                     self.name, status, error_body
                 ),
                 is_backend_fault,
+                status: Some(status.as_u16()),
             });
         }
 

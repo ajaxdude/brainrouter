@@ -4,6 +4,51 @@ All notable changes to brainrouter are documented here. Phase tags and per-leg
 revert contract per `docs/design/v2-streamlining.md` ("Rollout, migration, and
 rollback").
 
+## Unreleased — routing fixes (2026-11-05)
+
+### Fixed
+
+- **Shim mode no longer consults the native swap supervisor.**
+  `Router::try_local_once` entered `swap.ensure()` for any request whose id
+  resolved in the swap catalog, regardless of `swap.mode`. With the shim mode
+  default that spawned a second engine for a shim-served model, and once the
+  catalog drifted past the shim's inventory it failed every `local` route with
+  `blocked:groups-pending` (`dirk-qwen3.8-27b-q4-subs belongs to dirk-dual`).
+  The catalog/native path is now gated on `swap_mode.is_native()`; shim mode
+  always dials the shim. Regression test:
+  `l7_shim_mode_serves_catalog_alias_without_the_supervisor`.
+- **Bare `cloud` no longer sends the literal `auto` to a gateway.**
+  `auto: true` on a Manifest-kind provider means "this deployment understands
+  the v1 wire value `auto`". The Synthetic gateway was registered with that
+  flag, rejected `auto`, and every `cloud`/reviewer request was pushed onto the
+  fallback vendor. The gateway is now registered `auto: false` with its model
+  declared, so a bare `cloud` resolves through the cloud pool to a real model
+  id. Real Manifest deployments keep their `auto` passthrough unchanged. See
+  PRD "provider registry" for the rule.
+
+### Changed
+
+- **Reviewer failover is credit-only, decided on typed status.**
+  `ProviderError` now carries the HTTP `status`, and `review.fallback_selector`
+  (DeepInfra) is dialed only when the primary review call fails with a
+  credit/quota signal: 402 always; 429 or any other status only with an explicit
+  insufficiency marker. A bare 429 (throttle), an outage, a 5xx, or an auth
+  error escalates as an LLM error instead of silently moving reviews off
+  Synthetic.
+  Tests: `credit_exhausted_primary_retries_once_on_the_fallback_selector`,
+  `non_credit_primary_failure_escalates_without_switching_vendors`.
+
+### Configuration
+
+- `swap.fallback_model` / `local_models` / `subs_model` pin to `lfm3-1.7b` —
+  the only engine left in `~/.config/llama-swap/config.yaml` after the Dirk
+  Qwen3.8 prune (2026-10-04, weights no longer on disk). `swap.nudge` is
+  disabled until a nudge-capable engine returns; it previously seeded every
+  auto chain with an unserved model.
+- The Synthetic gateway is registered with its model
+  (`hf:deepseek-ai/DeepSeek-V4.1-Flash-1017`) and the `review` card is pinned to
+  `cloud/hf:deepseek-ai/DeepSeek-V4.1-Flash-1017`.
+
 ## v2 L7: llama-swap absorbed — the flip (branch `v2-p3-roles`, pre-merge)
 
 The local serving layer gains a mode switch and the whole `:8081` surface is

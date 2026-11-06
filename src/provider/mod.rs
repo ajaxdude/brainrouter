@@ -25,6 +25,11 @@ pub struct ProviderError {
     /// *request* (wrong message order, invalid JSON, oversized prompt) — these
     /// mean the backend is healthy and should not trip the circuit breaker.
     pub is_backend_fault: bool,
+    /// HTTP status when the failure came from a non-success response. `None`
+    /// for transport/timeout failures. Callers that make routing decisions
+    /// (review failover) read this instead of re-parsing the message, so a
+    /// provider that words its error differently cannot change the policy.
+    pub status: Option<u16>,
 }
 
 impl std::fmt::Display for ProviderError {
