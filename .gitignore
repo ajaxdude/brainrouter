@@ -26,6 +26,7 @@ brainrouter-headless.yaml*
 # v2 credential store replaced (e.g. the bridge's Discord token). Untracked,
 # but a stray `git add -A` must not be able to pick them up.
 brainrouter.yaml.*
+!brainrouter.yaml.example
 
 # Build output of the standalone bridge workspace.
 plugins/bridge-dist/

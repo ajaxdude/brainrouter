@@ -524,14 +524,12 @@ async fn call_llm_for_review(
 }
 
 /// Standing markers of an exhausted balance/quota (vendor wording varies).
-const QUOTA_MARKERS: [&str; 9] = [
+const QUOTA_MARKERS: [&str; 7] = [
     "insufficient credit",
     "insufficient_quota",
     "out of credit",
     "no credits",
     "credits exhausted",
-    "credit balance",
-    "payment required",
     "quota exceeded",
     "exceeded your quota",
 ];
@@ -547,23 +545,25 @@ fn has_quota_marker(text: &str) -> bool {
 /// 429) surfaces as-is: hopping providers on those would hide a broken primary
 /// and silently move reviews off Synthetic.
 ///
-/// The HTTP status is read from the typed provider error, not re-parsed from the
-/// message, so a vendor that rewords its body cannot change the policy.
+/// The HTTP status is read from the typed provider error so a vendor that
+/// rewords its body cannot change the policy. An error chain that lost the type
+/// falls back to best-effort text matching (402 / insufficiency markers).
 fn is_credit_exhaustion(error: &anyhow::Error) -> bool {
     if let Some(http) = error.downcast_ref::<crate::provider::ProviderError>() {
         if let Some(status) = http.status {
             return match status {
                 // 402 Payment Required is an exhausted balance by definition.
                 402 => true,
-                // A bare 429 is a throttle, not an exhausted balance. Only a
-                // quota marker in the body licenses the vendor switch.
-                429 => has_quota_marker(&http.message),
-                // Other statuses: a gateway may still phrase an exhausted
-                // balance as 400/403 with an explicit marker.
+                // A bare 429 is a throttle, not an exhausted balance; 400/403
+                // and friends can still be one with an explicit marker. Only
+                // the marker licenses the vendor switch.
                 _ => has_quota_marker(&http.message),
             };
         }
-        return has_quota_marker(&http.message);
+        // Transport/timeout failures carry no status; keep the same
+        // best-effort reading so both branches reason alike.
+        let text = format!("{http:#}");
+        return text.to_ascii_lowercase().contains("status 402") || has_quota_marker(&text);
     }
     // Fallback for errors that lost their typed form in a context chain.
     let text = format!("{error:#}");
