@@ -7,8 +7,8 @@ build/CI time via `scripts/sync-toolbox-catalog.sh` and
 `src/toolbox_catalog/schema_validate.rs`.
 
 - Upstream repo: https://github.com/kyuz0/ai-toolbox-cockpit
-- Pinned commit: `6959d068c020f3f33bfb8ef743e7ba44a6390dda`
-- Commit date: 2026-09-16 12:18:56 +0000
+- Pinned commit: `6fbb653f22f83b885b468e62d50ef33077e5a77d`
+- Commit date: 2026-11-29T11:18:34Z
 - Vendored files:
   - `ai_toolbox_cockpit/assets/models.json`  -> `models.json`
   - `ai_toolbox_cockpit/assets/toolboxes.json` -> `toolboxes.json`
