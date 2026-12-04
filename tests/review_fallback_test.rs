@@ -76,6 +76,13 @@ impl MockFleet {
                                     ));
                                     let (status, text) = if path.contains("/down") {
                                         (503, "{}".to_string())
+                                    } else if path.contains("/limited") {
+                                        // A spent subscription window: the shape
+                                        // Synthetic answers a rate-limited review with.
+                                        (
+                                            429,
+                                            r#"{"error":{"message":"You've exceeded your subscription rate limits. Upgrade, or try again later."}}"#.to_string(),
+                                        )
                                     } else {
                                         (200, approved_sse(&body["model"]))
                                     };
@@ -137,6 +144,9 @@ fn fleet(url: &str) -> Arc<ProviderStore> {
         record("syn", format!("{url}/syn/v1")),
         record("down", format!("{url}/down/v1")),
         record("deep", format!("{url}/deep/v1")),
+        // A provider that answers every dial with 429 (rate limit), for the
+        // chain-walk coverage below.
+        record("limited", format!("{url}/limited/v1")),
         // P5 Part C chain members: a LIVE peer (serves the fleet) and a peer
         // on a dead port (the listener was closed — connect-refused).
         record_with("peerup", format!("{url}/syn/v1"), true),
@@ -325,6 +335,78 @@ async fn dead_primary_hops_to_the_single_chain_member() {
     assert!(
         provenance.contains("fell back to cloud/deep/model-b"),
         "session must record the failover hop: {provenance}"
+    );
+}
+
+/// A 429 from the primary is a backend fault (`provider/openai.rs`), so the
+/// review must walk `review.fallback_chain` instead of escalating: this is the
+/// owner's rate-limit leg (Synthetic spends its window, DeepInfra answers).
+#[tokio::test]
+async fn rate_limited_primary_hops_to_the_chain_member() {
+    let fleet = MockFleet::start().await;
+    let (result, sessions) = run_review(
+        &fleet.url,
+        "cloud/limited/gpt-oss-120b",
+        config_with_chain(&["cloud/deep/model-b"]),
+        false,
+        None,
+    )
+    .await;
+    assert_eq!(
+        result.status,
+        ReviewStatus::Approved,
+        "a rate-limited primary must still land a verdict through the chain: {:?}",
+        result.feedback
+    );
+    assert_eq!(
+        fleet.calls(),
+        vec![
+            (
+                "/limited/v1/chat/completions".to_string(),
+                "gpt-oss-120b".into()
+            ),
+            ("/deep/v1/chat/completions".to_string(), "model-b".into()),
+        ],
+        "exactly one primary attempt then one chain hop"
+    );
+    let provenance = sessions
+        .get_session(&result.session_id)
+        .unwrap()
+        .review_model
+        .expect("review_model recorded");
+    assert!(
+        provenance.contains("fell back to cloud/deep/model-b"),
+        "the session must record the rate-limit hop: {provenance}"
+    );
+}
+
+/// When every hop is rate-limited the review escalates, and the reason the
+/// owner sees is the rate limit itself (not a generic backend failure).
+#[tokio::test]
+async fn rate_limit_on_every_hop_escalates_with_the_rate_limit_reason() {
+    let fleet = MockFleet::start().await;
+    let (result, sessions) = run_review(
+        &fleet.url,
+        "cloud/limited/gpt-oss-120b",
+        config_with_chain(&["cloud/limited/model-b"]),
+        true,
+        None,
+    )
+    .await;
+    let session = sessions.get_session(&result.session_id).unwrap();
+    assert_eq!(
+        session
+            .escalation_reason
+            .map(|r| format!("{r:?}"))
+            .as_deref(),
+        Some("LlmError"),
+        "a fully rate-limited chain must escalate, never approve: {:?}",
+        session.llm_feedback
+    );
+    let feedback = session.llm_feedback.unwrap_or_default();
+    assert!(
+        feedback.contains("status 429") && feedback.contains("subscription rate limits"),
+        "the escalation must carry the rate-limit reason: {feedback}"
     );
 }
 
