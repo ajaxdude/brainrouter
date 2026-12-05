@@ -719,6 +719,16 @@ pub struct ReviewConfig {
     /// phase `v2.0-p8`; a one-element chain behaves as the old single retry).
     #[serde(default)]
     pub fallback_chain: Vec<String>,
+
+    /// Allow the cloud→local fallback hop when every cloud reviewer backend
+    /// fails (PRD H3 strictness opt-out). Default false: a cloud reviewer
+    /// never silently runs on a local model; when true, a failed cloud review
+    /// may complete on `fallback_model` via llama-swap instead of escalating.
+    /// The served backend is recorded in session provenance either way.
+    /// Skipped when false so a config that never opts in serializes exactly as
+    /// it did before the field existed; the CLI hands this object to callers.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub allow_local_fallback: bool,
 }
 
 
@@ -733,6 +743,7 @@ impl Default for ReviewConfig {
             hankndory_integration: false,
             design_doc_path: None,
             fallback_chain: Vec::new(),
+            allow_local_fallback: false,
         }
     }
 }

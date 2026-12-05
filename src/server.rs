@@ -2870,6 +2870,24 @@ async fn inference_status(
     }
 }
 
+
+/// Health of a local upstream judged by its OpenAI catalog alone. The signal
+/// for backends without llama-swap's `/running` management API (strixite).
+async fn catalog_health(url: &str, timeout: std::time::Duration) -> &'static str {
+    if VERSION_CLIENT
+        .get(format!("{}/v1/models", url.trim_end_matches('/')))
+        .timeout(timeout)
+        .send()
+        .await
+        .map(|r| r.status().is_success())
+        .unwrap_or(false)
+    {
+        "healthy"
+    } else {
+        "unhealthy"
+    }
+}
+
 /// Probe the services and return their health status.
 /// Called by the dashboard every 10s to render status dots.
 /// States: "healthy", "unhealthy", "idle" (service up but no model loaded),
@@ -2901,10 +2919,22 @@ async fn service_health(
                 let status = swap.status();
                 return !status.models.iter().any(|m| m.state == "failed");
             }
-            VERSION_CLIENT.get(format!("{}/running", llama_swap_url))
-                .timeout(timeout).send().await
-                .map(|r| r.status().is_success())
-                .unwrap_or(false)
+            let shim = llama_swap_url.trim_end_matches('/');
+            match VERSION_CLIENT
+                .get(format!("{shim}/running"))
+                .timeout(timeout)
+                .send()
+                .await
+            {
+                Ok(r) if r.status().is_success() => true,
+                // Reachable but without llama-swap's management API (a plain
+                // OpenAI-compatible upstream such as strixite): the catalog is
+                // then the only evidence, and it answers while serving.
+                Ok(_) => catalog_health(shim, timeout).await == "healthy",
+                // Transport failure: the host is down. Probing a second path
+                // would only double the dashboard's wait for the same verdict.
+                Err(_) => false,
+            }
         },
         // Manifest: when p6-absorbed into the provider registry, the caller
         // resolves the breaker (same predicate cloud routing uses) — Some(_)
@@ -2941,17 +2971,27 @@ async fn service_health(
                     "idle"
                 };
             }
-            let running_url = format!("{}/running", llama_swap_url);
+            let shim = llama_swap_url.trim_end_matches('/');
+            let running_url = format!("{shim}/running");
             let resp = match VERSION_CLIENT.get(&running_url).timeout(timeout).send().await {
-                Ok(r) => r,
+                Ok(r) if r.status().is_success() => r,
+                // No management API (non-llama-swap upstream): the tri-state
+                // collapses to healthy/unhealthy, since "no model resident" is
+                // not observable without `/running`.
+                Ok(_) => return catalog_health(shim, timeout).await,
                 Err(_) => return "unhealthy",
             };
             let data: serde_json::Value = match resp.json().await {
                 Ok(v) => v,
-                Err(_) => return "unhealthy",
+                Err(_) => return catalog_health(shim, timeout).await,
             };
             let entries = data.get("running")
                 .and_then(|r| r.as_array());
+            if entries.is_none() {
+                // 200 JSON that is not the management document: same verdict
+                // as the non-JSON case, from the catalog.
+                return catalog_health(shim, timeout).await;
+            }
             match entries {
                 Some(arr) if arr.is_empty() => "idle",
                 Some(arr) => {
@@ -5950,6 +5990,7 @@ async fn handle_providers_api(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use serde_json::json;
 
     fn ownership(id: &str) -> OwnershipEntry {
         OwnershipEntry {
@@ -6333,6 +6374,173 @@ mod tests {
             "/api/engines/logs"
         );
         assert_eq!(normalize_engines_path("GET", "/health"), "/health");
+    }
+
+    // ── /api/service-health local-backend arms ────────────────────────────
+
+    /// Stub an OpenAI-compatible upstream. `running` selects the shape of the
+    /// llama-swap management endpoint: a real one, a 404 (plain upstream), or
+    /// a 200 that is not the management JSON.
+    #[derive(Clone, Copy, PartialEq, Eq)]
+    enum RunningStub {
+        Json,
+        Absent,
+        NotJson,
+    }
+
+    async fn stub_local_upstream(running: RunningStub) -> String {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            loop {
+                let Ok((mut stream, _)) = listener.accept().await else {
+                    return;
+                };
+                let mut buf = [0u8; 2048];
+                let n = stream.read(&mut buf).await.unwrap_or(0);
+                let request = String::from_utf8_lossy(&buf[..n]).to_string();
+                let (status, body) = if request.contains("/v1/models") {
+                    (
+                        "200 OK",
+                        r#"{"object":"list","data":[{"id":"qwen3.8-flash-next"}]}"#,
+                    )
+                } else if request.contains("/running") && running == RunningStub::Json {
+                    ("200 OK", r#"{"running":[]}"#)
+                } else if request.contains("/running") && running == RunningStub::NotJson {
+                    // 200 with a body that is not the management JSON.
+                    ("200 OK", "<html>not a management API</html>")
+                } else {
+                    ("404 Not Found", "{}")
+                };
+                let response = format!(
+                    "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                let _ = stream.write_all(response.as_bytes()).await;
+            }
+        });
+        format!("http://{addr}")
+    }
+
+    fn shim_swap() -> std::sync::Arc<crate::swap_scheduler::SwapScheduler> {
+        use crate::swap_scheduler::{BudgetLedger, SwapScheduler, SwapSchedulerConfig};
+        static SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        let root = std::env::temp_dir().join(format!(
+            "br-shim-health-{}-{}",
+            std::process::id(),
+            SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+        ));
+        std::fs::create_dir_all(&root).unwrap();
+        std::sync::Arc::new(SwapScheduler::new(
+            std::sync::Arc::new(
+                crate::swap_catalog::SwapCatalog::load(root.join("swap_catalog.json")).unwrap(),
+            ),
+            std::sync::Arc::new(BudgetLedger::load(root.join("provider_budget.json")).unwrap()),
+            SwapSchedulerConfig::default(),
+            Default::default(),
+        ))
+    }
+
+    #[tokio::test]
+    async fn service_health_accepts_an_upstream_without_a_running_endpoint() {
+        let url = stub_local_upstream(RunningStub::Absent).await;
+        let events = RoutingEvents::new();
+        let swap = shim_swap();
+        let resp = service_health(
+            &url,
+            "http://127.0.0.1:1",
+            &events,
+            false,
+            &swap,
+            crate::config::SwapMode::Shim,
+            None,
+        )
+        .await;
+        let body = resp.into_body().collect().await.unwrap().to_bytes();
+        let health: serde_json::Value = serde_json::from_slice(&body).unwrap();
+        assert_eq!(health["llama_swap"], json!("healthy"), "{health}");
+        assert_eq!(health["llama_cpp"], json!("healthy"), "{health}");
+
+        // A configured URL with a trailing slash must not become `//running`.
+        let resp = service_health(
+            &format!("{url}/"),
+            "http://127.0.0.1:1",
+            &events,
+            false,
+            &swap,
+            crate::config::SwapMode::Shim,
+            None,
+        )
+        .await;
+        let body = resp.into_body().collect().await.unwrap().to_bytes();
+        let health: serde_json::Value = serde_json::from_slice(&body).unwrap();
+        assert_eq!(health["llama_swap"], json!("healthy"), "{health}");
+        assert_eq!(health["llama_cpp"], json!("healthy"), "{health}");
+    }
+
+    #[tokio::test]
+    async fn service_health_prefers_the_management_api_when_present() {
+        let url = stub_local_upstream(RunningStub::Json).await;
+        let events = RoutingEvents::new();
+        let swap = shim_swap();
+        let resp = service_health(
+            &url,
+            "http://127.0.0.1:1",
+            &events,
+            false,
+            &swap,
+            crate::config::SwapMode::Shim,
+            None,
+        )
+        .await;
+        let body = resp.into_body().collect().await.unwrap().to_bytes();
+        let health: serde_json::Value = serde_json::from_slice(&body).unwrap();
+        assert_eq!(health["llama_swap"], json!("healthy"), "{health}");
+        // A real management API with nothing resident: the tri-state is idle,
+        // not the catalog fallback's healthy.
+        assert_eq!(health["llama_cpp"], json!("idle"), "{health}");
+    }
+
+    #[tokio::test]
+    async fn service_health_falls_back_when_running_answers_non_json() {
+        let url = stub_local_upstream(RunningStub::NotJson).await;
+        let events = RoutingEvents::new();
+        let swap = shim_swap();
+        let resp = service_health(
+            &url,
+            "http://127.0.0.1:1",
+            &events,
+            false,
+            &swap,
+            crate::config::SwapMode::Shim,
+            None,
+        )
+        .await;
+        let body = resp.into_body().collect().await.unwrap().to_bytes();
+        let health: serde_json::Value = serde_json::from_slice(&body).unwrap();
+        assert_eq!(health["llama_swap"], json!("healthy"), "{health}");
+        assert_eq!(health["llama_cpp"], json!("healthy"), "{health}");
+    }
+
+    #[tokio::test]
+    async fn service_health_still_reports_a_dead_local_backend() {
+        let events = RoutingEvents::new();
+        let swap = shim_swap();
+        let resp = service_health(
+            "http://127.0.0.1:1/v1",
+            "http://127.0.0.1:1",
+            &events,
+            false,
+            &swap,
+            crate::config::SwapMode::Shim,
+            None,
+        )
+        .await;
+        let body = resp.into_body().collect().await.unwrap().to_bytes();
+        let health: serde_json::Value = serde_json::from_slice(&body).unwrap();
+        assert_eq!(health["llama_swap"], json!("unhealthy"), "{health}");
+        assert_eq!(health["llama_cpp"], json!("unhealthy"), "{health}");
     }
 
     // ── /api/service-health manifest arms ──────────────────────────────────

@@ -1458,15 +1458,40 @@ impl Router {
         // v2 L4: catalogued models resolve through the swap supervisor's
         // `ensure` (Residency-first attach / budget-admitted spawn / queue).
         // Catalogued models only — every v1 selector/key keeps the old path.
+        //
+        // Not gated on `swap_mode`: the mode chooses who *serves* local
+        // traffic, while `ensure` owns catalog lifecycle (queue/load rows,
+        // residency, cutover) and is what makes a catalog alias observable at
+        // all. Gating it on native mode leaves shim-mode catalog requests with
+        // no in-flight row, so a stream can never be pinned or evicted.
         if let Some(swap) = &self.swap {
             if let Some(resolved) = swap.catalog().resolve_alias(&requested) {
                 use crate::residency::ResidentSource;
                 // The in-flight row makes a routed queue/load wait abortable.
                 let cancel = current_request_cancel();
-                let outcome = match &cancel {
-                    Some(handle) => swap.ensure_with_cancel(&resolved, Some(handle)).await?,
-                    None => swap.ensure(&resolved).await?,
+                let attempted = match &cancel {
+                    Some(handle) => swap.ensure_with_cancel(&resolved, Some(handle)).await,
+                    None => swap.ensure(&resolved).await,
                 };
+                // Shim mode: the shim serves local traffic, so the supervisor's
+                // verdict is advisory here. A catalog entry in an undecided
+                // group makes `ensure` refuse with `blocked:groups-pending`,
+                // which must not deny a request the shim can serve. Native mode
+                // keeps `ensure` authoritative: its error is the answer.
+                //
+                // The attempt is not skipped outright: it still records the
+                // in-flight row and residency, which stream pinning and eviction
+                // rely on even when the shim does the serving.
+                // Native: the supervisor's verdict is the answer. Shim: an
+                // `ensure` error (a catalog entry in an undecided group refuses
+                // with `blocked:groups-pending`) must not deny a request the
+                // shim can serve, so it falls through to the shim path below.
+                let outcome = match attempted {
+                    Ok(outcome) => Some(outcome),
+                    Err(error) if self.swap_mode.is_native() => return Err(error),
+                    Err(_) => None,
+                };
+                if let Some(outcome) = outcome {
                 let source = match &outcome {
                     crate::swap_scheduler::EnsureOutcome::Attach { source, .. } => *source,
                 };
@@ -1535,6 +1560,7 @@ impl Router {
                         None => resp,
                     };
                     return Ok((wrap_with_timeout_stream(resp)?, "native".to_string()));
+                }
                 }
                 // Shim/other resident: the existing shim/identity path below
                 // attaches to the same endpoint (single residency). In native
@@ -1802,9 +1828,11 @@ impl Router {
         hop: Option<crate::routing_events::HopInfo>,
         budget_event: Option<crate::routing_events::BudgetEvent>,
     ) -> Result<(ProviderResponse, RouteInfo)> {
-        // Reviewer calls pass allow_local_fallback=false so a cloud reviewer
-        // never silently executes on a local model (wrong rubric; review loop
-        // maps the surfaced failure to `escalated`).
+        // Reviewer calls default to allow_local_fallback=false (PRD H3: a
+        // cloud reviewer must not silently execute on a local model — wrong
+        // rubric; the failure maps to `escalated`). Operators opt in via
+        // `review.allow_local_fallback`; the served backend is recorded in
+        // RouteInfo provenance either way.
         {
             if !allow_local_fallback {
                 anyhow::bail!(
@@ -1968,6 +1996,7 @@ impl Router {
             crate::provider::ProviderError {
                 message: format!("provider `{}`: {error}", record.id),
                 is_backend_fault: false,
+                status: None,
             }
         })?;
         let mut request = request.clone();

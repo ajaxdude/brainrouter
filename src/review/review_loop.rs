@@ -211,6 +211,7 @@ pub async fn run_loop(
             project_dir,
             max_output_tokens,
             &fallback_chain,
+            config.allow_local_fallback,
         )
         .await;
 
@@ -372,6 +373,7 @@ async fn review_attempt(
     session_id: &str,
     project_dir: &str,
     max_output_tokens: usize,
+    allow_local_fallback: bool,
 ) -> Result<(crate::provider::ProviderResponse, crate::router::RouteInfo)> {
     let request = ChatCompletionRequest {
         model: target.selector(),
@@ -407,7 +409,7 @@ async fn review_attempt(
             Some(session_id.to_string()),
             project_dir.to_string(),
             String::new(),
-            false,
+            allow_local_fallback,
         )
         .await
 }
@@ -427,6 +429,7 @@ async fn call_llm_for_review(
     project_dir: &str,
     max_output_tokens: usize,
     fallback_chain: &[(String, crate::roles::ModelChoice)],
+    allow_local_fallback: bool,
 ) -> Result<(String, crate::router::RouteInfo, String)> {
     // Primary attempt, then one bounded chain walk: one attempt per chain
     // member, in order. `outcome` carries the current attempt; on a skipped
@@ -436,7 +439,7 @@ async fn call_llm_for_review(
     let mut primary_error: Option<String> = None;
 
     let mut outcome =
-        review_attempt(router, &prompt, choice, session_id, project_dir, max_output_tokens).await;
+        review_attempt(router, &prompt, choice, session_id, project_dir, max_output_tokens, allow_local_fallback).await;
     let mut chain_iter = fallback_chain.iter();
     let (provider_response, route_info, served_selector) = loop {
         match outcome {
@@ -506,7 +509,7 @@ async fn call_llm_for_review(
                         primary_error.get_or_insert(error_text);
                         failed_hops.push(sel.clone());
                         outcome =
-                            review_attempt(router, &prompt, member, session_id, project_dir, max_output_tokens).await;
+                            review_attempt(router, &prompt, member, session_id, project_dir, max_output_tokens, allow_local_fallback).await;
                     }
                 }
             }
@@ -575,6 +578,53 @@ async fn call_llm_for_review(
             Ok((collected, route_info, served_selector))
         }
     }
+}
+
+/// Standing markers of an exhausted balance/quota (vendor wording varies).
+const QUOTA_MARKERS: [&str; 7] = [
+    "insufficient credit",
+    "insufficient_quota",
+    "out of credit",
+    "no credits",
+    "credits exhausted",
+    "quota exceeded",
+    "exceeded your quota",
+];
+
+fn has_quota_marker(text: &str) -> bool {
+    let text = text.to_ascii_lowercase();
+    QUOTA_MARKERS.iter().any(|needle| text.contains(needle))
+}
+
+/// True when the primary reviewer backend failed because its account is out of
+/// credit/quota — the ONLY condition that licenses the `review.fallback_selector`
+/// hop. Everything else (unreachable host, 5xx, auth error, a bare rate-limit
+/// 429) surfaces as-is: hopping providers on those would hide a broken primary
+/// and silently move reviews off Synthetic.
+///
+/// The HTTP status is read from the typed provider error so a vendor that
+/// rewords its body cannot change the policy. An error chain that lost the type
+/// falls back to best-effort text matching (402 / insufficiency markers).
+fn is_credit_exhaustion(error: &anyhow::Error) -> bool {
+    if let Some(http) = error.downcast_ref::<crate::provider::ProviderError>() {
+        if let Some(status) = http.status {
+            return match status {
+                // 402 Payment Required is an exhausted balance by definition.
+                402 => true,
+                // A bare 429 is a throttle, not an exhausted balance; 400/403
+                // and friends can still be one with an explicit marker. Only
+                // the marker licenses the vendor switch.
+                _ => has_quota_marker(&http.message),
+            };
+        }
+        // Transport/timeout failures carry no status; keep the same
+        // best-effort reading so both branches reason alike.
+        let text = format!("{http:#}");
+        return text.to_ascii_lowercase().contains("status 402") || has_quota_marker(&text);
+    }
+    // Fallback for errors that lost their typed form in a context chain.
+    let text = format!("{error:#}");
+    text.to_ascii_lowercase().contains("status 402") || has_quota_marker(&text)
 }
 
 /// Extract JSON from LLM response text (may be wrapped in markdown code fences).
@@ -780,6 +830,59 @@ mod tests {
         let text = format!("{}é malformed", "x".repeat(499));
         let error = parse_llm_response(&text).unwrap_err();
         assert!(error.to_string().contains("Could not parse JSON"));
+    }
+
+    #[test]
+    fn only_credit_exhaustion_licenses_the_fallback_vendor() {
+        let credit = anyhow::anyhow!(
+            "manifest returned error status 402 Payment Required: \
+             {{\"error\":{{\"message\":\"insufficient credit\"}}}}"
+        );
+        assert!(is_credit_exhaustion(&credit));
+
+        let quota = anyhow::anyhow!("provider: insufficient_quota");
+        assert!(is_credit_exhaustion(&quota));
+
+        // A bare 429 is a rate limit — it must NOT switch vendors.
+        let throttled = anyhow::Error::new(crate::provider::ProviderError {
+            message: "manifest returned error status 429 Too Many Requests: slow down".into(),
+            is_backend_fault: true,
+            status: Some(429),
+        });
+        assert!(!is_credit_exhaustion(&throttled));
+
+        // 429 that carries an exhaustion marker is a credit outage.
+        let quota_429 = anyhow::Error::new(crate::provider::ProviderError {
+            message: "manifest returned error status 429: insufficient_quota".into(),
+            is_backend_fault: true,
+            status: Some(429),
+        });
+        assert!(is_credit_exhaustion(&quota_429));
+
+        // 402 is an exhausted balance by definition, whatever the body says.
+        let payment = anyhow::Error::new(crate::provider::ProviderError {
+            message: "manifest returned error status 402 Payment Required".into(),
+            is_backend_fault: false,
+            status: Some(402),
+        });
+        assert!(is_credit_exhaustion(&payment));
+
+        // The typed status wins over a status-looking string in the body.
+        let outage_typed = anyhow::Error::new(crate::provider::ProviderError {
+            message: "manifest returned error status 503: upstream said 402 once".into(),
+            is_backend_fault: true,
+            status: Some(503),
+        });
+        assert!(!is_credit_exhaustion(&outage_typed));
+
+        // An outage is not a credit hop: switching vendors here would hide a
+        // broken primary and silently move reviews off Synthetic.
+        let outage = anyhow::anyhow!("manifest returned error status 503 Service Unavailable");
+        assert!(!is_credit_exhaustion(&outage));
+        let unreachable = anyhow::anyhow!("error sending request: connection refused");
+        assert!(!is_credit_exhaustion(&unreachable));
+        let bad_key = anyhow::anyhow!("manifest returned error status 401 Unauthorized");
+        assert!(!is_credit_exhaustion(&bad_key));
     }
 
     #[test]

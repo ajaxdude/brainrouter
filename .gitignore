@@ -22,6 +22,15 @@ brainrouter.yaml.bak-*
 brainrouter-headless.yaml.bak-*
 brainrouter-headless.yaml*
 
+# Backup/bench copies of the config still carry the v1 plaintext secrets the
+# v2 credential store replaced (e.g. the bridge's Discord token). Untracked,
+# but a stray `git add -A` must not be able to pick them up.
+brainrouter.yaml.*
+!brainrouter.yaml.example
+
+# Build output of the standalone bridge workspace.
+plugins/bridge-dist/
+
 # Machine-local runtime state (written by the daemon on this box; N8).
 managed_toolboxes.json
 brainrouter-headless.yaml

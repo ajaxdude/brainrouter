@@ -51,6 +51,9 @@ pub struct ReviewService {
     /// policy): read from the YAML at boot — repointing it requires a daemon
     /// restart — never from the review card store.
     fallback_chain: Vec<String>,
+    /// YAML `review.allow_local_fallback` (PRD H3 opt-out), same boot-read
+    /// semantics as `fallback_chain`.
+    allow_local_fallback: bool,
 }
 
 struct ActiveReviewGuard {
@@ -102,6 +105,7 @@ impl ReviewService {
                 permits: Arc::new(tokio::sync::Semaphore::new(permits)),
             }),
             fallback_chain: config.fallback_chain.clone(),
+            allow_local_fallback: config.allow_local_fallback,
         }
     }
 
@@ -258,6 +262,7 @@ impl ReviewService {
             hankndory_integration: extras.hankndory_integration,
             design_doc_path: extras.design_doc_path,
             fallback_chain: self.fallback_chain.clone(),
+            allow_local_fallback: self.allow_local_fallback,
         }
     }
 
