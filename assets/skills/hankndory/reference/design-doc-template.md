@@ -1,18 +1,42 @@
 # <Feature name>
 
-<!-- Replace <Feature name> and every bracketed or commented placeholder below.
-     Keep every heading even when a section is briefly "Not applicable" with a
-     stated reason. Do not delete a heading to avoid writing it. -->
+<!-- Replace <Feature name> and every bracketed or commented placeholder in
+     this template. Keep every heading even when a section is briefly "Not
+     applicable" with a stated reason. Do not delete a heading to avoid
+     writing it. Keep the document within the "Length limit" in SKILL.md.
+     Create the sibling history file at the same time, for example
+     <feature-name>.history.md next to this document. "Keep history out of
+     the rules" in SKILL.md says what goes in it. -->
 
 ## Status
 
 <!-- Current workflow state from "Maintain workflow state" in SKILL.md, and the
-     change classification (trivial or standard) from "Size the change before
-     choosing a gate set," with the reason for that classification.
+     change classification from "Size the change before choosing a gate set,"
+     with the reason for it, and the pace and the charter's path and version
+     from "Pick the pace" and "Marlin keeps the voyage moving" in SKILL.md.
+     Add `risk: one-way` or `risk: two-way` for the legs; fast and yolo run
+     Step 7 unless every leg is a two-way door, and an absent line counts as
+     one-way.
+     Target date for approval, review budget, time spent so far, and
+     critic rounds used, as "Status" in SKILL.md describes.
      Add one line per substantive revision since the document was last
-     reviewed, formatted `vN — YYYY-MM-DD — <what changed>`. Bump the version
+     reviewed, formatted `vN — YYYY-MM-DD — <what changed>`, and move older
+     lines to the history file. Bump the version
      whenever a Dory phase or human reviewer needs to know what is new; do not
      bump it for typo fixes. -->
+
+## Product contract
+
+<!-- Required for user-facing work; write "Not applicable" with a reason
+     otherwise. Follow reference/product-contract.md:
+     - User and moment
+     - First success
+     - Quality bar
+     - Reference
+     - Reject if
+     - Not the product
+     The brief is input, not accepted output. Get the user's agreement before
+     detailing internals. -->
 
 ## Problem
 
@@ -31,11 +55,64 @@
      constraints, invariants, and failure behavior; tests and operational
      concerns. Cite a repository path for every material claim. -->
 
+## Glossary
+
+<!-- One meaning per word. List the names, verbs, and states the design
+     and its requirements use: the system name that every "shall" sentence
+     names, the domain objects, and the state names the requirements test.
+     Add a word here before using it; when two words mean one thing, keep
+     one. Words the code already defines and the design keeps unchanged
+     need no entry. State "Not applicable" with a reason when the design
+     adds no domain vocabulary. -->
+
 ## Requirements and acceptance criteria
 
-<!-- Each requirement must map to a design element in "Technical plan" or
-     "Detailed implementation" and a test in "Testing and evaluation."
-     Acceptance criteria must be objectively testable. -->
+<!-- Write every requirement in the requirement format. Each requirement
+     maps to a design element in "Technical plan" or "Detailed
+     implementation", and each Verify ID names an acceptance test that Ray
+     writes and names with it. tools/design-lint.py in this skill checks
+     this section, and Gill's pre-flight scan runs it.
+
+         Requirement R<n> (<pattern>): <one obligation sentence>.
+         Because <the reason a reviewer needs>.
+
+         Verify V<n>.<m> (<name>):
+           Given <start state>.
+           When <trigger>.
+           Expect <one observable result>.
+           Expect no <result that must not occur>.
+
+     <pattern> is the EARS shape the sentence uses:
+       plain:    The <system> shall <response>.
+       event:    When <trigger>, the <system> shall <response>.
+       state:    While <state>, the <system> shall <response>.
+       unwanted: If <condition>, then the <system> shall <response>.
+       optional: Where <feature>, the <system> shall <response>.
+
+     One requirement, one obligation: exactly one shall, in one sentence;
+     two responses joined by "and" are two requirements. Name the acting
+     system, never "it". The response must be observable: reject, lock,
+     write, not "be secure" or "be fast". Each Verify block has one When,
+     even for a plain or state requirement; the trigger may be the check
+     running or the state being entered. Keep every sentence and clause to
+     25 words. Write each numeric source as (source: ...), naming the
+     measurement, the calculation file, the model, or a Bailey card.
+     Order Verify clauses Given, When, Expect; the accepted clause words
+     are Given, While, When, and Expect, and Expect no. Each Expect holds
+     one check and names the observation that proves the shall sentence,
+     never a restated copy of it. Prefer the Glossary's names, and use
+     numbers with a bound or range and a source, or an (exact) mark, per
+     the "Numbers from evidence" core rule in `SKILL.md`, instead of vague
+     words such as "fast" or "as needed".
+
+     IDs are stable. Once a review, test, or digest cites an ID, never
+     renumber it: retire an obsolete requirement with a struck line that
+     keeps its ID, and never reuse a retired ID.
+
+     Ray names each acceptance test with the Verify ID it implements, for
+     example "V1.2 lockout after three failures", so coverage of the
+     promises is checkable without reading the design. Each test asserts
+     the Expect, not the shall sentence. -->
 
 ## Technical plan
 
@@ -58,19 +135,37 @@
 
 ## Detailed implementation
 
-<!-- The most concrete section. For every file to create, modify, or delete:
-     exact path; change type; current responsibility; intended change;
-     rationale; interfaces or dependencies affected; tests to add or update;
-     migration, compatibility, and operational notes.
-     Then give an ordered implementation sequence with dependencies and
-     checkpoints. Mark any unverified path "(proposed, unverified)" until
-     repository inspection confirms it. -->
+<!-- Before building, the Map's part: the contracts that cross legs or that
+     other systems rely on; the legs in order, one line each, giving what it
+     delivers, what its demo will show, whether it is a one-way or a two-way
+     door, and what it depends on; and the first leg in full unless it is a
+     two-way door. Add a "Leg: <name>" subsection for each later leg when it
+     starts, as reference/map-and-legs.md describes.
+     Each leg states the promises the code must keep, not the code. For each component: its
+     responsibility; the contracts it must keep (interfaces, schemas,
+     invariants, error behavior); the areas expected to change, naming a file
+     only where a contract lives in it. Then the build order, with
+     dependencies and checkpoints. File-by-file changes go in the
+     implementation log and the code review, not here. Mark any unverified path
+     "(proposed, unverified)" until repository inspection confirms it. -->
+
+## Demo plan
+
+<!-- For user-facing work, the first leg is a playable slice, and every
+     user-facing leg ends with a demo artifact: URL, screenshot or recording,
+     run command, three-step script, checks, and the user's verdict. Name the
+     first slice, who presents it, and the demo artifact it will produce.
+     When the boss is absent or the pace is yolo, name how the demo council
+     will choose the next slice. State "Not applicable" with a reason
+     otherwise. -->
 
 ## Testing and evaluation
 
-<!-- How each acceptance criterion will be exercised: unit, integration,
-     manual, or evaluation-harness coverage. State what proves the feature
-     works, not just that it runs. -->
+<!-- How each Verify ID will be exercised: unit, integration, manual, or
+     evaluation-harness coverage, with Ray's named test for each Expect or a
+     stated reason it can't be automated. State what proves the feature
+     works, not just that it runs. Cite Bailey's cards for spikes,
+     experiments, models, and datasets instead of restating them. -->
 
 ## Security, privacy, reliability, and operations
 
@@ -102,24 +197,26 @@
 ## Referenced files
 
 <!-- Every file a fresh Dory phase needs to understand and implement the
-     plan, with a one-line reason for each. Remove stale or incidental
-     references. -->
+     plan, with a one-line reason for each and, for a large file, the part
+     that matters, named by section or function, not line number. Remove
+     stale or incidental references. -->
 
 ## Dory validation record
 
-<!-- One entry per independent review:
-     - review type (comprehension | critic | readiness)
-     - document version reviewed (from "Status" above)
-     - date or run identifier if available
+<!-- One line per independent review: review type (comprehension | critic |
+     readiness), the version it reviewed, and its verdict. A comprehension
+     line gives both the content verdict (Step 5) and the clarity verdict
+     (Step 5b). Record the full entry in the history file:
+     - review type
+     - document version and commit reviewed
+     - date, batch, or run identifier if available
      - inputs provided
-     - verdict(s) — a comprehension entry records both the content verdict
-       (Step 5) and the clarity verdict (Step 5b)
+     - verdict(s)
      - blocking findings
      - document changes made
      - remaining non-blocking notes -->
 
 ## Human approval
 
-<!-- Approver, date, and exactly what was approved. If the user is working
-     alone, state explicitly that human review was skipped by user
-     judgment. -->
+<!-- Who approved, when, and the version and commit approved. For approval
+     by the charter at light or fast pace, name the charter and its version. -->
