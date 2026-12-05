@@ -1724,9 +1724,11 @@ impl Router {
         hop: Option<crate::routing_events::HopInfo>,
         budget_event: Option<crate::routing_events::BudgetEvent>,
     ) -> Result<(ProviderResponse, RouteInfo)> {
-        // Reviewer calls pass allow_local_fallback=false so a cloud reviewer
-        // never silently executes on a local model (wrong rubric; review loop
-        // maps the surfaced failure to `escalated`).
+        // Reviewer calls default to allow_local_fallback=false (PRD H3: a
+        // cloud reviewer must not silently execute on a local model — wrong
+        // rubric; the failure maps to `escalated`). Operators opt in via
+        // `review.allow_local_fallback`; the served backend is recorded in
+        // RouteInfo provenance either way.
         {
             if !allow_local_fallback {
                 anyhow::bail!(

@@ -209,6 +209,7 @@ pub async fn run_loop(
             project_dir,
             max_output_tokens,
             fallback_choice.as_ref(),
+            config.allow_local_fallback,
         )
         .await;
 
@@ -371,6 +372,7 @@ async fn call_llm_for_review(
     project_dir: &str,
     max_output_tokens: usize,
     fallback: Option<&crate::roles::ModelChoice>,
+    allow_local_fallback: bool,
 ) -> Result<(String, crate::router::RouteInfo, String)> {
     let request = ChatCompletionRequest {
         model: choice.selector(),
@@ -418,7 +420,7 @@ async fn call_llm_for_review(
             Some(session_id.to_string()),
             project_dir.to_string(),
             String::new(),
-            false,
+            allow_local_fallback,
         )
         .await
     {
@@ -438,7 +440,7 @@ async fn call_llm_for_review(
                         Some(session_id.to_string()),
                         project_dir.to_string(),
                         String::new(),
-                        false,
+                        allow_local_fallback,
                     )
                     .await
                 {

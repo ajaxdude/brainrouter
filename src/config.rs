@@ -715,6 +715,14 @@ pub struct ReviewConfig {
     /// Must be a `cloud/...` selector.
     #[serde(default)]
     pub fallback_selector: Option<String>,
+
+    /// Allow the cloud→local fallback hop when every cloud reviewer backend
+    /// fails (PRD H3 strictness opt-out). Default false: a cloud reviewer
+    /// never silently runs on a local model; when true, a failed cloud review
+    /// may complete on `fallback_model` via llama-swap instead of escalating.
+    /// The served backend is recorded in session provenance either way.
+    #[serde(default)]
+    pub allow_local_fallback: bool,
 }
 
 fn default_max_iterations() -> u32 {
@@ -728,6 +736,7 @@ impl Default for ReviewConfig {
             hankndory_integration: false,
             design_doc_path: None,
             fallback_selector: None,
+            allow_local_fallback: false,
         }
     }
 }
