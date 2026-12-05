@@ -26,7 +26,12 @@ if git diff --cached --name-only | grep -qE '^src/.*\.rs$'; then
 fi
 
 CARGO_TOML="Cargo.toml"
-SENTINEL=".git/BRAINROUTER_VERSION_BUMPED"
+# `git rev-parse --git-dir` is the one path that is right in both a normal
+# checkout (".git") and a linked worktree (where ".git" is a file naming the
+# real gitdir under the main repo). Writing to ".git/..." assumed the former
+# and aborted every commit made from a worktree.
+GIT_DIR=$(git rev-parse --git-dir)
+SENTINEL="${GIT_DIR}/BRAINROUTER_VERSION_BUMPED"
 
 # ── Read current version ──────────────────────────────────────────────────────
 current_version=$(sed -n 's/^version = "\([^"]*\)".*/\1/p' "$CARGO_TOML" | head -1)
