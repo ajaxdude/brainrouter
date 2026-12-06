@@ -127,6 +127,10 @@ models:
 #   fallback_chain: []
 #     # - cloud/fedora1/swift-1.5-qwen3.8-27b.mq4   # LAN peer first (local-first)
 #     # - cloud/deepinfra/deepseek-ai/DeepSeek-V4-Flash  # cloud last resort
+#   # When every cloud reviewer backend fails, allow one hop to the managed
+#   # fallback_model on llama-swap instead of escalating (PRD H3 opt-out; the
+#   # served backend is recorded in session provenance). Default false.
+#   allow_local_fallback: false
 
 # Role cards replace the v1 `routing:` profile block and per-project pins.
 # Set them via the dashboard (role-card strip) or CLI:
@@ -165,3 +169,20 @@ models:
 #     storage_path: "~/.local/share/signal-cli" # passed to signal-cli --config
 #     prefix: "!"                             # Command prefix (default: !)
 #     llama_swap_url: "http://localhost:8081"  # For model listing command
+# ── strixite native engine (P5 Part B) ────────────────────────────────────
+# brainrouter can spawn/kill strix_server directly for models whose weights
+# live in a weights directory (<dir>/weights.strixw). Seeds below enter the
+# swap catalog at boot (an existing catalog id is never overwritten).
+# Gating on this box's unified-memory budget: a killed strix_server keeps its
+# GTT mappings for seconds — spawning into that races an OOM, so the gate
+# waits for the drain instead of failing.
+#strixite:
+#  min_mem_available_gib: 30                   # MemAvailable floor for strixite spawns
+#  gtt_need_gib: 88                            # GTT free required before spawning (unset disables)
+#  drain_timeout_s: 900                        # fail `blocked:gtt-drain` after this wait
+#  idle_unload_s: 900                          # unload idle native strixite residents (0 = never)
+#  models: []
+#    # - id: qwen3.8-flash-next                # catalog id / model selector
+#    #   weights_dir: ~/models/strix-infer/converted/Qwen3.8-Flash-Next.U-gdn_in-g128
+#    #   ctx: 262144                           # context window (default 262144)
+#    #   estimate_gib: 32                      # budget-ledger estimate (default 32)

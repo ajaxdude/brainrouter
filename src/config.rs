@@ -39,6 +39,62 @@ pub struct BrainrouterConfig {
     /// v2 L6: LAN federation listener (default off = v1 attack surface).
     #[serde(default)]
     pub lan: LanConfig,
+    /// P5 Part B: strixite native swapping policy — the GTT/drain gate, the
+    /// idle unload window, and the `swap_catalog` seeds. Absent block = the
+    /// pre-Part-B behavior (env-driven floors, no seeds); the `v2.0-p9`
+    /// migration writes the block with the documented defaults.
+    #[serde(default)]
+    pub strixite: StrixiteConfig,
+}
+
+/// P5 Part B `strixite:` section. Every scalar is `Option`: unset means
+/// "keep the existing env/adapter default" (so a block-less config behaves
+/// exactly as before), set means "this deployment's policy".
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(deny_unknown_fields, default)]
+pub struct StrixiteConfig {
+    /// Secondary floor (mirrors `strix-wait-clear.sh`): `MemAvailable` floor
+    /// for strixite spawns. Unset keeps `BRAINROUTER_STRIXITE_MIN_MEM_GIB`
+    /// (adapter default 100 GiB).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub min_mem_available_gib: Option<f64>,
+    /// Primary gate: GTT **free** required before a strixite spawn. A killed
+    /// `strix_server` holds ~96–110 GiB of GTT for seconds; spawning into that
+    /// races `hipErrorOutOfMemory`. Unset disables the GTT gate.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub gtt_need_gib: Option<f64>,
+    /// How long to wait for a killed predecessor's GTT to return before the
+    /// ensure fails `blocked:gtt-drain` (queue preserved). Default 900.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub drain_timeout_s: Option<u64>,
+    /// Idle unload window for supervisor-spawned strixite residents (0 =
+    /// disabled). The time path that frees the unified-memory budget; demand
+    /// eviction (LRU) is unchanged. Default 900.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub idle_unload_s: Option<u64>,
+    /// Seeds `swap_catalog` entries for these models at boot (idempotent:
+    /// an existing id is never overwritten).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub models: Vec<StrixiteModelSeed>,
+}
+
+/// One strixite catalog seed: the weights directory (resolved to
+/// `<dir>/weights.strixw`) plus the optional companion files the conf template
+/// references.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct StrixiteModelSeed {
+    pub id: String,
+    pub weights_dir: PathBuf,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ctx: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ngram: Option<PathBuf>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub vision: Option<PathBuf>,
+    /// Budget-ledger weight estimate; default 32 GiB.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub estimate_gib: Option<f64>,
 }
 
 /// v2 L6 LAN federation config (spec "LAN federation").
@@ -722,9 +778,9 @@ pub struct ReviewConfig {
 
     /// Allow the cloud→local fallback hop when every cloud reviewer backend
     /// fails (PRD H3 strictness opt-out). Default false: a cloud reviewer
-    /// never silently runs on a local model; when true, a failed cloud review
-    /// may complete on `fallback_model` via llama-swap instead of escalating.
-    /// The served backend is recorded in session provenance either way.
+    /// never silently runs on a local model; when true, a chain-exhausted
+    /// cloud review may complete on `fallback_model` via llama-swap instead
+    /// of escalating. The served backend is recorded in session provenance.
     /// Skipped when false so a config that never opts in serializes exactly as
     /// it did before the field existed; the CLI hands this object to callers.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
@@ -1142,5 +1198,28 @@ mod tests {
             .workspace_path
             .ends_with("brainrouter/benchmark-lab"));
         assert!(!config.lab.enabled);
+    }
+
+    #[test]
+    fn strixite_block_parses_seeds_and_partial_overrides() {
+        let full: StrixiteConfig = serde_yaml::from_str(
+            "min_mem_available_gib: 30\ngtt_need_gib: 88\ndrain_timeout_s: 900\nidle_unload_s: 900\nmodels:\n  - id: qwen3.8-flash-next\n    weights_dir: ~/models/strix-infer/converted/Qwen3.8-Flash-Next.U-gdn_in-g128\n    ctx: 262144\n    estimate_gib: 32\n",
+        )
+        .expect("full strixite block");
+        assert_eq!(full.gtt_need_gib, Some(88.0));
+        assert_eq!(full.drain_timeout_s, Some(900));
+        assert_eq!(full.models.len(), 1);
+        let seed = &full.models[0];
+        assert_eq!(seed.id, "qwen3.8-flash-next");
+        assert_eq!(seed.ctx, Some(262144));
+        // Partial blocks are fine — every key is optional.
+        let partial: StrixiteConfig =
+            serde_yaml::from_str("gtt_need_gib: 40\n").expect("partial strixite block");
+        assert_eq!(partial.gtt_need_gib, Some(40.0));
+        assert_eq!(partial.idle_unload_s, None);
+        assert!(partial.models.is_empty());
+        // Empty block = all defaults (env/platform still decide the gate).
+        let empty: StrixiteConfig = serde_yaml::from_str("{}").expect("empty strixite block");
+        assert_eq!(empty.gtt_need_gib, None);
     }
 }

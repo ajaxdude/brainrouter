@@ -89,6 +89,17 @@ pub enum SwapError {
         threshold_gib: f64,
         available_gib: f64,
     },
+    /// P5 Part B: a strixite spawn stayed GTT-starved past the drain window —
+    /// a killed `strix_server` still holds its device mapping, and spawning
+    /// into that races `hipErrorOutOfMemory` (which can hang holding memory).
+    /// The queue is preserved; the operator can retry or `--force-gate`.
+    /// Block reason: `blocked:gtt-drain`.
+    DrainTimeout {
+        model: String,
+        need_gib: f64,
+        free_gib: f64,
+        waited_ms: u64,
+    },
     /// An unregistered external engine occupies the exclusive device. Only an
     /// explicit operator action (adopt / stop it) or `--override` may proceed.
     /// Block reason: `blocked:external-occupant`.
@@ -118,6 +129,7 @@ impl SwapError {
             Self::Cancelled(_) => 499,
             Self::BlockedActiveConsumer { .. }
             | Self::GateBlocked { .. }
+            | Self::DrainTimeout { .. }
             | Self::ExternalOccupant { .. }
             | Self::GroupsPending { .. } => 503,
             Self::UnitOwned { .. } => 409,
@@ -167,6 +179,17 @@ impl std::fmt::Display for SwapError {
                 f,
                 "blocked:min-mem-gate: `{model}` needs MemAvailable ≥ {threshold_gib:.1} GiB \
                  (probe reports {available_gib:.1} GiB); pass --force-gate to override"
+            ),
+            Self::DrainTimeout {
+                model,
+                need_gib,
+                free_gib,
+                waited_ms,
+            } => write!(
+                f,
+                "blocked:gtt-drain: `{model}` needs ≥ {need_gib:.1} GiB GTT free (probe reports \
+                 {free_gib:.1} GiB after {waited_ms} ms); a killed strix_server holds its GTT \
+                 for seconds — retry when it drains, or pass --force-gate to override"
             ),
             Self::ExternalOccupant {
                 model,
@@ -1123,6 +1146,18 @@ pub struct SwapSchedulerConfig {
     /// L5: how long a below-floor admission stays `Waiting(gate)`.
     pub gate_timeout: Duration,
     pub gate_poll: Duration,
+    /// P5 Part B (primary gate): GTT **free** required before a `strixite`
+    /// spawn, GiB (`0` = disabled — strixite entries then keep the plain
+    /// `min_mem_gib` floor). The GTT budget, not the VRAM carve-out, is the
+    /// real placement budget on unified memory.
+    pub gtt_need_gib: f64,
+    /// P5 Part B: how long a strixite gate waits for a killed predecessor's
+    /// GTT to return before failing with `SwapError::DrainTimeout` (the queue
+    /// is preserved on expiry).
+    pub drain_timeout: Duration,
+    /// P5 Part B (time path): evict an idle `strixite` resident after this
+    /// long without an active consumer (`0` = idle unload disabled).
+    pub idle_unload: Duration,
     /// L5: settle sleep after the previous pid is gone (spec: 2 s).
     pub settle: Duration,
     /// L5: bounded single ACS re-check at the SIGTERM point.
@@ -1171,6 +1206,22 @@ impl Default for SwapSchedulerConfig {
                     .ok()
                     .and_then(|v| v.parse().ok())
                     .unwrap_or(1_000),
+            ),
+            gtt_need_gib: std::env::var("BRAINROUTER_STRIXITE_GTT_NEED_GIB")
+                .ok()
+                .and_then(|v| v.parse().ok())
+                .unwrap_or(0.0),
+            drain_timeout: Duration::from_secs(
+                std::env::var("BRAINROUTER_STRIXITE_DRAIN_TIMEOUT_S")
+                    .ok()
+                    .and_then(|v| v.parse().ok())
+                    .unwrap_or(900),
+            ),
+            idle_unload: Duration::from_secs(
+                std::env::var("BRAINROUTER_STRIXITE_IDLE_UNLOAD_S")
+                    .ok()
+                    .and_then(|v| v.parse().ok())
+                    .unwrap_or(900),
             ),
             settle: Duration::from_millis(
                 std::env::var("BRAINROUTER_CUTOVER_SETTLE_MS")
@@ -1280,6 +1331,8 @@ pub struct SwapScheduler {
     native_adapter: Option<Arc<dyn EngineAdapter>>,
     logs_dir: PathBuf,
     adoption_dir: PathBuf,
+    /// P5 Part B: mirrored pending-ensure queue file (survives restart).
+    queue_file: PathBuf,
     evictions_today: AtomicU64,
     /// Ports assigned to live/pending engines. A managed port is reserved
     /// before spawn so concurrent spawns (and fake engines, which never bind)
@@ -1299,6 +1352,8 @@ pub struct SwapScheduler {
     takeover_units: Mutex<BTreeMap<String, String>>,
     /// L5 injectable `MemAvailable` probe (fixtures); env wins over it.
     mem_source: Mutex<Option<Arc<dyn Fn() -> f64 + Send + Sync>>>,
+    /// P5 Part B injectable GTT-free probe (fixtures); env wins over it.
+    gtt_source: Mutex<Option<Arc<dyn Fn() -> f64 + Send + Sync>>>,
     /// Set by `shutdown_all` (daemon exit / L7 rollback). The maintenance
     /// tick and every spawn path honor it so a crash-restart or a late
     /// ensure cannot resurrect a child the shutdown is killing.
@@ -1340,6 +1395,7 @@ impl SwapScheduler {
             native_adapter: None,
             logs_dir: crate::swap_catalog::logs_dir(),
             adoption_dir: adoption_dir(),
+            queue_file: crate::paths::brainrouter_state().join("swap_queue.json"),
             evictions_today: AtomicU64::new(0),
             reserved_ports: Mutex::new(BTreeSet::new()),
             shim_refreshed_ms: AtomicU64::new(0),
@@ -1349,6 +1405,7 @@ impl SwapScheduler {
             unit_runtime: Mutex::new(None),
             takeover_units: Mutex::new(BTreeMap::new()),
             mem_source: Mutex::new(None),
+            gtt_source: Mutex::new(None),
             device_locks: Mutex::new(BTreeMap::new()),
             probed_adapters: Mutex::new(BTreeSet::new()),
             unit_cache: Mutex::new(None),
@@ -1409,6 +1466,30 @@ impl SwapScheduler {
     pub fn with_mem_source(mut self, source: Arc<dyn Fn() -> f64 + Send + Sync>) -> Self {
         self.mem_source = Mutex::new(Some(source));
         self
+    }
+
+    /// P5 Part B: injectable GTT-free probe (fixtures).
+    /// `BRAINROUTER_GTT_FREE_GIB` still wins.
+    pub fn with_gtt_source(mut self, source: Arc<dyn Fn() -> f64 + Send + Sync>) -> Self {
+        self.gtt_source = Mutex::new(Some(source));
+        self
+    }
+
+    pub fn gtt_free_gib(&self) -> f64 {
+        if let Some(value) = std::env::var("BRAINROUTER_GTT_FREE_GIB")
+            .ok()
+            .and_then(|v| v.parse::<f64>().ok())
+        {
+            return value;
+        }
+        let source = self
+            .gtt_source
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone();
+        source
+            .map(|f| f())
+            .unwrap_or_else(crate::platform::gtt_free_gib)
     }
 
     pub fn mem_available_gib(&self) -> f64 {
@@ -1494,6 +1575,7 @@ impl SwapScheduler {
     pub fn with_state_root(mut self, root: PathBuf) -> Self {
         self.logs_dir = root.join("swap_logs");
         self.adoption_dir = root.join(ADOPTION_DIR);
+        self.queue_file = root.join("swap_queue.json");
         self
     }
 
@@ -2375,21 +2457,55 @@ impl SwapScheduler {
             return Ok(());
         };
         let threshold = adapter.min_mem_gib().unwrap_or(self.config.min_mem_gib);
-        if threshold <= 0.0 {
+        // P5 Part B: strixite spawns carry a primary gate — GTT free. GTT is
+        // the real placement budget on unified memory (a killed
+        // `strix_server` keeps its ~100 GiB mapping alive for seconds), and
+        // `MemAvailable` is the secondary floor. Waiting inside the gate IS
+        // the post-kill drain wait: the gate polls GTT until it returns or
+        // the drain window expires. When the GTT gate participates,
+        // `drain_timeout` bounds BOTH conditions by design: a strixite
+        // MemAvailable stall is collateral of the same kill-storm, and one
+        // named bounded wait beats racing two deadlines for one spawn.
+        let gtt_need = if entry.engine == crate::engine_strixite::ENGINE {
+            self.config.gtt_need_gib
+        } else {
+            0.0
+        };
+        if threshold <= 0.0 && gtt_need <= 0.0 {
             return Ok(());
         }
+        let timeout = if gtt_need > 0.0 {
+            self.config.drain_timeout
+        } else {
+            self.config.gate_timeout
+        };
         let started = std::time::Instant::now();
         let mut announced = false;
         loop {
             let available = self.mem_available_gib();
-            if available + 1e-9 >= threshold {
+            let gtt_free = if gtt_need > 0.0 {
+                self.gtt_free_gib()
+            } else {
+                f64::MAX
+            };
+            if available + 1e-9 >= threshold && gtt_free + 1e-9 >= gtt_need {
                 self.clear_gate(&entry.id);
-                self.log(
-                    &entry.id,
-                    &format!(
-                        "cutover: mem gate ok (available {available:.1} ≥ {threshold:.1} GiB)"
-                    ),
-                );
+                if gtt_need > 0.0 {
+                    self.log(
+                        &entry.id,
+                        &format!(
+                            "cutover: gate ok (GTT free {gtt_free:.1} ≥ {gtt_need:.1} GiB; \
+                             MemAvailable {available:.1} GiB)"
+                        ),
+                    );
+                } else {
+                    self.log(
+                        &entry.id,
+                        &format!(
+                            "cutover: mem gate ok (available {available:.1} ≥ {threshold:.1} GiB)"
+                        ),
+                    );
+                }
                 return Ok(());
             }
             if options.force_gate {
@@ -2414,33 +2530,66 @@ impl SwapScheduler {
                 return Ok(());
             }
             let waited = started.elapsed().as_millis() as u64;
+            // Which floor is the active blocker decides what the panel and the
+            // audit row show: GTT first (it is the strixite-specific hazard).
+            let gtt_blocking =
+                available + 1e-9 >= threshold && gtt_free + 1e-9 < gtt_need && gtt_need > 0.0;
+            let (show_threshold, show_current) = if gtt_blocking {
+                (gtt_need, gtt_free)
+            } else {
+                (threshold, available)
+            };
             self.set_gate(
                 &entry.id,
                 GateStatus {
-                    threshold_gib: threshold,
-                    current_gib: available,
+                    threshold_gib: show_threshold,
+                    current_gib: show_current,
                     waited_ms: waited,
-                    timeout_ms: self.config.gate_timeout.as_millis() as u64,
+                    timeout_ms: timeout.as_millis() as u64,
                 },
             );
             if !announced {
                 announced = true;
-                self.record_blocked_as(
-                    &entry.id,
-                    &format!(
+                let detail = if gtt_blocking {
+                    format!(
+                        "blocked:gtt-gate: needs GTT free ≥ {gtt_need:.1} GiB (probe reports \
+                         {gtt_free:.1} GiB; a killed strix_server holds its GTT for seconds)"
+                    )
+                } else {
+                    format!(
                         "blocked:min-mem-gate: needs MemAvailable ≥ {threshold:.1} GiB \
                          (probe reports {available:.1} GiB)"
-                    ),
-                    options.actor.as_deref(),
-                );
+                    )
+                };
+                self.record_blocked_as(&entry.id, &detail, options.actor.as_deref());
             }
-            if started.elapsed() >= self.config.gate_timeout {
+            if started.elapsed() >= timeout {
                 self.clear_gate(&entry.id);
+                if gtt_blocking {
+                    let reason = format!(
+                        "gtt drain: `{}` needs GTT free ≥ {gtt_need:.1} GiB but the probe \
+                         reports {gtt_free:.1} GiB after {} ms",
+                        entry.id,
+                        timeout.as_millis()
+                    );
+                    self.log(&entry.id, &format!("gate: failed: {reason}"));
+                    self.set_state(&entry.id, LifecycleState::Failed, Some(reason.clone()));
+                    let _ = self
+                        .ledger
+                        .record("gate-fail", &entry.id, gtt_need, reason);
+                    return Err(SwapError::DrainTimeout {
+                        model: entry.id.clone(),
+                        need_gib: gtt_need,
+                        free_gib: gtt_free,
+                        waited_ms: timeout.as_millis() as u64,
+                    }
+                    .into());
+                }
                 let reason = format!(
                     "min_mem gate: `{}` needs MemAvailable ≥ {threshold:.1} GiB but the probe \
                      reports {available:.1} GiB after {} ms (pass --force-gate to override)",
                     entry.id,
-                    self.config.gate_timeout.as_millis()
+                    timeout.as_millis()
                 );
                 self.log(&entry.id, &format!("gate: failed: {reason}"));
                 self.set_state(&entry.id, LifecycleState::Failed, Some(reason.clone()));
@@ -2484,6 +2633,12 @@ impl SwapScheduler {
     /// Register a queue row (cap checked). The returned entry is removed when
     /// the ensure returns (its guard drops).
     fn enqueue(&self, model: &str) -> Result<Arc<QueueEntry>> {
+        let entry = self.enqueue_locked(model)?;
+        self.persist_queue();
+        Ok(entry)
+    }
+
+    fn enqueue_locked(&self, model: &str) -> Result<Arc<QueueEntry>> {
         let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
         if inner.queue.len() >= self.config.queue_cap {
             return Err(SwapError::QueueFull {
@@ -2509,11 +2664,52 @@ impl SwapScheduler {
     }
 
     fn remove_queue(&self, id: u64) {
-        self.inner
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .queue
-            .retain(|q| q.id != id);
+        {
+            let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+            inner.queue.retain(|q| q.id != id);
+        }
+        self.persist_queue();
+    }
+
+    /// P5 Part B: mirror the pending ensure queue to disk so a daemon restart
+    /// does not silently drop queued models (clients are gone by then; the
+    /// boot restore re-enters `ensure` for each). Best-effort: an unwritable
+    /// state dir degrades to the pre-Part-B in-memory-only queue.
+    fn persist_queue(&self) {
+        let snapshot: Vec<(String, u64)> = {
+            let inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+            inner
+                .queue
+                .iter()
+                .map(|q| (q.model.clone(), q.requested_ms))
+                .collect()
+        };
+        if snapshot.is_empty() {
+            let _ = std::fs::remove_file(&self.queue_file);
+            return;
+        }
+        let body: Vec<serde_json::Value> = snapshot
+            .into_iter()
+            .map(|(model, requested_ms)| serde_json::json!({"model": model, "requested_ms": requested_ms}))
+            .collect();
+        if let Ok(text) = serde_json::to_string_pretty(&body) {
+            let _ = std::fs::write(&self.queue_file, text);
+        }
+    }
+
+    /// P5 Part B boot: consume the persisted queue; returns the models to
+    /// re-enter in `ensure` (FIFO). The file is consumed atomically-by-ownership
+    /// (removed here; any live enqueue rewrites it).
+    pub fn restore_queue(&self) -> Vec<String> {
+        let Ok(text) = std::fs::read_to_string(&self.queue_file) else {
+            return Vec::new();
+        };
+        let _ = std::fs::remove_file(&self.queue_file);
+        serde_json::from_str::<Vec<serde_json::Value>>(&text)
+            .unwrap_or_default()
+            .into_iter()
+            .filter_map(|row| row.get("model")?.as_str().map(str::to_string))
+            .collect()
     }
 
     /// Public queue cancellation (dashboard / inflight row).
@@ -2526,6 +2722,85 @@ impl SwapScheduler {
             }
             None => false,
         }
+    }
+
+    /// P5 Part B (time path): unload `strixite` residents WE SPAWNED that have
+    /// been idle past `idle_unload` — this is what frees the unified-memory
+    /// budget for other workloads, the llama-swap product behavior missing
+    /// natively. Demand-path LRU (`evict_to_fit`) is unchanged; this is the
+    /// clock path. External/adopted engines are never preempted (an idle
+    /// external stays exactly as the operator left it), pinned entries stay,
+    /// and the Active-Consumer Set still guards live traffic at stop time.
+    /// Returns the ids unloaded. Cheap enough for a 30 s daemon tick.
+    pub fn idle_sweep(&self) -> Vec<String> {
+        if self.config.idle_unload.is_zero() || self.shutting_down.load(Ordering::Relaxed) {
+            return Vec::new();
+        }
+        let window_ms = self.config.idle_unload.as_millis() as u64;
+        let now = now_ms();
+        // (id, ready_baseline_ms) for candidate strixite native children.
+        let candidates: Vec<(String, u64)> = self
+            .catalog
+            .entries()
+            .into_iter()
+            .filter(|e| e.engine == crate::engine_strixite::ENGINE)
+            .filter_map(|e| {
+                let runtime = self.runtime(&e.id)?;
+                if runtime.handle.is_none()
+                    || runtime.source != Some(crate::residency::ResidentSource::Native)
+                {
+                    return None;
+                }
+                if self.catalog.pins().contains_key(&e.id) {
+                    return None;
+                }
+                Some((e.id, runtime.load_started_ms))
+            })
+            .collect();
+        let mut unloaded = Vec::new();
+        for (id, ready_ms) in candidates {
+            let endpoint = self.endpoint_for(&id);
+            let keys = protection_keys(&id, endpoint.as_deref());
+            let consumers = match self.consumers() {
+                Some(c) => c,
+                None => return unloaded,
+            };
+            let snapshot = consumers.snapshot();
+            let live = keys
+                .iter()
+                .any(|k| snapshot.iter().any(|s| &s.key == k && s.active > 0));
+            if live || self.is_inflight(&id) {
+                continue;
+            }
+            let last_end = snapshot
+                .iter()
+                .filter(|s| keys.iter().any(|k| k == &s.key))
+                .map(|s| s.last_end_ms)
+                .max()
+                .unwrap_or(0);
+            let last_stream = self.catalog.entry(&id).map(|e| e.last_stream_completed).unwrap_or(0);
+            let idle_since = ready_ms.max(last_end).max(last_stream);
+            if idle_since == 0 || now.saturating_sub(idle_since) < window_ms {
+                continue;
+            }
+            let idle_s = now.saturating_sub(idle_since) / 1000;
+            match self.evict_with_options(&id, &format!("idle unload after {idle_s} s"), false) {
+                Ok(true) => {
+                    self.log(
+                        &id,
+                        &format!("idle: unloaded after {idle_s} s without a consumer"),
+                    );
+                    unloaded.push(id);
+                }
+                Ok(false) => {}
+                Err(error) => {
+                    // Protected (stream arrived mid-sweep) or already gone: the
+                    // next tick decides again.
+                    tracing::debug!(model = %id, %error, "idle unload skipped");
+                }
+            }
+        }
+        unloaded
     }
 
     fn start_spawn(&self, entry: &CatalogEntry) -> Result<EngineHandle> {
@@ -4774,5 +5049,169 @@ mod tests {
         assert_eq!(report.residents.len(), 1);
         assert_eq!(report.used_gib, 40.0);
         assert_eq!(report.headroom_gib, 60.0);
+    }
+
+    // ── P5 Part B: GTT gate, drain timeout, idle unload, queue persistence ──
+
+    /// Scheduler with one `strixite` entry (`sx`), a fake adapter registered
+    /// under the strixite engine name, fast gate timings, and injected probes.
+    fn scheduler_strixite(
+        _name: &str,
+        gtt: impl Fn() -> f64 + Send + Sync + 'static,
+        gtt_need: f64,
+        drain: Duration,
+        idle: Duration,
+    ) -> (Arc<SwapScheduler>, Arc<FakeAdapter>, PathBuf) {
+        let (catalog, root) = catalog_with(&[("sx", "")]);
+        let mut entry = catalog.snapshot().entries["sx"].clone();
+        entry.engine = "strixite".into();
+        catalog.upsert_entry(entry).unwrap();
+        let ledger = Arc::new(BudgetLedger::load(root.join(BUDGET_FILE)).unwrap());
+        let fake = Arc::new(FakeAdapter::new());
+        let mut adapters: BTreeMap<String, Arc<dyn EngineAdapter>> = BTreeMap::new();
+        adapters.insert("fake".into(), Arc::clone(&fake) as Arc<dyn EngineAdapter>);
+        adapters.insert("strixite".into(), Arc::clone(&fake) as Arc<dyn EngineAdapter>);
+        let scheduler = Arc::new(
+            SwapScheduler::new(
+                catalog,
+                ledger,
+                SwapSchedulerConfig {
+                    wait_timeout: Duration::from_secs(5),
+                    gate_poll: Duration::from_millis(10),
+                    gate_timeout: Duration::from_millis(120),
+                    gtt_need_gib: gtt_need,
+                    drain_timeout: drain,
+                    idle_unload: idle,
+                    ..SwapSchedulerConfig::default()
+                },
+                adapters,
+            )
+            .with_state_root(root.clone())
+            .with_active_consumers(Arc::new(ActiveConsumers::new(Duration::from_secs(30))))
+            .with_gtt_source(Arc::new(gtt)),
+        );
+        (scheduler, fake, root)
+    }
+
+    #[tokio::test]
+    async fn strixite_gate_holds_while_gtt_is_starved_then_passes_on_drain() {
+        let calls = Arc::new(std::sync::atomic::AtomicU64::new(0));
+        let counter = Arc::clone(&calls);
+        let (scheduler, _fake, _root) =
+            scheduler_strixite("gtt-drain", move || {
+                // Two polls starved (a killed predecessor still holds GTT),
+                // then the mapping returns.
+                if counter.fetch_add(1, Ordering::SeqCst) < 2 {
+                    10.0
+                } else {
+                    100.0
+                }
+            }, 88.0, Duration::from_secs(5), Duration::ZERO);
+        let outcome = scheduler.ensure("sx").await.unwrap();
+        assert!(outcome.spawned(), "spawn proceeds once GTT drains");
+        assert!(calls.load(Ordering::SeqCst) >= 3, "the gate actually polled");
+        let states = scheduler.status().models;
+        assert_eq!(states.iter().find(|m| m.id == "sx").unwrap().state, "ready");
+    }
+
+    #[tokio::test]
+    async fn gtt_drain_expiry_fails_named_and_names_the_hazard() {
+        let (scheduler, _fake, _root) =
+            scheduler_strixite("gtt-expiry", || 10.0, 88.0, Duration::from_millis(80), Duration::ZERO);
+        let error = scheduler.ensure("sx").await.unwrap_err();
+        match error.downcast_ref::<SwapError>() {
+            Some(SwapError::DrainTimeout { model, need_gib, free_gib, .. }) => {
+                assert_eq!(model, "sx");
+                assert_eq!(*need_gib, 88.0);
+                assert_eq!(*free_gib, 10.0);
+            }
+            other => panic!("expected DrainTimeout, got {other:?}"),
+        }
+        let text = error.to_string();
+        assert!(text.contains("blocked:gtt-drain"), "{text}");
+        assert!(text.contains("holds its GTT"), "{text}");
+        // The audit trail named the hazard from the first poll onward.
+        let status = scheduler.status();
+        let events = status.models.iter().find(|m| m.id == "sx").unwrap();
+        assert_eq!(events.state, "failed", "gate expiry marks the model failed");
+    }
+
+    #[tokio::test]
+    async fn gtt_gate_never_touches_non_strixite_engines() {
+        // gtt_need 88 while GTT reads 0: a `fake` engine entry must be
+        // completely unaffected (the probe is not even consulted).
+        let (catalog, root) = catalog_with(&[("fx", "")]);
+        let ledger = Arc::new(BudgetLedger::load(root.join(BUDGET_FILE)).unwrap());
+        let fake = Arc::new(FakeAdapter::new());
+        let mut adapters: BTreeMap<String, Arc<dyn EngineAdapter>> = BTreeMap::new();
+        adapters.insert("fake".into(), Arc::clone(&fake) as Arc<dyn EngineAdapter>);
+        let scheduler = Arc::new(
+            SwapScheduler::new(
+                catalog,
+                ledger,
+                SwapSchedulerConfig {
+                    gtt_need_gib: 88.0,
+                    ..SwapSchedulerConfig::default()
+                },
+                adapters,
+            )
+            .with_state_root(root.clone())
+            .with_gtt_source(Arc::new(|| 0.0)),
+        );
+        assert!(scheduler.ensure("fx").await.unwrap().spawned());
+    }
+
+    #[tokio::test]
+    async fn idle_unload_evicts_idle_native_strixite_only() {
+        let (scheduler, _fake, root) = scheduler_strixite(
+            "idle",
+            || 100.0,
+            0.0,
+            Duration::from_secs(1),
+            Duration::from_millis(30),
+        );
+        assert!(scheduler.ensure("sx").await.unwrap().spawned());
+        // Not yet: the window has not passed.
+        assert!(scheduler.idle_sweep().is_empty(), "fresh resident stays");
+        tokio::time::sleep(Duration::from_millis(60)).await;
+        assert_eq!(scheduler.idle_sweep(), vec!["sx".to_string()], "idle window evicts");
+        let status = scheduler.status().models;
+        assert_eq!(status.iter().find(|m| m.id == "sx").unwrap().state, "stopped");
+        // A pin keeps the next generation resident too.
+        assert!(scheduler.ensure("sx").await.unwrap().spawned());
+        scheduler.catalog.pin("sx", 10.0).unwrap();
+        tokio::time::sleep(Duration::from_millis(60)).await;
+        assert!(scheduler.idle_sweep().is_empty(), "pinned residents are never idle-unloaded");
+        let _ = root;
+    }
+
+    #[tokio::test]
+    async fn pending_queue_survives_the_daemon() {
+        let (scheduler, _fake, root) = scheduler("queue-persist", &[("qm", "")]);
+        let entry = scheduler.enqueue("qm").expect("queued");
+        let file = root.join("swap_queue.json");
+        assert!(file.exists(), "enqueue mirrors the queue to disk");
+        // A fresh daemon instance over the same state root recovers the queue.
+        let restored = {
+            let ledger2 = Arc::new(BudgetLedger::load(root.join(BUDGET_FILE)).unwrap());
+            let fake2 = Arc::new(FakeAdapter::new());
+            let mut adapters2: BTreeMap<String, Arc<dyn EngineAdapter>> = BTreeMap::new();
+            adapters2.insert("fake".into(), fake2 as Arc<dyn EngineAdapter>);
+            let fresh = SwapScheduler::new(
+                Arc::new(SwapCatalog::load(root.join("swap_catalog.json")).unwrap()),
+                ledger2,
+                SwapSchedulerConfig::default(),
+                adapters2,
+            )
+            .with_state_root(root.clone());
+            fresh.restore_queue()
+        };
+        assert_eq!(restored, vec!["qm".to_string()], "FIFO restore of the pending queue");
+        assert!(!file.exists(), "restore consumes the file");
+        // When the guard leaves, the mirror empties (file removed). The
+        // ensure-path dequeue is `QueueGuard::drop → remove_queue`, exercised
+        // here through its only implementation.
+        scheduler.remove_queue(entry.id);
+        assert!(!file.exists());
     }
 }

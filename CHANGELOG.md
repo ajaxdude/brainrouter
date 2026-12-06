@@ -4,6 +4,53 @@ All notable changes to brainrouter are documented here. Phase tags and per-leg
 revert contract per `docs/design/v2-streamlining.md` ("Rollout, migration, and
 rollback").
 
+## P5 Part B: strixite native engine operations (design `docs/design/p5-ops-redesign.md`)
+
+With `swap.mode: native`, strixite models become first-class swap-catalog residents:
+brainrouter spawns/kills `strix_server` itself, gated on this box's unified-memory
+budget. A killed `strix_server` keeps its GTT mappings (~96–110 GiB) for seconds;
+spawning the next model into that races `hipErrorOutOfMemory` — so the swap gate now
+waits for the drain instead of failing, and the drain wait lives inside the same
+`wait_gate` as the pre-existing `MemAvailable` floor (dual condition, one queue row).
+
+### Added
+
+- **GTT gate** (`platform::gtt_free_gib`, `SwapSchedulerConfig::gtt_need_gib`): a
+  strixite-engine spawn blocks until GTT free ≥ `gtt_need_gib` (and the RAM floor);
+  other engines never consult it. The queue row announces
+  `blocked:gtt-gate: needs GTT free ≥ … GiB` while waiting; expiry fails the
+  ensure `blocked:gtt-drain`.
+  Probe order: `BRAINROUTER_GTT_FREE_GIB` override → injected source →
+  amdgpu sysfs (`gtt_used`/`mem_info_gtt_total`).
+- **Drain expiry** (`SwapError::DrainTimeout` → 503): after `drain_timeout_s`
+  (default 900) the ensure fails naming the hazard; the queue row is preserved,
+  nothing is spawned.
+- **Idle unload** (`SwapSchedulerConfig::idle_unload`, default 900 s; 0 disables):
+  a supervisor-spawned (`Native`) strixite resident with no consumer, no in-flight
+  request, no pin, and no stream in the window is evicted — the time path that
+  frees the budget. Icon-era/external residents are never touched.
+- **Catalog seeds** (`strixite.models` in `brainrouter.yaml`): boot-time,
+  idempotent upsert of strixite entries from weight directories
+  (`<weights_dir>/weights.strixw`).
+- **Queue persistence** (`<state>/swap_queue.json`): the pending ensure queue
+  survives a daemon restart; boot re-enters `ensure` for each restored row.
+- **`v2.0-p9` migration** (`migration::run_v2_p9`): appends the commented
+  `strixite:` defaults block to configs without the key (comments only; snapshot
+  + `.bak`, dry-run preview, `migration restore v2.0-p9`, idempotent).
+
+### Config
+
+```yaml
+strixite:
+  min_mem_available_gib: 30   # unset: BRAINROUTER_STRIXITE_MIN_MEM_GIB / platform profile
+  gtt_need_gib: 88            # unset: BRAINROUTER_STRIXITE_GTT_NEED_GIB (0 = gate off)
+  drain_timeout_s: 900        # unset: BRAINROUTER_STRIXITE_DRAIN_TIMEOUT_S
+  idle_unload_s: 900          # unset: BRAINROUTER_STRIXITE_IDLE_UNLOAD_S
+  models:
+    - id: qwen3.8-flash-next
+      weights_dir: ~/models/strix-infer/converted/Qwen3.8-Flash-Next.U-gdn_in-g128
+```
+
 ## P5 Part C: reviewer failover chain (design `docs/design/p5-ops-redesign.md`)
 
 Review backend selection gains an ordered, health-aware chain. `review.fallback_chain`

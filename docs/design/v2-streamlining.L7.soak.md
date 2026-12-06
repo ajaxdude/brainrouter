@@ -90,8 +90,40 @@ Run 24 h of the normal harness mix (OMP + one cloud-fallback path) on native:
 - Memory: `rocm-smi`/journal GTT trend flat across the window; no double
   residency (each catalog key at most one live pid).
 
+## S8 — strixite native swapping (P5 Part B; required for the strixite flip)
+
+Preconditions: `strixite:` block with `gtt_need_gib`/seeds configured; an
+icon-era external `strix_server` resident on a catalogued port (the adopt rule
+gets exercised by every row below).
+
+1. Boot: seeds enter the catalog (idempotent with existing ids); the external
+   `strix_server` is **adopted** — its pid survives, marked external.
+   EXPECT: zero spawns of a second server on that port.
+2. First request to a seeded strixite model (weights present): gate passes
+   (GTT ≥ need), brainrouter spawns, streams, resident shows `native`.
+3. Swap strixite → strixite (or → a llama_cpp model needing GTT): the killed
+   predecessor's GTT drains while the queue row announces `blocked:gtt-gate`;
+   the spawn proceeds on drain. EXPECT: no
+   `hipErrorOutOfMemory` anywhere, no wedge.
+4. Negative drain row (test config only): set `gtt_need_gib` above the machine's
+   GTT total; request a strixite model. EXPECT: after `drain_timeout_s`, 503
+   naming `blocked:gtt-drain`; queue row cleared on give-up; machine healthy.
+   Restore config + restart.
+5. Idle unload: last stream ends, window passes → WARN `idle unload`, resident
+   `stopped`, GTT frees (watch `gtt_used`). Next request respawns normally.
+6. Queue persistence: enqueue a slow spawn, restart the daemon mid-queue.
+   EXPECT: `swap_queue.json` restored at boot, the model reaches ready, the
+   file is consumed.
+7. The assistant path: brainrouter's own harness session on the strixite model
+   keeps flowing through swaps (cutover re-check + consumer grace; B5.2).
+
+Deferred: first run scheduled with the Part B deploy (native flip); record
+under `## Soak <date>` below when executed.
+
 ## Sign-off
 
 A soak is PASS when S1–S6 pass in one window and S7 runs clean for 24 h.
+For a flip that puts strixite models under native management, S8 must pass in
+the same window.
 Record: host, binary commit, dates, per-row notes, and any deviations —
 under this file's `## Soak <date>` sections.

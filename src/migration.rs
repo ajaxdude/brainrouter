@@ -1311,6 +1311,141 @@ pub fn restore_v2_p8(state_root: &Path, config_path: &Path) -> Result<String> {
     ))
 }
 
+/// The P5 (Part B) phase tag: `brainrouter migration restore v2.0-p9`.
+///
+/// Appends a commented `strixite:` block documenting the native-engine knobs
+/// (GTT gate, drain timeout, idle unload, catalog seeds) to configs that do
+/// not carry the key. Comments only: parsing behavior is unchanged until the
+/// operator uncomments. Idempotent via the marker line.
+pub const PHASE_V2_P9: &str = "v2.0-p9";
+
+/// Marker line that makes `run_v2_p9` idempotent.
+const P9_MARKER: &str = "# v2.0-p9 (P5 Part B): strixite native engine defaults";
+
+const P9_BLOCK: &str = "\
+# v2.0-p9 (P5 Part B): strixite native engine defaults
+# brainrouter spawns/kills strix_server for catalog entries whose weights
+# live under a seed's `weights_dir` (weights.strixw). Gating rules:
+#   gtt_need_gib     - strixite spawns wait until GPU GTT has this much free
+#                      (killed engines release their mappings slowly).
+#   drain_timeout_s  - fail the request (`blocked:gtt-drain`) when the wait
+#                      expires.
+#   idle_unload_s    - unload a native strixite resident this long without a
+#                      consumer (external/icon-era servers are never touched).
+#   min_mem_available_gib - system-RAM floor checked before strixite spawns.
+# Unset keys keep the built-in defaults shown. Restart after editing.
+#strixite:
+#  min_mem_available_gib: 30
+#  gtt_need_gib: 88
+#  drain_timeout_s: 900
+#  idle_unload_s: 900
+#  models: []
+#    # - id: qwen3.8-flash-next
+#    #   weights_dir: ~/models/strix-infer/converted/Qwen3.8-Flash-Next.U-gdn_in-g128
+#    #   ctx: 262144
+#    #   estimate_gib: 32
+";
+
+/// Textual scan: does the document carry a top-level `strixite:` key? Exact
+/// column-0 `strixite:` prefix only — indented keys, bare words, and comments
+/// never match.
+fn has_top_level_strixite(text: &str) -> bool {
+    text.lines().any(|line| line.starts_with("strixite:"))
+}
+
+/// `--dry-run` preview for `v2.0-p9` — describes the append, never writes.
+pub fn preview_v2_p9(config_path: &Path, state_root: &Path) -> Result<Vec<String>> {
+    let mut lines = Vec::new();
+    lines.push(format!("dry-run preview: phase {PHASE_V2_P9} (state untouched)"));
+    let Some(text) = read_config_text(config_path)? else {
+        lines.push(format!(
+            "  no config at {} — migration {PHASE_V2_P9} has nothing to do",
+            config_path.display()
+        ));
+        return Ok(lines);
+    };
+    if text.contains(P9_MARKER) {
+        lines.push(format!(
+            "  {P9_MARKER} already present in {} — nothing to do",
+            config_path.display()
+        ));
+    } else if has_top_level_strixite(&text) {
+        lines.push(format!(
+            "  {} already configures strixite — nothing to do",
+            config_path.display()
+        ));
+    } else {
+        lines.push(format!(
+            "  would append the commented strixite: defaults block to {}",
+            config_path.display()
+        ));
+        lines.push(format!(
+            "  would snapshot the pre-migration config under {}",
+            snapshot_root(state_root, PHASE_V2_P9).display()
+        ));
+    }
+    Ok(lines)
+}
+
+/// The `v2.0-p9` migration: append the commented strixite block. Snapshot +
+/// `.bak` first. Idempotent.
+pub fn run_v2_p9(config_path: &Path, state_root: &Path) -> Result<Vec<String>> {
+    let Some(text) = read_config_text(config_path)? else {
+        return Ok(Vec::new());
+    };
+    if text.contains(P9_MARKER) || has_top_level_strixite(&text) {
+        return Ok(Vec::new());
+    }
+    let original = std::fs::read(config_path)
+        .with_context(|| format!("reading {} for v2.0-p9", config_path.display()))?;
+
+    let snapshot_dir = snapshot_root(state_root, PHASE_V2_P9);
+    std::fs::create_dir_all(&snapshot_dir)
+        .with_context(|| format!("creating {}", snapshot_dir.display()))?;
+    let _ = std::fs::set_permissions(&snapshot_dir, std::fs::Permissions::from_mode(0o700));
+    crate::plugins::store::atomic_write_0600(&snapshot_dir.join("config.yaml"), &original)?;
+
+    if !bak_path(config_path).exists() {
+        // 0600 (not umask-default): the config path can carry key references.
+        crate::plugins::store::atomic_write_0600(&bak_path(config_path), &original)
+            .context("writing config .bak backup")?;
+    }
+
+    let mut out = text.clone();
+    if !out.ends_with('\n') {
+        out.push('\n');
+    }
+    out.push_str(P9_BLOCK);
+    crate::plugins::store::atomic_write_0600(config_path, out.as_bytes())
+        .context("writing migrated config YAML")?;
+    Ok(vec![format!(
+        "appended the commented strixite: defaults block to {}; pre-migration snapshot: {}",
+        config_path.display(),
+        snapshot_dir.display()
+    )])
+}
+
+/// Restore `v2.0-p9`: put the pre-migration YAML back (the appended block
+/// disappears).
+pub fn restore_v2_p9(state_root: &Path, config_path: &Path) -> Result<String> {
+    let root = snapshot_root(state_root, PHASE_V2_P9);
+    let snapshot_config = root.join("config.yaml");
+    if !snapshot_config.exists() {
+        anyhow::bail!(
+            "no {PHASE_V2_P9} migration snapshot found under {}",
+            root.display()
+        );
+    }
+    let bytes = std::fs::read(&snapshot_config)
+        .with_context(|| format!("reading {}", snapshot_config.display()))?;
+    crate::plugins::store::atomic_write_0600(config_path, &bytes)
+        .with_context(|| format!("restoring config to {}", config_path.display()))?;
+    Ok(format!(
+        "restored {PHASE_V2_P9} from {} (config YAML: strixite comment block)",
+        root.display()
+    ))
+}
+
 /// The L4 phase tag: `brainrouter migration restore v2.0-p4`. On first boot it
 /// imports the live llama-swap `config.yaml` into `swap_catalog.json`
 /// (snapshot + dry-run + restore, one stable snapshot directory per phase —
@@ -1524,6 +1659,10 @@ pub fn restore(
     // P5 Part C: p8 owns the config YAML only (review chain key rewrite).
     if phase == PHASE_V2_P8 {
         return restore_v2_p8(state_root, config_path);
+    }
+    // P5 Part B: p9 owns the config YAML only (strixite comment block).
+    if phase == PHASE_V2_P9 {
+        return restore_v2_p9(state_root, config_path);
     }
     // v2 L4: the p4 snapshot holds swap state only (no config/credentials/
     // cards); restoring it must not touch those unrelated files.
@@ -2392,5 +2531,41 @@ models:
         let msg = restore_v2_p8(&state, &config).unwrap();
         assert!(msg.contains("restored"), "{msg}");
         assert_eq!(std::fs::read_to_string(&config).unwrap(), p8_config());
+    }
+
+    const P9_BASE: &'static str = "review:\n  max_iterations: 5\nswap:\n  mode: shim\n  fallback_model: m\n";
+
+    #[test]
+    fn p9_appends_the_strixite_defaults_block_once() {
+        let dir = tempfile::tempdir().unwrap();
+        let config = dir.path().join("brainrouter.yaml");
+        std::fs::write(&config, P9_BASE).unwrap();
+        let state = dir.path().join("state");
+        let actions = run_v2_p9(&config, &state).unwrap();
+        assert_eq!(actions.len(), 1, "{actions:?}");
+        let text = std::fs::read_to_string(&config).unwrap();
+        assert!(text.contains("#strixite:"), "{text}");
+        assert!(text.contains("gtt_need_gib"), "{text}");
+        assert!(text.starts_with(P9_BASE), "existing content byte-preserved: {text}");
+        // Comments only: the config still parses with strixite at defaults.
+        let parsed: crate::config::BrainrouterConfig = serde_yaml::from_str(&text).unwrap();
+        assert_eq!(parsed.strixite.gtt_need_gib, None);
+        assert!(parsed.strixite.models.is_empty());
+        // Idempotent: a second boot is a no-op, file unchanged.
+        let again = run_v2_p9(&config, &state).unwrap();
+        assert!(again.is_empty(), "{again:?}");
+        assert_eq!(std::fs::read_to_string(&config).unwrap(), text);
+        // A config that already declares strixite is left alone.
+        let with_key = dir.path().join("keyed.yaml");
+        std::fs::write(&with_key, "strixite:\n  gtt_need_gib: 40\nswap:\n  mode: shim\n").unwrap();
+        assert!(run_v2_p9(&with_key, &state).unwrap().is_empty());
+        // An INDENTED `strixite:` is some other section's key, not a
+        // top-level one — the block still appends.
+        let indented = dir.path().join("indented.yaml");
+        std::fs::write(&indented, "swap:\n  mode: shim\n  fallback_model: m\nnested:\n  strixite: true\n").unwrap();
+        assert_eq!(run_v2_p9(&indented, &dir.path().join("state-indented")).unwrap().len(), 1, "indented key is not top-level strixite");
+        // Restore: exactly the pre-migration bytes.
+        restore_v2_p9(&state, &config).unwrap();
+        assert_eq!(std::fs::read_to_string(&config).unwrap(), P9_BASE);
     }
 }

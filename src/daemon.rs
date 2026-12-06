@@ -340,6 +340,12 @@ pub async fn run(args: ServeArgs) -> Result<()> {
         )? {
             println!("{line}");
         }
+        for line in brainrouter::migration::preview_v2_p9(
+            &config_path,
+            &brainrouter::paths::brainrouter_state(),
+        )? {
+            println!("{line}");
+        }
         println!("dry-run complete: no state written");
         return Ok(());
     }
@@ -432,6 +438,14 @@ pub async fn run(args: ServeArgs) -> Result<()> {
         &brainrouter::paths::brainrouter_state(),
     )? {
         warn!("Migration {}: {action}", brainrouter::migration::PHASE_V2_P8);
+    }
+    // P5 Part B: append the commented `strixite:` defaults block to configs
+    // without the key (comments only; operator uncomments to enable).
+    for action in brainrouter::migration::run_v2_p9(
+        &config_path,
+        &brainrouter::paths::brainrouter_state(),
+    )? {
+        warn!("Migration {}: {action}", brainrouter::migration::PHASE_V2_P9);
     }
     // Config
     let config = config::load(&config_path)
@@ -737,6 +751,9 @@ pub async fn run(args: ServeArgs) -> Result<()> {
             }
         },
     );
+    // P5 Part B: seed strixite catalog entries from the `strixite:` block
+    // (idempotent — an existing id is never overwritten).
+    seed_strixite_catalog(&swap_catalog, &config.strixite);
     // v2 L7: a native boot must resolve every ex-shim key through the registry.
     // The p4 one-shot import may have run against the default path on a host
     // whose live config lives elsewhere (`swap.config_path`), so an empty
@@ -798,9 +815,12 @@ pub async fn run(args: ServeArgs) -> Result<()> {
     // supervisor-managed here (strixite on gfx1151, hipfire on gfx1100).
     let fleet = brainrouter::fleet_profile::FleetProfile::for_probe(&platform);
     if let Some(strixite) = &fleet.strixite {
-        let adapter = Arc::new(brainrouter::engine_strixite::StrixiteAdapter::new(
-            strixite.clone(),
-        ));
+        let mut profile = strixite.clone();
+        // P5 Part B: the YAML secondary floor beats the env/adapter default.
+        if let Some(floor) = config.strixite.min_mem_available_gib {
+            profile.min_mem_gib = floor;
+        }
+        let adapter = Arc::new(brainrouter::engine_strixite::StrixiteAdapter::new(profile));
         adapter.reserve_ports(brainrouter::engine_strixite::avoidance_from_catalog(
             &swap_catalog.snapshot(),
         ));
@@ -847,6 +867,17 @@ pub async fn run(args: ServeArgs) -> Result<()> {
     if fleet.strixite.is_some() || fleet.hipfire.is_some() {
         scheduler_config.min_mem_gib = 0.0; // the adapter profile owns the floor
     }
+    // P5 Part B: `strixite:` policy overrides the scheduler defaults (unset
+    // options keep the env/Default values byte-identical to pre-Part-B).
+    if let Some(need) = config.strixite.gtt_need_gib {
+        scheduler_config.gtt_need_gib = need;
+    }
+    if let Some(secs) = config.strixite.drain_timeout_s {
+        scheduler_config.drain_timeout = std::time::Duration::from_secs(secs);
+    }
+    if let Some(secs) = config.strixite.idle_unload_s {
+        scheduler_config.idle_unload = std::time::Duration::from_secs(secs);
+    }
     let external_observer = Arc::new(brainrouter::engine_observer::ExternalObserver::new(
         Arc::new(brainrouter::engine_observer::ProcFsSource),
         brainrouter::swap_scheduler::adoption_dir(),
@@ -883,6 +914,36 @@ pub async fn run(args: ServeArgs) -> Result<()> {
             cleaned = ?adoption.cleaned,
             "Adopted native engines from the previous daemon (no kill, no respawn)"
         );
+    }
+    // P5 Part B (time path): idle-unload tick. The window is minutes-long, so
+    // a 30 s cadence is plenty; `idle_sweep` no-ops when idle_unload is 0.
+    if !swap_scheduler.config.idle_unload.is_zero() {
+        let sweeper = Arc::clone(&swap_scheduler);
+        tokio::spawn(async move {
+            loop {
+                tokio::time::sleep(std::time::Duration::from_secs(30)).await;
+                for id in sweeper.idle_sweep() {
+                    warn!(model = %id, "idle unload: strixite resident evicted (idle window passed)");
+                }
+            }
+        });
+    }
+    // P5 Part B: a pending ensure queue survives the daemon. Re-enter every
+    // queued model exactly as if the client were still waiting.
+    for model in swap_scheduler.restore_queue() {
+        let scheduler = Arc::clone(&swap_scheduler);
+        tokio::spawn(async move {
+            match scheduler.ensure(&model).await {
+                Ok(outcome) => info!(
+                    model = %model,
+                    ?outcome,
+                    "restored queue entry: model is ready"
+                ),
+                Err(error) => {
+                    warn!(model = %model, %error, "restored queue entry: ensure failed")
+                }
+            }
+        });
     }
 
     // v2 L2 plugin subsystem (registry + supervisor + per-plugin UDS RPC).
@@ -1187,6 +1248,63 @@ pub async fn run(args: ServeArgs) -> Result<()> {
 
     serve_result?;
     Ok(())
+}
+
+/// P5 Part B: turn `strixite.models` seeds into `swap_catalog` entries.
+/// Idempotent (an existing id is never touched — operator edits win), and a
+/// seed whose weights file does not exist is a warning, never a boot failure
+/// (the box may not own every seeded model).
+///
+/// Seeding is deliberately independent of `swap.mode`: entries are inert in
+/// shim mode (no native spawn path runs), and pre-seeding means the L7 flip
+/// takes effect on restart with no config second pass.
+fn seed_strixite_catalog(
+    catalog: &brainrouter::swap_catalog::SwapCatalog,
+    cfg: &config::StrixiteConfig,
+) {
+    for seed in &cfg.models {
+        if catalog.has_entry(&seed.id) {
+            continue;
+        }
+        let weights = brainrouter::model_downloads::expand_tilde(&seed.weights_dir.display().to_string())
+            .join("weights.strixw");
+        if !weights.exists() {
+            warn!(
+                model = %seed.id,
+                weights = %weights.display(),
+                "strixite seed skipped: weights file not found (id not catalogued)"
+            );
+            continue;
+        }
+        let mut files = vec![weights.display().to_string()];
+        for extra in [seed.ngram.as_ref(), seed.vision.as_ref()].into_iter().flatten() {
+            let path = brainrouter::model_downloads::expand_tilde(&extra.display().to_string());
+            if path.exists() {
+                files.push(path.display().to_string());
+            } else {
+                warn!(
+                    model = %seed.id,
+                    file = %path.display(),
+                    "strixite seed companion file missing; entry proceeds without it"
+                );
+            }
+        }
+        let mut entry = brainrouter::swap_catalog::CatalogEntry::default();
+        entry.id = seed.id.clone();
+        entry.engine = brainrouter::engine_strixite::ENGINE.to_string();
+        entry.files = files;
+        entry.ctx = Some(seed.ctx.unwrap_or(262_144));
+        entry.vram_estimate_gib = Some(seed.estimate_gib.unwrap_or(32.0));
+        entry.provenance.source = "strixite-seed".to_string();
+        match catalog.upsert_entry(entry) {
+            Ok(()) => info!(
+                model = %seed.id,
+                weights = %seed.weights_dir.display(),
+                "strixite seed: cataloged as a native swap model (v2 Part B)"
+            ),
+            Err(error) => warn!(model = %seed.id, %error, "strixite seed: catalog upsert failed"),
+        }
+    }
 }
 
 #[cfg(test)]

@@ -1473,19 +1473,13 @@ impl Router {
                     Some(handle) => swap.ensure_with_cancel(&resolved, Some(handle)).await,
                     None => swap.ensure(&resolved).await,
                 };
-                // Shim mode: the shim serves local traffic, so the supervisor's
-                // verdict is advisory here. A catalog entry in an undecided
-                // group makes `ensure` refuse with `blocked:groups-pending`,
-                // which must not deny a request the shim can serve. Native mode
-                // keeps `ensure` authoritative: its error is the answer.
-                //
-                // The attempt is not skipped outright: it still records the
-                // in-flight row and residency, which stream pinning and eviction
-                // rely on even when the shim does the serving.
-                // Native: the supervisor's verdict is the answer. Shim: an
-                // `ensure` error (a catalog entry in an undecided group refuses
-                // with `blocked:groups-pending`) must not deny a request the
-                // shim can serve, so it falls through to the shim path below.
+                // `ensure` runs in both modes so its in-flight row and
+                // residency exist for stream pinning, eviction, and the ACS span
+                // an in-process review must hold. Its *verdict* is only
+                // authoritative in native mode. In shim mode the shim serves
+                // local traffic, so a refusal (a catalog entry in an undecided
+                // group answers `blocked:groups-pending`) must not deny a
+                // request the shim can serve: fall through to it below.
                 let outcome = match attempted {
                     Ok(outcome) => Some(outcome),
                     Err(error) if self.swap_mode.is_native() => return Err(error),

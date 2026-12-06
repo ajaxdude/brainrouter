@@ -438,8 +438,17 @@ async fn call_llm_for_review(
     let mut skipped: Vec<String> = Vec::new();
     let mut primary_error: Option<String> = None;
 
-    let mut outcome =
-        review_attempt(router, &prompt, choice, session_id, project_dir, max_output_tokens, allow_local_fallback).await;
+    let mut outcome = review_attempt(
+        router,
+        &prompt,
+        choice,
+        session_id,
+        project_dir,
+        max_output_tokens,
+        allow_local_fallback,
+    )
+    .await;
+
     let mut chain_iter = fallback_chain.iter();
     let (provider_response, route_info, served_selector) = loop {
         match outcome {
@@ -508,8 +517,17 @@ async fn call_llm_for_review(
                         );
                         primary_error.get_or_insert(error_text);
                         failed_hops.push(sel.clone());
-                        outcome =
-                            review_attempt(router, &prompt, member, session_id, project_dir, max_output_tokens, allow_local_fallback).await;
+                        outcome = review_attempt(
+                            router,
+                            &prompt,
+                            member,
+                            session_id,
+                            project_dir,
+                            max_output_tokens,
+                            allow_local_fallback,
+                        )
+                        .await;
+
                     }
                 }
             }

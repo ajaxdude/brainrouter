@@ -278,6 +278,34 @@ for new requests/reviews. Existing reviews retain their initial Reviewer.
 Benchmark database-path changes and repair of unavailable storage/settings need
 a restart; see the persistence and availability sections below.
 
+### strixite native engine (P5)
+
+With `swap.mode: native`, brainrouter spawns and kills `strix_server` itself —
+strixite models are swap-catalog residents like any llama-server model, with
+brainrouter owning swaps, idle unload, and eviction. Declare them once in
+`brainrouter.yaml`:
+
+```yaml
+strixite:
+  gtt_need_gib: 88            # GTT free required before a strixite spawn
+  drain_timeout_s: 900        # give up (blocked:gtt-drain) after this drain wait
+  idle_unload_s: 900          # unload a resident idle this long (0 = never)
+  models:
+    - id: qwen3.8-flash-next  # enters the swap catalog at boot (idempotent)
+      weights_dir: ~/models/strix-infer/converted/Qwen3.8-Flash-Next.U-gdn_in-g128
+```
+
+A killed `strix_server` holds its GTT mappings for seconds; the spawn gate waits
+for the drain (dual condition with the `MemAvailable` floor) instead of racing an
+OOM, and fails the request — never the machine — if the drain never completes.
+Pending ensure requests survive a daemon restart. Engine-level environment
+overrides (`BRAINROUTER_STRIXITE_MIN_MEM_GIB`, `BRAINROUTER_STRIXITE_GTT_NEED_GIB`,
+`BRAINROUTER_STRIXITE_DRAIN_TIMEOUT_S`, `BRAINROUTER_STRIXITE_IDLE_UNLOAD_S`,
+diagnostic pin `BRAINROUTER_GTT_FREE_GIB`) remain for existing deployments and
+debugging; new deployments should use the `strixite:` block. The boot default
+stays `shim` until the L7 soak (`docs/design/v2-streamlining.L7.soak.md`) records
+a native pass.
+
 ---
 
 ## Connect your harness

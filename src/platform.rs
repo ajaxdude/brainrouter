@@ -517,6 +517,49 @@ pub fn mem_available_gib() -> f64 {
     value
 }
 
+/// GTT **free** in GiB (P5 Part B: the real budget for `strix_server`
+/// placement). A killed `strix_server` keeps its ~100 GiB GTT mapping alive
+/// for seconds after exit, so this — not `MemAvailable` and certainly not the
+/// VRAM carve-out — is what a too-early spawn races against. Reads the largest
+/// `gtt_total - gtt_used` across amdgpu cards. `BRAINROUTER_GTT_FREE_GIB`
+/// overrides it for fixtures.
+pub fn gtt_free_gib() -> f64 {
+    if let Some(value) = std::env::var("BRAINROUTER_GTT_FREE_GIB")
+        .ok()
+        .and_then(|v| v.parse::<f64>().ok())
+    {
+        return value;
+    }
+    #[cfg(target_os = "linux")]
+    let value: f64 = {
+        let mut best = 0.0_f64;
+        if let Ok(entries) = std::fs::read_dir("/sys/class/drm") {
+            for entry in entries.flatten() {
+                let device = entry.path().join("device");
+                let read = |name: &str| -> Option<f64> {
+                    std::fs::read_to_string(device.join(name))
+                        .ok()?
+                        .trim()
+                        .parse()
+                        .ok()
+                };
+                if let (Some(total), Some(used)) =
+                    (read("mem_info_gtt_total"), read("mem_info_gtt_used"))
+                {
+                    let free = (total - used).max(0.0) / 1024.0 / 1024.0 / 1024.0;
+                    if free > best {
+                        best = free;
+                    }
+                }
+            }
+        }
+        best
+    };
+    #[cfg(not(target_os = "linux"))]
+    let value = 0.0_f64;
+    value
+}
+
 /// GTT budget from the kernel (Strix Halo unified memory): `ttm.pages_limit`
 /// (pages of 4 KiB) or `amdgpu.gttsize` (MiB). Kernel cmdline wins over sysfs
 /// because it is what the running kernel actually applied.

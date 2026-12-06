@@ -99,6 +99,12 @@ seconds; a too-early spawn hits `hipErrorOutOfMemory` and can hang holding memor
   the ensure fails with a named error (`SwapError::DrainTimeout`) and the queue is preserved.
 - A wedged failed spawn is SIGKILLed and its GTT waited out exactly like a planned kill.
 
+Shipped note: the drain wait lives **inside** `wait_gate` — it is the same bounded
+poll loop as the `MemAvailable` floor (dual condition, one queue row; the waiting
+row announces `blocked:gtt-gate`, expiry fails `blocked:gtt-drain`), not a
+separate kill→spawn coupling. The next ensure's gate therefore *is* the post-kill
+drain wait.
+
 ### B3. Idle unload
 - Scheduler gains an idle timer per entry (`idle_unload_s`, strixite default 900 s from B1):
   when no active consumer for the window, evict. This is what frees the ~100 GiB for llama_cpp
