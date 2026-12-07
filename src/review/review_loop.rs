@@ -4,7 +4,7 @@
 //! chat-completion requests go through, so review calls benefit from the same
 //! circuit breaker and stall detection.
 
-use anyhow::{bail, Result};
+use anyhow::{bail, Context, Result};
 use serde::Deserialize;
 use std::sync::Arc;
 use tracing::{info, warn};
@@ -15,11 +15,7 @@ use crate::{
     types::{ChatCompletionRequest, ChatMessage},
 };
 
-use super::{
-    admission,
-    context,
-    prompt::build_review_prompt,
-};
+use super::{admission, context, prompt::build_review_prompt};
 
 /// Structured response the LLM is instructed to return.
 #[derive(Debug, Deserialize)]
@@ -156,6 +152,9 @@ pub async fn run_loop(
     }
 
     let mut iteration_count: u32 = 0;
+    // Retries of a transient failure, kept here rather than inferred from the
+    // session history: a reviewer turn may quote any string.
+    let mut transient_retries_used: usize = 0;
     let mut status = ReviewStatus::Pending;
     let mut feedback = String::new();
     let mut escalation_reason: Option<EscalationReason> = None;
@@ -164,16 +163,38 @@ pub async fn run_loop(
 
     while iteration_count < config.max_iterations {
         iteration_count += 1;
-        info!(session_id, iteration = iteration_count, max_iterations = config.max_iterations, "Review iteration");
+        info!(
+            session_id,
+            iteration = iteration_count,
+            max_iterations = config.max_iterations,
+            "Review iteration"
+        );
 
         // Gather context fresh each iteration (git diff may change).
         // context::gather runs blocking I/O (git diff, fs reads); run off the async executor.
         let project_dir_owned = project_dir.to_string();
         let ctx = tokio::task::spawn_blocking(move || context::gather(&project_dir_owned))
             .await
-            .unwrap_or_else(|_| context::ReviewContext { prd: None, git_diff: String::new(), agents_content: None });
+            .unwrap_or_else(|_| context::ReviewContext {
+                prd: None,
+                prd_cut: false,
+                readme: None,
+                readme_cut: false,
+                git_diff: String::new(),
+                // Nothing was gathered, so nothing can be trusted as complete.
+                git_diff_incomplete: true,
+                agents_content: None,
+            });
 
-        let built = build_review_prompt(&ctx, task_id, summary, details, &session_history, design_content.as_deref(), is_local);
+        let built = build_review_prompt(
+            &ctx,
+            task_id,
+            summary,
+            details,
+            &session_history,
+            design_content.as_deref(),
+            is_local,
+        );
 
         // Totality (token budget): if the task + criteria alone exceed the
         // reviewer's context window, do not call the LLM — terminally escalate.
@@ -218,6 +239,24 @@ pub async fn run_loop(
         match result {
             Err(e) => {
                 warn!(session_id, error = %e, "LLM call failed during review");
+                // A failed call is retried while iterations remain — unless the
+                // failure is deterministic. An output budget spent on reasoning
+                // ends at `finish_reason=length` every time; the message itself
+                // says it needs a configuration change, so a second 32k-token
+                // attempt is a certain repeat.
+                let retryable = is_transient_failure(&e);
+                let transient_retries_used = session_history
+                    .iter()
+                    .filter(|turn| turn.contains(TRANSIENT_RETRY_NOTE))
+                    .count();
+                if retryable
+                    && transient_retries_used < MAX_TRANSIENT_RETRIES
+                    && iteration_count < config.max_iterations
+                {
+                    session_history.push(format!("{TRANSIENT_RETRY_NOTE}: {}", e));
+                    sessions.increment_iteration(session_id);
+                    continue;
+                }
                 status = ReviewStatus::Escalated;
                 escalation_reason = Some(EscalationReason::LlmError);
                 feedback = format!("LLM error: {}", e);
@@ -241,8 +280,11 @@ pub async fn run_loop(
                 break;
             }
             Ok((raw_text, route_info, served_selector)) => {
-                let review_model =
-                    format!("requested {}; actual {}", served_selector, route_info.display());
+                let review_model = format!(
+                    "requested {}; actual {}",
+                    served_selector,
+                    route_info.display()
+                );
 
                 // Parse the JSON response from the LLM
                 match parse_llm_response(&raw_text) {
@@ -257,9 +299,11 @@ pub async fn run_loop(
                         } else {
                             None
                         };
-                        if truncated_required
-                            && matches!(status, ReviewStatus::Approved | ReviewStatus::NeedsRevision)
-                        {
+                        // An approval claims the whole change was seen; lost or
+                        // withheld evidence makes that claim false. A
+                        // `needs_revision` names defects it did see, so it stays
+                        // actionable — that is what the prompt promises.
+                        if truncated_required && status == ReviewStatus::Approved {
                             status = ReviewStatus::Escalated;
                             reason = Some(EscalationReason::TruncatedEvidence);
                             feedback = format!(
@@ -381,7 +425,7 @@ async fn review_attempt(
             ChatMessage {
                 role: "system".to_string(),
                 content: Some(serde_json::Value::String(
-                    crate::review::prompt::REVIEW_SYSTEM_MESSAGE.to_string()
+                    crate::review::prompt::REVIEW_SYSTEM_MESSAGE.to_string(),
                 )),
                 name: None,
                 tool_calls: None,
@@ -471,6 +515,24 @@ async fn call_llm_for_review(
             }
             Err(e) => {
                 let error_text = e.to_string();
+                // The chain is a credit-outage hop, not a general retry: a
+                // resolution or outage error must surface on the primary,
+                // or the owner's chosen reviewer is silently replaced.
+                if !may_walk_chain(&e) {
+                    let mut msg = match &primary_error {
+                        None => format!("review failed on primary backend ({error_text})"),
+                        Some(pe) => format!(
+                            "review failed on primary backend ({pe}) then on fallback ({error_text})"
+                        ),
+                    };
+                    if !skipped.is_empty() {
+                        msg += &format!("; skipped unhealthy: {}", skipped.join(", "));
+                    }
+                    // Keep the typed error in the chain: anyhow's downcast
+                    // traverses context, and `is_transient_failure` reads the
+                    // provider's status to decide whether a retry is wasted.
+                    return Err(e).context(msg);
+                }
                 match chain_iter.next() {
                     None => {
                         // Chain exhausted (or never configured): terminal —
@@ -527,7 +589,6 @@ async fn call_llm_for_review(
                             allow_local_fallback,
                         )
                         .await;
-
                     }
                 }
             }
@@ -542,6 +603,11 @@ async fn call_llm_for_review(
         ProviderResponse::Stream(mut stream) => {
             let mut collected = String::new();
             let mut byte_buf = Vec::new();
+            // A reasoning model can spend the whole output budget thinking and
+            // end with no content. That is not a malformed review: name it, or
+            // the escalation says "could not parse JSON" and blames the parser.
+            let mut finish_reason = String::new();
+            let mut reasoning_chars = 0usize;
 
             'outer: while let Some(chunk_result) = stream.next().await {
                 let chunk = chunk_result?;
@@ -558,14 +624,32 @@ async fn call_llm_for_review(
                             break 'outer;
                         }
                         if let Ok(parsed) = serde_json::from_str::<serde_json::Value>(json_str) {
-                            if let Some(content) = parsed
-                                .get("choices")
-                                .and_then(|c| c.get(0))
-                                .and_then(|c| c.get("delta"))
-                                .and_then(|d| d.get("content"))
-                                .and_then(|c| c.as_str())
-                            {
-                                collected.push_str(content);
+                            if let Some(choice) = parsed.get("choices").and_then(|c| c.get(0)) {
+                                if let Some(content) = choice
+                                    .get("delta")
+                                    .and_then(|d| d.get("content"))
+                                    .and_then(|c| c.as_str())
+                                {
+                                    collected.push_str(content);
+                                }
+                                if let Some(reason) =
+                                    choice.get("finish_reason").and_then(|r| r.as_str())
+                                {
+                                    finish_reason.clear();
+                                    finish_reason.push_str(reason);
+                                }
+                                // Vendors spell thinking differently: GLM and
+                                // others stream `reasoning`, OpenAI-compatible
+                                // endpoints stream `reasoning_content`.
+                                for key in ["reasoning_content", "reasoning"] {
+                                    if let Some(thought) = choice
+                                        .get("delta")
+                                        .and_then(|d| d.get(key))
+                                        .and_then(|r| r.as_str())
+                                    {
+                                        reasoning_chars += thought.chars().count();
+                                    }
+                                }
                             }
                         }
                     }
@@ -593,13 +677,38 @@ async fn call_llm_for_review(
                 }
             }
 
+            if collected.trim().is_empty() {
+                let said = if reasoning_chars > 0 && finish_reason == "length" {
+                    format!(
+                        "the model spent its {max_output_tokens}-token output budget on {reasoning_chars} characters of reasoning (finish_reason={finish_reason}) and returned no review text; raise the output budget or pick a model that answers directly"
+                    )
+                } else if reasoning_chars > 0 {
+                    format!(
+                        "the model thought for {reasoning_chars} characters and wrote nothing (finish_reason={})",
+                        if finish_reason.is_empty() { "unknown" } else { &finish_reason }
+                    )
+                } else {
+                    format!(
+                        "the model returned no text (finish_reason={})",
+                        if finish_reason.is_empty() {
+                            "unknown"
+                        } else {
+                            &finish_reason
+                        }
+                    )
+                };
+                return Err(anyhow::Error::new(EmptyReview {
+                    finish_reason: finish_reason.clone(),
+                    said,
+                }));
+            }
             Ok((collected, route_info, served_selector))
         }
     }
 }
 
 /// Standing markers of an exhausted balance/quota (vendor wording varies).
-const QUOTA_MARKERS: [&str; 7] = [
+const QUOTA_MARKERS: [&str; 8] = [
     "insufficient credit",
     "insufficient_quota",
     "out of credit",
@@ -607,11 +716,79 @@ const QUOTA_MARKERS: [&str; 7] = [
     "credits exhausted",
     "quota exceeded",
     "exceeded your quota",
+    // Synthetic's exact wording for a spent subscription. The owner's rule is
+    // "GLM while I have credits, DeepSeek 4.1 when I do not"; a generic
+    // "try again later" is advice, not a signal, and must not move a review.
+    "exceeded your subscription rate limits",
 ];
 
 fn has_quota_marker(text: &str) -> bool {
     let text = text.to_ascii_lowercase();
     QUOTA_MARKERS.iter().any(|needle| text.contains(needle))
+}
+
+/// How many times one review may retry a failure that might pass next time.
+/// Capped independently of `max_iterations`: a backend that is hard-down must
+/// not spend the whole budget at full price.
+const MAX_TRANSIENT_RETRIES: usize = 1;
+
+/// Session-history tag for a retried transient failure.
+const TRANSIENT_RETRY_NOTE: &str = "transient failure, retrying";
+
+/// The reviewer answered nothing and stopped at its output-token limit: a
+/// deterministic failure, kept typed so no wording change can make it a retry.
+#[derive(Debug)]
+struct EmptyReview {
+    finish_reason: String,
+    said: String,
+}
+
+impl std::fmt::Display for EmptyReview {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            f,
+            "reviewer returned an empty review (finish_reason={}): {}",
+            self.finish_reason, self.said
+        )
+    }
+}
+
+impl std::error::Error for EmptyReview {}
+
+/// Whether another full-prompt call has a chance. An allowlist, not the
+/// absence of determinism: everything not named here escalates on the first
+/// failure, which is the contract the review loop documents.
+fn is_transient_failure(error: &anyhow::Error) -> bool {
+    // The reviewer's own length stop: the model saw the request and starved on
+    // its own thinking. A second full prompt repeats it. Typed, so rewording
+    // the message cannot turn a deterministic failure into a retry.
+    if error.downcast_ref::<EmptyReview>().is_some() {
+        return false;
+    }
+    let text = error.to_string();
+    // A dropped stream or a timeout has no HTTP status at all.
+    match error.downcast_ref::<crate::provider::ProviderError>() {
+        Some(http) => {
+            http.status.is_none()
+                || matches!(http.status, Some(408 | 409 | 429 | 500 | 502 | 503 | 504))
+        }
+        // A transport error deeper in the chain.
+        None => {
+            let lower = text.to_ascii_lowercase();
+            lower.contains("timed out")
+                || lower.contains("connection reset")
+                || lower.contains("broken pipe")
+        }
+    }
+}
+
+/// Whether a failed attempt may walk the fallback chain.
+///
+/// Only an exhausted balance licenses the hop. The decision lives in one named
+/// place because it is the difference between "the owner's reviewer answered"
+/// and "another vendor's model answered and nobody was told".
+fn may_walk_chain(error: &anyhow::Error) -> bool {
+    is_credit_exhaustion(error)
 }
 
 /// True when the primary reviewer backend failed because its account is out of
@@ -648,6 +825,16 @@ fn is_credit_exhaustion(error: &anyhow::Error) -> bool {
 /// Extract JSON from LLM response text (may be wrapped in markdown code fences).
 /// Handles truncated output from token limits by attempting to repair the JSON.
 fn parse_llm_response(text: &str) -> Result<LlmReviewResponse> {
+    // Some gateways hand back the model's JSON as a JSON *string*, so every
+    // quote arrives escaped. Unwrap that once before looking for fields.
+    let unwrapped = match serde_json::from_str::<String>(text.trim()) {
+        Ok(inner) => {
+            tracing::warn!("Review response was a double-encoded JSON string; unwrapping");
+            Some(inner)
+        }
+        Err(_) => None,
+    };
+    let text: &str = unwrapped.as_deref().unwrap_or(text);
     // Strip markdown code fences if present
     let json_str = if let Some(start) = text.find("```json") {
         let after = &text[start + 7..];
@@ -684,7 +871,9 @@ fn parse_llm_response(text: &str) -> Result<LlmReviewResponse> {
     // Attempt repair by closing any open string and braces.
     let repaired = repair_truncated_json(json_str);
     if let Ok(parsed) = serde_json::from_str::<LlmReviewResponse>(&repaired) {
-        tracing::warn!("Parsed review response after repairing truncated JSON (token limit likely hit)");
+        tracing::warn!(
+            "Parsed review response after repairing truncated JSON (token limit likely hit)"
+        );
         return Ok(parsed);
     }
 
@@ -763,7 +952,7 @@ fn extract_json_string_field(text: &str, field: &str) -> Option<String> {
         return None;
     }
     let after = &after[1..]; // skip opening quote
-    // Find the closing quote (respecting escapes)
+                             // Find the closing quote (respecting escapes)
     let mut result = String::new();
     let mut chars = after.chars();
     loop {
@@ -776,7 +965,10 @@ fn extract_json_string_field(text: &str, field: &str) -> Option<String> {
                         't' => result.push('\t'),
                         '"' => result.push('"'),
                         '\\' => result.push('\\'),
-                        other => { result.push('\\'); result.push(other); }
+                        other => {
+                            result.push('\\');
+                            result.push(other);
+                        }
                     }
                 } else {
                     break; // truncated escape at end
@@ -793,7 +985,11 @@ fn extract_json_string_field(text: &str, field: &str) -> Option<String> {
             }
         }
     }
-    if !result.is_empty() { Some(result) } else { None }
+    if !result.is_empty() {
+        Some(result)
+    } else {
+        None
+    }
 }
 
 /// Map the LLM's string status to our enum.
@@ -868,6 +1064,28 @@ mod tests {
             status: Some(429),
         });
         assert!(!is_credit_exhaustion(&throttled));
+        // Generic throttle advice is not a spent plan: it must not move a review.
+        let advice = anyhow::Error::new(crate::provider::ProviderError {
+            message: "slow down; upgrade, or try again later".into(),
+            is_backend_fault: false,
+            status: Some(429),
+        });
+        assert!(
+            !is_credit_exhaustion(&advice),
+            "advice is not a quota signal"
+        );
+
+        // Synthetic says "exceeded your subscription rate limits" when the plan
+        // is spent; that is credit exhaustion for this owner, not a throttle.
+        let spent = anyhow::Error::new(crate::provider::ProviderError {
+            message: "manifest returned error status 429 Too Many Requests: {\"error\":\"You've exceeded your subscription rate limits. Upgrade, or try again later.\"}".into(),
+            is_backend_fault: false,
+            status: Some(429),
+        });
+        assert!(
+            is_credit_exhaustion(&spent),
+            "a spent subscription licenses the DeepSeek hop"
+        );
 
         // 429 that carries an exhaustion marker is a credit outage.
         let quota_429 = anyhow::Error::new(crate::provider::ProviderError {
@@ -924,5 +1142,78 @@ mod tests {
         // Even in this repo (a real git root), a missing doc must not resolve.
         let err = resolve_design(&config, ".").unwrap_err();
         assert_eq!(err.0, EscalationReason::DesignUnavailable);
+    }
+}
+
+#[cfg(test)]
+mod chain_policy_tests {
+    use super::{is_credit_exhaustion, is_transient_failure, may_walk_chain};
+    use anyhow::Context as _;
+
+    /// The fallback chain is a credit-outage hop. A reviewer that cannot be
+    /// resolved on the configured card is a configuration fault: it must be
+    /// reported, never papered over by reviewing on another vendor's model.
+    #[test]
+    fn a_resolution_failure_never_licenses_the_hop() {
+        let unresolved = anyhow::anyhow!(
+            "no enabled provider serves `hf:zai-org/GLM-5.3` and no manifest provider is \
+             configured for passthrough"
+        );
+        assert!(!is_credit_exhaustion(&unresolved));
+        assert!(
+            !may_walk_chain(&unresolved),
+            "the gate the loop calls must refuse it"
+        );
+    }
+
+    /// The gate re-wraps a failure with context. The typed provider error must
+    /// survive that, or the 401/403/404 determinism check can never fire on the
+    /// path that actually runs.
+    #[test]
+    fn a_gated_failure_keeps_its_typed_status_through_context() {
+        let typed = anyhow::Error::new(crate::provider::ProviderError {
+            message: "unknown model".into(),
+            is_backend_fault: false,
+            status: Some(404),
+        });
+        let wrapped: anyhow::Error = Err::<(), _>(typed)
+            .context("review failed on primary backend (x)")
+            .unwrap_err();
+        assert!(
+            !super::is_transient_failure(&wrapped),
+            "404 survives the re-wrap"
+        );
+    }
+
+    /// The owner's reviewer answered nothing because it spent its output budget
+    /// thinking. That is a model/budget choice, not an exhausted balance.
+    #[test]
+    fn an_empty_reasoning_budget_failure_never_licenses_the_hop() {
+        let starved = anyhow::Error::new(super::EmptyReview {
+            finish_reason: "length".into(),
+            said: "spent its budget on 119863 characters of reasoning".into(),
+        });
+        assert!(!is_credit_exhaustion(&starved));
+        assert!(!may_walk_chain(&starved));
+        assert!(
+            !is_transient_failure(&starved),
+            "a length stop repeats identically"
+        );
+        // A bad key or an unknown model repeats too; only a transient does not.
+        let unauthorized = anyhow::Error::new(crate::provider::ProviderError {
+            message: "401 Unauthorized".into(),
+            is_backend_fault: false,
+            status: Some(401),
+        });
+        assert!(!is_transient_failure(&unauthorized), "a bad key repeats");
+        let throttled = anyhow::Error::new(crate::provider::ProviderError {
+            message: "429 Too Many Requests".into(),
+            is_backend_fault: false,
+            status: Some(429),
+        });
+        assert!(
+            is_transient_failure(&throttled),
+            "a throttle is worth another call"
+        );
     }
 }

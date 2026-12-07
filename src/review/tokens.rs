@@ -25,10 +25,20 @@
 pub const DEFAULT_DIVISOR: usize = 3;
 /// Conservative local context-window default when the exact `n_ctx` is unknown.
 pub const DEFAULT_LOCAL_CTX: usize = 8192;
-/// Cloud context-window default (Manifest models are large).
+/// Cloud context-window default: the SMALLEST window among the reviewers in
+/// use (GLM-5.3 / GLM-5.3-Flash 128k, DeepSeek V4.1 on DeepInfra 128k). The
+/// budget is a promise the prompt will fit; assuming 200k would hand a 128k
+/// model a context overflow, which is now a deterministic hard escalation.
 pub const DEFAULT_CLOUD_CTX: usize = 128_000;
-/// Upper bound on the review's output reservation (the prior hardcoded value).
-pub const DEFAULT_MAX_OUTPUT: usize = 16_384;
+/// Upper bound on the review's output reservation.
+///
+/// Raised 16 384 → 32 768 → 100 000 on 2026-12-06: a reasoning model spends
+/// output tokens on its thinking before it writes a word, and two measured
+/// reviews ended at `finish_reason=length` with 120-130k characters of
+/// reasoning and no verdict (GLM-5.3 and GLM-5.3-Flash on brainrouter's own
+/// 250 KB of documentation). It is still one global cap; input + output never
+/// exceeds the window, so a smaller model lowers the cap rather than overflows.
+pub const DEFAULT_MAX_OUTPUT: usize = 100_000;
 /// Safety margin as a percent of the context window.
 pub const MARGIN_PERCENT: usize = 10;
 
@@ -50,7 +60,9 @@ pub struct HeuristicCounter {
 
 impl Default for HeuristicCounter {
     fn default() -> Self {
-        HeuristicCounter { divisor: DEFAULT_DIVISOR }
+        HeuristicCounter {
+            divisor: DEFAULT_DIVISOR,
+        }
     }
 }
 
@@ -78,11 +90,16 @@ pub fn context_window(is_local: bool) -> usize {
 }
 
 /// Output reservation for the review response, coupled to the context window so
-/// input+output always fits: `min(DEFAULT_MAX_OUTPUT, ctx/4)`. Preserves the
-/// prior generous cloud value (16384 on a 128k window) while making a small local
-/// window feasible (2048 on 8192).
+/// input+output always fits: `min(DEFAULT_MAX_OUTPUT, ctx/2)`. A cloud window
+/// keeps HALF for the answer, because a reasoning model spends output tokens
+/// thinking before it writes: half the window from 64k up (64 000 on the
+/// 128k reviewer, 100 000 on a 200k one). A small local window keeps a quarter
+/// (2048 on 8192), because it has no reasoning models to feed.
 pub fn output_reserve(ctx: usize) -> usize {
-    DEFAULT_MAX_OUTPUT.min(ctx / 4).max(256)
+    // A reasoning model on a cloud window spends output on thinking before it
+    // writes; a small local window has no room for that and needs the input.
+    let share = if ctx >= 64 * 1024 { 2 } else { 4 };
+    DEFAULT_MAX_OUTPUT.min(ctx / share).max(256)
 }
 
 /// The kind of a review-prompt section — drives priority and protection, rather
@@ -90,6 +107,9 @@ pub fn output_reserve(ctx: usize) -> usize {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SectionKind {
     Prd,
+    /// The repository README: same priority as the PRD, its own label so the
+    /// budget does not misreport where a token went.
+    Documentation,
     ApprovedDesign,
     GitDiff,
     AgentContract,
@@ -120,7 +140,7 @@ impl SectionKind {
         match self {
             SectionKind::GitDiff => 5,
             SectionKind::ApprovedDesign => 4,
-            SectionKind::Prd => 3,
+            SectionKind::Prd | SectionKind::Documentation => 3,
             SectionKind::AgentContract => 2,
             SectionKind::SessionHistory => 1,
             // Protected kinds never enter the droppable ranking.
@@ -133,6 +153,7 @@ impl SectionKind {
     pub fn render_order(self) -> u8 {
         match self {
             SectionKind::Prd => 0,
+            SectionKind::Documentation => 0,
             SectionKind::ApprovedDesign => 1,
             SectionKind::GitDiff => 2,
             SectionKind::AgentContract => 3,
@@ -310,20 +331,26 @@ mod tests {
         assert_eq!(c.count(""), 0);
         assert_eq!(c.count("abc"), 1); // ceil(3/3)
         assert_eq!(c.count("abcd"), 2); // ceil(4/3)
-        // Over-estimates vs a ~4 bytes/token reference (never under-counts).
+                                        // Over-estimates vs a ~4 bytes/token reference (never under-counts).
         let text = "a".repeat(400);
         assert!(c.count(&text) >= 100, "should over-estimate 400 bytes");
     }
 
     #[test]
     fn output_reserve_couples_to_context() {
-        assert_eq!(output_reserve(128_000), DEFAULT_MAX_OUTPUT); // cloud unchanged
-        assert_eq!(output_reserve(8192), 2048); // local made feasible
+        assert_eq!(output_reserve(8_192), 2_048); // local: a quarter, no reasoning to feed
+        assert_eq!(output_reserve(128_000), 64_000); // the reviewer window, half for the answer
+        assert_eq!(output_reserve(200_000), DEFAULT_MAX_OUTPUT); // the cap on a 200k window
+        assert_eq!(output_reserve(512_000), DEFAULT_MAX_OUTPUT); // the cap holds on a huge window
         assert!(output_reserve(1000) >= 250); // never zero
     }
 
     fn sec(kind: SectionKind, body: &str) -> Section {
-        Section { kind, text: format!("# {:?}\n\n{}", kind, body), upstream_truncated: false }
+        Section {
+            kind,
+            text: format!("# {:?}\n\n{}", kind, body),
+            upstream_truncated: false,
+        }
     }
 
     #[test]
@@ -372,7 +399,10 @@ mod tests {
 
     #[test]
     fn upstream_truncation_flag_sets_the_evidence_flag() {
-        let mut diff = sec(SectionKind::GitDiff, "some diff that mentions [WARNING: truncated in its own text");
+        let mut diff = sec(
+            SectionKind::GitDiff,
+            "some diff that mentions [WARNING: truncated in its own text",
+        );
         diff.upstream_truncated = true;
         let sections = vec![
             diff,
@@ -388,14 +418,20 @@ mod tests {
     fn a_diff_literally_containing_the_marker_but_not_truncated_does_not_flag() {
         // Regression: string-sniffing would false-positive here; the explicit
         // flag must not.
-        let diff = sec(SectionKind::GitDiff, "+ let warning = \"[WARNING: truncated to {}KB\";");
+        let diff = sec(
+            SectionKind::GitDiff,
+            "+ let warning = \"[WARNING: truncated to {}KB\";",
+        );
         let sections = vec![
             diff,
             sec(SectionKind::TaskDetails, "task"),
             sec(SectionKind::Criteria, "criteria"),
         ];
         let plan = plan_budget(sections, 128_000, &heur(), 50);
-        assert!(!plan.truncated_required, "a non-truncated diff must not flag on literal text");
+        assert!(
+            !plan.truncated_required,
+            "a non-truncated diff must not flag on literal text"
+        );
     }
 
     #[test]
