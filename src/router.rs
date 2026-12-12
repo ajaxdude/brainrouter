@@ -68,6 +68,28 @@ const LARGE_REQUEST_TOKENS: u64 = 4096;
 
 /// The additive event record of the decision slot for one request (L3:
 /// `decision {route, tier, confidence}` + `rationale` + `decision_fallback`).
+/// A cloud reviewer route could not be served and local fallback was off.
+/// Typed so the review loop can tell an open breaker (the primary was skipped,
+/// never dialed) from other failures without re-parsing the message.
+#[derive(Debug)]
+pub struct CloudReviewerUnavailable {
+    pub provider: String,
+    pub reason: String,
+    pub circuit_open: bool,
+}
+
+impl std::fmt::Display for CloudReviewerUnavailable {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            f,
+            "cloud reviewer route: provider `{}` unavailable ({}); local fallback is disabled",
+            self.provider, self.reason
+        )
+    }
+}
+
+impl std::error::Error for CloudReviewerUnavailable {}
+
 #[derive(Debug, Clone, Serialize)]
 pub struct SlotEvent {
     pub decision: DecisionEvent,
@@ -1681,6 +1703,7 @@ impl Router {
                         format!("cloud unavailable: {error}"),
                         None,
                         None,
+                        false,
                     )
                     .await;
             }
@@ -1705,6 +1728,9 @@ impl Router {
         let budget_event = self.budget_event(&record);
 
         let mut primary_error: Option<String> = None;
+        // Decided before any dial: the primary was skipped because its breaker
+        // was already open, not because this request failed and opened it.
+        let mut skipped_open_breaker = false;
         if self
             .budget
             .stop_exhausted(&record.id, record.monthly_budget_usd, record.budget_mode)
@@ -1721,6 +1747,7 @@ impl Router {
         } else if !self.health.is_healthy(&record.id) {
             warn!(provider = %record.id, "Provider circuit open, skipping");
             primary_error = Some(format!("provider `{}` circuit open", record.id));
+            skipped_open_breaker = true;
         }
 
         let mut model_key = requested_cloud_model.clone();
@@ -1805,6 +1832,7 @@ impl Router {
             primary_error.unwrap_or_else(|| "provider unavailable".to_string()),
             hop,
             budget_event,
+            skipped_open_breaker,
         )
         .await
     }
@@ -1821,6 +1849,7 @@ impl Router {
         error: String,
         hop: Option<crate::routing_events::HopInfo>,
         budget_event: Option<crate::routing_events::BudgetEvent>,
+        skipped_open_breaker: bool,
     ) -> Result<(ProviderResponse, RouteInfo)> {
         // Reviewer calls default to allow_local_fallback=false (PRD H3: a
         // cloud reviewer must not silently execute on a local model — wrong
@@ -1829,11 +1858,11 @@ impl Router {
         // RouteInfo provenance either way.
         {
             if !allow_local_fallback {
-                anyhow::bail!(
-                    "cloud reviewer route: provider `{}` unavailable ({}); local fallback is disabled",
-                    record.id,
-                    error
-                );
+                return Err(anyhow::Error::new(CloudReviewerUnavailable {
+                    provider: record.id.clone(),
+                    reason: error,
+                    circuit_open: skipped_open_breaker,
+                }));
             }
             request.model = self.fallback_model.clone();
             let model_key = self.fallback_model.clone();

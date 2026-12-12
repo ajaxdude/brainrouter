@@ -489,9 +489,12 @@ async fn call_llm_for_review(
         session_id,
         project_dir,
         max_output_tokens,
-        allow_local_fallback,
+        allow_local_fallback && choice.backend() == "local",
     )
     .await;
+    // The local leg is the last resort: it runs only once the chain is spent,
+    // so a rate-limited cloud reviewer hops to the next cloud vendor first.
+    let mut local_tried = !allow_local_fallback;
 
     let mut chain_iter = fallback_chain.iter();
     let (provider_response, route_info, served_selector) = loop {
@@ -534,6 +537,26 @@ async fn call_llm_for_review(
                     return Err(e).context(msg);
                 }
                 match chain_iter.next() {
+                    None if !local_tried => {
+                        local_tried = true;
+                        warn!(
+                            session_id,
+                            error = %error_text,
+                            "review chain spent; trying the local leg (review.allow_local_fallback)"
+                        );
+                        primary_error.get_or_insert(error_text);
+                        failed_hops.push("local".to_string());
+                        outcome = review_attempt(
+                            router,
+                            &prompt,
+                            choice,
+                            session_id,
+                            project_dir,
+                            max_output_tokens,
+                            true,
+                        )
+                        .await;
+                    }
                     None => {
                         // Chain exhausted (or never configured): terminal —
                         // the loop escalates. The last hop's error text closes
@@ -586,7 +609,7 @@ async fn call_llm_for_review(
                             session_id,
                             project_dir,
                             max_output_tokens,
-                            allow_local_fallback,
+                            false,
                         )
                         .await;
                     }
@@ -784,11 +807,24 @@ fn is_transient_failure(error: &anyhow::Error) -> bool {
 
 /// Whether a failed attempt may walk the fallback chain.
 ///
-/// Only an exhausted balance licenses the hop. The decision lives in one named
+/// An exhausted balance licenses the hop, and so does an open breaker on the
+/// primary: once failures open it, the primary is never dialed, its quota error
+/// never reaches this check, and every review would escalate. The served selector still records the hop ("fell back to ..."),
+/// so the owner is told which model answered. The decision lives in one named
 /// place because it is the difference between "the owner's reviewer answered"
 /// and "another vendor's model answered and nobody was told".
 fn may_walk_chain(error: &anyhow::Error) -> bool {
-    is_credit_exhaustion(error)
+    is_credit_exhaustion(error) || is_open_circuit(error)
+}
+
+/// The primary was skipped without being dialed because its breaker is open.
+/// Read from the router's typed error, never from the message text.
+fn is_open_circuit(error: &anyhow::Error) -> bool {
+    error.chain().any(|cause| {
+        cause
+            .downcast_ref::<crate::router::CloudReviewerUnavailable>()
+            .is_some_and(|unavailable| unavailable.circuit_open)
+    })
 }
 
 /// True when the primary reviewer backend failed because its account is out of
@@ -1164,6 +1200,36 @@ mod chain_policy_tests {
             !may_walk_chain(&unresolved),
             "the gate the loop calls must refuse it"
         );
+    }
+
+    /// Repeated credit failures open the primary's circuit; the next review
+    /// never dials it and sees only "circuit open". That must still reach the
+    /// configured fallback instead of escalating every review.
+    #[test]
+    fn an_open_primary_circuit_licenses_the_hop() {
+        let open: anyhow::Error = Err::<(), _>(anyhow::Error::new(
+            crate::router::CloudReviewerUnavailable {
+                provider: "manifest".into(),
+                reason: "provider `manifest` circuit open".into(),
+                circuit_open: true,
+            },
+        ))
+        .context("review failed on primary backend (x)")
+        .unwrap_err();
+        assert!(!is_credit_exhaustion(&open));
+        assert!(may_walk_chain(&open));
+    }
+
+    /// A primary that was dialed and failed is not an open breaker, whatever
+    /// its reason text says.
+    #[test]
+    fn a_dialed_primary_failure_is_not_an_open_circuit() {
+        let dialed = anyhow::Error::new(crate::router::CloudReviewerUnavailable {
+            provider: "manifest".into(),
+            reason: "upstream said circuit open".into(),
+            circuit_open: false,
+        });
+        assert!(!may_walk_chain(&dialed));
     }
 
     /// The gate re-wraps a failure with context. The typed provider error must
