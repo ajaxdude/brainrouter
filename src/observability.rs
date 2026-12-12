@@ -4,6 +4,7 @@
 //! Benchmark references are operator-selected, never inferred from model names.
 
 use crate::benchmark::{BenchmarkError, BenchmarkStore};
+use crate::endpoint_support;
 use crate::inflight::InflightRow;
 use crate::routing_events::{RouteEvent, Stage};
 use bytes::Bytes;
@@ -391,12 +392,8 @@ fn validate_text(value: &str, name: &str, max: usize) -> Result<(), String> {
     Ok(())
 }
 
-async fn fetch_json(client: &reqwest::Client, url: &str) -> Result<Value, String> {
-    let mut response = client
-        .get(url)
-        .send()
-        .await
-        .map_err(|error| error.to_string())?
+async fn response_json(response: reqwest::Response) -> Result<Value, String> {
+    let mut response = response
         .error_for_status()
         .map_err(|error| error.to_string())?;
     let mut bytes = Vec::new();
@@ -407,6 +404,32 @@ async fn fetch_json(client: &reqwest::Client, url: &str) -> Result<Value, String
         bytes.extend_from_slice(&chunk);
     }
     serde_json::from_slice(&bytes).map_err(|error| format!("Invalid backend status JSON: {error}"))
+}
+
+async fn fetch_json(client: &reqwest::Client, url: &str) -> Result<Value, String> {
+    let response = client
+        .get(url)
+        .send()
+        .await
+        .map_err(|error| error.to_string())?;
+    response_json(response).await
+}
+
+async fn fetch_props(client: &reqwest::Client, endpoint: &str) -> Result<Value, String> {
+    let endpoint = endpoint.trim_end_matches('/');
+    if endpoint_support::is_unsupported(endpoint, "/props") {
+        return Err("Backend does not support /props".into());
+    }
+    let response = client
+        .get(format!("{endpoint}/props"))
+        .send()
+        .await
+        .map_err(|error| error.to_string())?;
+    if response.status() == reqwest::StatusCode::NOT_FOUND {
+        endpoint_support::remember_unsupported(endpoint, "/props");
+        return Err("Backend does not support /props".into());
+    }
+    response_json(response).await
 }
 
 fn parse_catalog(value: &Value) -> Result<BTreeMap<String, BackendModel>, String> {
@@ -572,8 +595,7 @@ async fn poll_backend(client: &reqwest::Client, url: &str) -> BackendSnapshot {
                     pending.push(async move {
                         (
                             key.to_owned(),
-                            fetch_json(client, &format!("{}/props", proxy.trim_end_matches('/')))
-                                .await,
+                            fetch_props(client, proxy).await,
                         )
                     });
                 }
@@ -2163,5 +2185,64 @@ mod tests {
         let failed = poll_backend(&client, &url).await;
         assert!(failed.running_error.is_some());
         assert!(failed.catalog_error.is_some());
+    }
+
+    #[tokio::test]
+    async fn fetch_props_stops_repolling_after_404() {
+        use bytes::Bytes;
+        use http_body_util::Full;
+        use hyper::{server::conn::http1, service::service_fn};
+        use hyper_util::rt::TokioIo;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use tokio::net::TcpListener;
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let endpoint = format!("http://{}", listener.local_addr().unwrap());
+        let requests = Arc::new(AtomicUsize::new(0));
+        let server_requests = Arc::clone(&requests);
+        let server = tokio::spawn(async move {
+            let mut connections = tokio::task::JoinSet::new();
+            loop {
+                tokio::select! {
+                    connection = listener.accept() => {
+                        let (stream, _) = connection.unwrap();
+                        let requests = Arc::clone(&server_requests);
+                        connections.spawn(async move {
+                            let service = service_fn(move |_request: Request<Incoming>| {
+                                requests.fetch_add(1, Ordering::SeqCst);
+                                async {
+                                    let mut response = Response::new(Full::new(Bytes::new()));
+                                    *response.status_mut() = StatusCode::NOT_FOUND;
+                                    Ok::<_, Infallible>(response)
+                                }
+                            });
+                            http1::Builder::new()
+                                .serve_connection(TokioIo::new(stream), service)
+                                .await
+                                .unwrap();
+                        });
+                    }
+                    Some(result) = connections.join_next() => { result.unwrap(); }
+                }
+            }
+        });
+        let client = reqwest::Client::builder()
+            .no_proxy()
+            .timeout(Duration::from_millis(100))
+            .build()
+            .unwrap();
+
+        assert_eq!(
+            fetch_props(&client, &endpoint).await.unwrap_err(),
+            "Backend does not support /props"
+        );
+        assert_eq!(
+            fetch_props(&client, &endpoint).await.unwrap_err(),
+            "Backend does not support /props"
+        );
+        assert_eq!(requests.load(Ordering::SeqCst), 1);
+
+        server.abort();
+        let _ = server.await;
     }
 }

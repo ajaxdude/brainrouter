@@ -2710,12 +2710,20 @@ async fn slot_entry(
 ) -> Option<(bool, u64, u64)> {
     if mode.is_native() {
         let (_, _, _, endpoint) = running_entry(swap, shim_url, mode, prefer).await?;
+        let endpoint = endpoint.trim_end_matches('/');
+        if crate::endpoint_support::is_unsupported(endpoint, "/slots") {
+            return None;
+        }
         let resp = VERSION_CLIENT
-            .get(format!("{}/slots", endpoint.trim_end_matches('/')))
+            .get(format!("{endpoint}/slots"))
             .timeout(std::time::Duration::from_secs(2))
             .send()
             .await
             .ok()?;
+        if resp.status() == reqwest::StatusCode::NOT_FOUND {
+            crate::endpoint_support::remember_unsupported(endpoint, "/slots");
+            return None;
+        }
         let body = resp.text().await.ok()?;
         return parse_llama_slots(&body);
     }
@@ -3087,8 +3095,15 @@ async fn poll_llama_swap_slot(llama_swap_url: &str) -> Option<(bool, u64, u64)> 
     let data: serde_json::Value = resp.json().await.ok()?;
     let entry = data.get("running")?.as_array()?.first()?;
     let proxy = entry.get("proxy")?.as_str()?.to_string();
+    if crate::endpoint_support::is_unsupported(&proxy, "/slots") {
+        return None;
+    }
     let slots_url = format!("{}/slots", proxy);
     let resp = VERSION_CLIENT.get(&slots_url).timeout(std::time::Duration::from_secs(2)).send().await.ok()?;
+    if resp.status() == reqwest::StatusCode::NOT_FOUND {
+        crate::endpoint_support::remember_unsupported(&proxy, "/slots");
+        return None;
+    }
     let body = resp.text().await.ok()?;
     parse_llama_slots(&body)
 }

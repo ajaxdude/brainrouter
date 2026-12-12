@@ -16,7 +16,7 @@ use brainrouter::{
     benchmark::BenchmarkStore,
     bonsai_server::BonsaiControl,
     classifier::Classifier,
-    config,
+    config, endpoint_support,
     health::HealthTracker,
     inference_state::InferenceTracker,
     provider::openai::OpenAiProvider,
@@ -53,15 +53,20 @@ async fn fetch_slots(client: &reqwest::Client, ls_url: &str) -> Option<SlotProgr
         .unwrap_or("")
         .to_string();
     let proxy = running["running"][0]["proxy"].as_str()?.to_string();
-    let slots = client
+    if endpoint_support::is_unsupported(&proxy, "/slots") {
+        return None;
+    }
+    let response = client
         .get(format!("{}/slots", proxy))
         .timeout(std::time::Duration::from_secs(3))
         .send()
         .await
-        .ok()?
-        .json::<serde_json::Value>()
-        .await
         .ok()?;
+    if response.status() == reqwest::StatusCode::NOT_FOUND {
+        endpoint_support::remember_unsupported(&proxy, "/slots");
+        return None;
+    }
+    let slots = response.json::<serde_json::Value>().await.ok()?;
     parse_slot_progress(&slots, active_model)
 }
 
@@ -82,13 +87,23 @@ async fn fetch_slots_native(
         .collect();
     let mut out = Vec::new();
     for (model, endpoint) in resident {
-        let Ok(slots) = client
-            .get(format!("{}/slots", endpoint.trim_end_matches('/')))
+        let endpoint = endpoint.trim_end_matches('/');
+        if endpoint_support::is_unsupported(endpoint, "/slots") {
+            continue;
+        }
+        let Ok(response) = client
+            .get(format!("{endpoint}/slots"))
             .timeout(std::time::Duration::from_secs(3))
             .send()
             .await
-            .and_then(|r| r.error_for_status())
         else {
+            continue;
+        };
+        if response.status() == reqwest::StatusCode::NOT_FOUND {
+            endpoint_support::remember_unsupported(endpoint, "/slots");
+            continue;
+        }
+        let Ok(slots) = response.error_for_status() else {
             continue;
         };
         let Ok(slots) = slots.json::<serde_json::Value>().await else {
@@ -1347,5 +1362,66 @@ mod slot_progress_tests {
             "next_token": {"n_decoded": 0}
         }]);
         assert!(parse_slot_progress(&slots, "model".into()).is_none());
+    }
+
+    #[tokio::test]
+    async fn fetch_slots_stops_repolling_proxy_after_404() {
+        use bytes::Bytes;
+        use http_body_util::Full;
+        use hyper::{
+            body::Incoming, server::conn::http1, service::service_fn, Request, Response, StatusCode,
+        };
+        use hyper_util::rt::TokioIo;
+        use std::convert::Infallible;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use tokio::net::TcpListener;
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let endpoint = format!("http://{}", listener.local_addr().unwrap());
+        let slot_requests = std::sync::Arc::new(AtomicUsize::new(0));
+        let server_endpoint = endpoint.clone();
+        let server_requests = slot_requests.clone();
+        let server = tokio::spawn(async move {
+            loop {
+                let (stream, _) = listener.accept().await.unwrap();
+                let endpoint = server_endpoint.clone();
+                let slot_requests = server_requests.clone();
+                tokio::spawn(async move {
+                    let service = service_fn(move |request: Request<Incoming>| {
+                        let endpoint = endpoint.clone();
+                        let slot_requests = slot_requests.clone();
+                        async move {
+                            let (status, body) = match request.uri().path() {
+                                "/running" => (
+                                    StatusCode::OK,
+                                    json!({"running":[{"model":"fixture","proxy":endpoint}]}).to_string(),
+                                ),
+                                "/slots" => {
+                                    slot_requests.fetch_add(1, Ordering::SeqCst);
+                                    (StatusCode::NOT_FOUND, "{}".to_string())
+                                }
+                                path => panic!("unexpected request: {path}"),
+                            };
+                            let response = Response::builder()
+                                .status(status)
+                                .header("content-type", "application/json")
+                                .body(Full::new(Bytes::from(body)))
+                                .unwrap();
+                            Ok::<_, Infallible>(response)
+                        }
+                    });
+                    let _ = http1::Builder::new()
+                        .serve_connection(TokioIo::new(stream), service)
+                        .await;
+                });
+            }
+        });
+        let client = reqwest::Client::builder().no_proxy().build().unwrap();
+
+        assert!(fetch_slots(&client, &endpoint).await.is_none());
+        assert!(fetch_slots(&client, &endpoint).await.is_none());
+        assert_eq!(slot_requests.load(Ordering::SeqCst), 1);
+
+        server.abort();
     }
 }

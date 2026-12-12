@@ -37,6 +37,7 @@ pub mod toolbox_catalog;
 pub mod types;
 pub mod routing_events;
 pub mod swap_catalog;
+pub mod endpoint_support;
 pub mod engine_native;
 pub mod engine_process;
 pub mod engine_strixite;

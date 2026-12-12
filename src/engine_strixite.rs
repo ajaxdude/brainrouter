@@ -529,11 +529,18 @@ impl EngineAdapter for StrixiteAdapter {
 /// PP fraction from a llama-server-family `/slots` body. `None` = the build
 /// does not expose progress (the honest indeterminate path).
 pub fn slots_fraction(endpoint: &str) -> Option<f64> {
+    if crate::endpoint_support::is_unsupported(endpoint, "/slots") {
+        return None;
+    }
     let (status, body) = crate::engine_native::http_get(
         endpoint,
         "/slots",
         Duration::from_millis(500),
     )?;
+    if status == 404 {
+        crate::endpoint_support::remember_unsupported(endpoint, "/slots");
+        return None;
+    }
     if status != 200 {
         return None;
     }
