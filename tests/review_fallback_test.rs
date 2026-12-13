@@ -290,8 +290,10 @@ impl Drop for Dir {
 }
 
 /// In-process reviews append to the review ledger and read agent files under
-/// HOME/XDG. Point them at a per-process scratch root before any test touches
-/// them, so a plain `cargo test` never writes the developer's live state.
+/// HOME/XDG. Point them at a per-process scratch root so a plain `cargo test`
+/// never writes the developer's live state. Every test in the file calls this
+/// first: `Once` blocks each one until the variables are set, so no test
+/// thread reads the environment while it changes.
 fn isolate_user_state() {
     static ONCE: std::sync::Once = std::sync::Once::new();
     ONCE.call_once(|| {
@@ -397,6 +399,7 @@ fn config_with_chain(chain: &[&str]) -> ReviewConfig {
 
 #[tokio::test]
 async fn spent_primary_hops_to_the_single_chain_member() {
+    isolate_user_state();
     let fleet = MockFleet::start().await;
     let (result, sessions) = run_review(
         &fleet.url,
@@ -439,6 +442,7 @@ async fn spent_primary_hops_to_the_single_chain_member() {
 /// owner's rate-limit leg (Synthetic spends its window, DeepInfra answers).
 #[tokio::test]
 async fn rate_limited_primary_hops_to_the_chain_member() {
+    isolate_user_state();
     let fleet = MockFleet::start().await;
     let (result, sessions) = run_review(
         &fleet.url,
@@ -480,6 +484,7 @@ async fn rate_limited_primary_hops_to_the_chain_member() {
 /// owner sees is the rate limit itself (not a generic backend failure).
 #[tokio::test]
 async fn rate_limit_on_every_hop_escalates_with_the_rate_limit_reason() {
+    isolate_user_state();
     let fleet = MockFleet::start().await;
     let (result, sessions) = run_review(
         &fleet.url,
@@ -508,6 +513,7 @@ async fn rate_limit_on_every_hop_escalates_with_the_rate_limit_reason() {
 
 #[tokio::test]
 async fn chain_walks_past_a_dead_member() {
+    isolate_user_state();
     let fleet = MockFleet::start().await;
     let (result, sessions) = run_review(
         &fleet.url,
@@ -548,6 +554,7 @@ async fn chain_walks_past_a_dead_member() {
 
 #[tokio::test]
 async fn unreachable_peer_member_is_skipped_not_dialed() {
+    isolate_user_state();
     let fleet = MockFleet::start().await;
     let (result, sessions) = run_review(
         &fleet.url,
@@ -588,6 +595,7 @@ async fn unreachable_peer_member_is_skipped_not_dialed() {
 
 #[tokio::test]
 async fn open_breaker_skips_peer_member_before_any_dial() {
+    isolate_user_state();
     let fleet = MockFleet::start().await;
     let (result, sessions) = run_review(
         &fleet.url,
@@ -625,6 +633,7 @@ async fn open_breaker_skips_peer_member_before_any_dial() {
 
 #[tokio::test]
 async fn healthy_primary_never_dials_the_chain() {
+    isolate_user_state();
     let fleet = MockFleet::start().await;
     let (result, sessions) = run_review(
         &fleet.url,
@@ -656,6 +665,7 @@ async fn healthy_primary_never_dials_the_chain() {
 
 #[tokio::test]
 async fn spent_primary_and_dead_chain_escalate_naming_every_hop() {
+    isolate_user_state();
     let fleet = MockFleet::start().await;
     let (result, sessions) = run_review(
         &fleet.url,
@@ -695,6 +705,7 @@ async fn spent_primary_and_dead_chain_escalate_naming_every_hop() {
 
 #[tokio::test]
 async fn no_chain_keeps_the_single_attempt_contract() {
+    isolate_user_state();
     let fleet = MockFleet::start().await;
     let (result, sessions) = run_review(
         &fleet.url,
@@ -735,6 +746,7 @@ async fn no_chain_keeps_the_single_attempt_contract() {
 
 #[test]
 fn chain_members_must_be_cloud() {
+    isolate_user_state();
     // Qualified and plain cloud selectors (peers included) are accepted.
     assert!(config_with_chain(&[
         "cloud/deepseek-ai/DeepSeek-V4-Flash",
@@ -753,6 +765,7 @@ fn chain_members_must_be_cloud() {
 
 #[test]
 fn chain_parses_from_yaml_and_the_old_key_is_migration_owned() {
+    isolate_user_state();
     let plain: ReviewConfig = serde_yaml::from_str("max_iterations: 4\n").unwrap();
     assert!(plain.fallback_chain.is_empty());
     let with: ReviewConfig = serde_yaml::from_str(
@@ -776,6 +789,7 @@ fn chain_parses_from_yaml_and_the_old_key_is_migration_owned() {
 /// `max_iterations` escalates it and parks the caller on a human.
 #[tokio::test]
 async fn needs_revision_returns_to_the_caller_after_one_dial() {
+    isolate_user_state();
     let fleet = MockFleet::start().await;
     let (result, sessions) = run_review(
         &fleet.url,
@@ -796,6 +810,7 @@ async fn needs_revision_returns_to_the_caller_after_one_dial() {
 /// off, instead of streaming to the output limit for minutes.
 #[tokio::test]
 async fn runaway_reasoning_is_cut_short_and_retried_without_thinking() {
+    isolate_user_state();
     let fleet = MockFleet::start().await;
     let (result, sessions) = run_review(
         &fleet.url,
@@ -819,6 +834,7 @@ async fn runaway_reasoning_is_cut_short_and_retried_without_thinking() {
 /// a late verdict beats an escalation.
 #[tokio::test]
 async fn runaway_reasoning_on_the_last_attempt_is_not_cut() {
+    isolate_user_state();
     let fleet = MockFleet::start().await;
     let (result, _sessions) = run_review(
         &fleet.url,
@@ -841,6 +857,7 @@ async fn runaway_reasoning_on_the_last_attempt_is_not_cut() {
 /// vendor's model.
 #[tokio::test]
 async fn dead_primary_escalates_without_walking_the_chain() {
+    isolate_user_state();
     let fleet = MockFleet::start().await;
     let (result, sessions) = run_review(
         &fleet.url,
@@ -868,6 +885,7 @@ async fn dead_primary_escalates_without_walking_the_chain() {
 /// once before escalating, instead of parking the caller on the first blip.
 #[tokio::test]
 async fn a_dead_primary_gets_one_transient_retry() {
+    isolate_user_state();
     let fleet = MockFleet::start().await;
     let (result, sessions) = run_review(
         &fleet.url,
@@ -905,6 +923,7 @@ async fn a_dead_primary_gets_one_transient_retry() {
 /// trusted: the reviewer may have been cut off before it finished.
 #[tokio::test]
 async fn a_length_stopped_approval_in_the_last_frame_is_not_trusted() {
+    isolate_user_state();
     let fleet = MockFleet::start().await;
     let (result, _sessions) = run_review(
         &fleet.url,
@@ -924,6 +943,7 @@ async fn a_length_stopped_approval_in_the_last_frame_is_not_trusted() {
 /// member: a 503 there is a blip, and the run retries instead of escalating.
 #[tokio::test]
 async fn a_spent_primary_then_a_blip_on_the_member_is_retried() {
+    isolate_user_state();
     let fleet = MockFleet::start().await;
     let (result, _sessions) = run_review(
         &fleet.url,

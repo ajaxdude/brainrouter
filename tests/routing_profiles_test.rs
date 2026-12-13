@@ -71,8 +71,10 @@ impl Directory {
 }
 
 /// In-process reviews append to the review ledger and read agent files under
-/// HOME/XDG. Point them at a per-process scratch root before any test touches
-/// them, so a plain `cargo test` never writes the developer's live state.
+/// HOME/XDG. Point them at a per-process scratch root so a plain `cargo test`
+/// never writes the developer's live state. Every test in the file calls this
+/// first: `Once` blocks each one until the variables are set, so no test
+/// thread reads the environment while it changes.
 fn isolate_user_state() {
     static ONCE: std::sync::Once = std::sync::Once::new();
     ONCE.call_once(|| {
@@ -325,6 +327,7 @@ async fn drain(response: ProviderResponse) {
 
 #[tokio::test]
 async fn role_choices_and_client_models_are_independent() {
+    isolate_user_state();
     let upstream = SyntheticProviders::start().await;
     let store = cards();
     let router = router(&upstream, store.clone(), true, false);
@@ -379,6 +382,7 @@ async fn role_choices_and_client_models_are_independent() {
 
 #[tokio::test]
 async fn project_main_pin_overrides_global_and_unpinned_follows_global() {
+    isolate_user_state();
     // Main precedence: a project-scope card overrides the global card; an
     // unpinned cwd follows the live global card.
     let upstream = SyntheticProviders::start().await;
@@ -411,6 +415,7 @@ async fn project_main_pin_overrides_global_and_unpinned_follows_global() {
 
 #[tokio::test]
 async fn project_reviewer_pin_enters_the_snapshot_and_continuations_keep_it() {
+    isolate_user_state();
     // Reviewer precedence: the project-scoped review card is the configured
     // choice in the fresh-review snapshot (admission still governs); an
     // unpinned cwd uses the global review card; a continuation reuses the
@@ -420,6 +425,9 @@ async fn project_reviewer_pin_enters_the_snapshot_and_continuations_keep_it() {
     isolate_user_state();
     let directory = Directory::repo();
     let repo = directory.0.clone();
+    // The unpinned review gets its own empty repo: an empty cwd would review
+    // whatever the developer's checkout holds.
+    let unpinned = Directory::repo();
     store
         .set_assignment(repo.to_str().unwrap(), Role::Review, "cloud/project-reviewer")
         .unwrap();
@@ -458,7 +466,13 @@ async fn project_reviewer_pin_enters_the_snapshot_and_continuations_keep_it() {
     let global = tokio::time::timeout(
         std::time::Duration::from_secs(30),
         service
-            .start_review("t2".into(), "global review".into(), None, vec![], String::new()),
+            .start_review(
+            "t2".into(),
+            "global review".into(),
+            None,
+            vec![],
+            unpinned.0.to_str().unwrap().into(),
+        ),
     )
     .await
     .expect("review finished (an escalation waits for a human)")
@@ -540,16 +554,19 @@ async fn cloud_ids_survive_review_and_continuation_snapshots() {
         .review_model
         .unwrap()
         .contains("requested cloud/vendor/reviewer-2026; actual"));
-    let local_session = service
-        .start_review(
+    let local_session = tokio::time::timeout(
+        std::time::Duration::from_secs(30),
+        service.start_review(
             "next".into(),
             "synthetic local review".into(),
             None,
             vec![],
             directory.0.to_str().unwrap().into(),
-        )
-        .await
-        .unwrap();
+        ),
+    )
+    .await
+    .expect("review finished (an escalation waits for a human)")
+    .unwrap();
     assert_eq!(local_session.status, ReviewStatus::Approved);
     assert_eq!(
         upstream.calls().last().unwrap(),
@@ -562,6 +579,7 @@ async fn cloud_ids_survive_review_and_continuation_snapshots() {
 
 #[tokio::test]
 async fn auto_reviewer_ignores_cloud_main_but_still_classifies() {
+    isolate_user_state();
     let upstream = SyntheticProviders::start().await;
     let store = cards();
     store.set_assignment(GLOBAL_SCOPE, Role::Main, "local/explicit-main").unwrap();
@@ -586,6 +604,7 @@ async fn auto_reviewer_ignores_cloud_main_but_still_classifies() {
 
 #[tokio::test]
 async fn strict_reviewer_cloud_route_errors_instead_of_local_fallback() {
+    isolate_user_state();
     // H3 (preserved per-selector strictness, L3): the review loop passes
     // allow_local_fallback=false. With Manifest disabled, a cloud-admitted
     // reviewer must ERROR (so the loop escalates) rather than silently run
@@ -612,6 +631,7 @@ async fn strict_reviewer_cloud_route_errors_instead_of_local_fallback() {
 
 #[tokio::test]
 async fn disabled_cloud_and_cloud_failure_expose_requested_and_actual() {
+    isolate_user_state();
     let upstream = SyntheticProviders::start().await;
     let store = cards();
     let disabled = router(&upstream, store.clone(), false, false);
@@ -683,6 +703,7 @@ async fn disabled_cloud_and_cloud_failure_expose_requested_and_actual() {
 
 #[tokio::test]
 async fn discovery_is_authenticated_metadata_only_and_failure_is_explicit() {
+    isolate_user_state();
     let upstream = SyntheticProviders::start().await;
     let store = cards();
     let router = router(&upstream, store, true, false);
@@ -725,6 +746,7 @@ async fn discovery_is_authenticated_metadata_only_and_failure_is_explicit() {
 /// `healthy` is the breaker AND the live `/models` probe.
 #[tokio::test]
 async fn catalog_peers_report_health_and_merged_models() {
+    isolate_user_state();
     use brainrouter::providers::{
         PeerInfoCache, ProviderKind, ProviderModel, ProviderRecord, ProviderStore,
     };
@@ -830,6 +852,7 @@ async fn catalog_peers_report_health_and_merged_models() {
 
 #[tokio::test]
 async fn presets_route_every_role_without_changing_the_pool() {
+    isolate_user_state();
     // v1 presets are removed; the SAME routing table is exercised by setting
     // the card assignments each preset expanded to.
     let upstream = SyntheticProviders::start().await;
@@ -882,6 +905,7 @@ async fn presets_route_every_role_without_changing_the_pool() {
 
 #[tokio::test]
 async fn clearing_pool_uses_legacy_auto_not_the_main_profile() {
+    isolate_user_state();
     let upstream = SyntheticProviders::start().await;
     // v2 L3 retarget (spec: "config.subs_model remains the auto-pool
     // COMPATIBILITY SEED"): an unassigned subagent card = `auto` → decision
@@ -907,6 +931,7 @@ async fn clearing_pool_uses_legacy_auto_not_the_main_profile() {
 
 #[tokio::test]
 async fn cli_uses_the_same_typed_cards_and_reduced_review_api() {
+    isolate_user_state();
     let upstream = SyntheticProviders::start().await;
     let cases: &[(&[&str], &str, Value)] = &[
         (
@@ -958,6 +983,7 @@ async fn cli_uses_the_same_typed_cards_and_reduced_review_api() {
 
 #[test]
 fn invalid_policy_input_cannot_mutate_preferences() {
+    isolate_user_state();
     let store = cards();
     for input in [
         json!({"backend":"invalid"}),
@@ -994,6 +1020,7 @@ fn invalid_policy_input_cannot_mutate_preferences() {
 
 #[test]
 fn cards_persist_atomically_and_survive_restart() {
+    isolate_user_state();
     let directory = Directory::new();
     let path = directory.0.join("role_cards.json");
     let store = RoleCardStore::load(path.clone());
@@ -1024,6 +1051,7 @@ fn cards_persist_atomically_and_survive_restart() {
 
 #[test]
 fn l3_configuration_is_validated() {
+    isolate_user_state();
     let directory = Directory::new();
     let config_path = directory.0.join("config.yaml");
     let good = json!({
@@ -1059,6 +1087,7 @@ fn l3_configuration_is_validated() {
 
 #[test]
 fn legacy_auto_yaml_ignores_the_leftover_model_only_on_read() {
+    isolate_user_state();
     // The v1 read-parity row of the migration: forced_mode auto + a leftover
     // forced_model normalizes to Auto (never a validation error).
     let directory = Directory::new();
@@ -1081,6 +1110,7 @@ fn legacy_auto_yaml_ignores_the_leftover_model_only_on_read() {
 
 #[test]
 fn legacy_state_migrates_once_into_cards() {
+    isolate_user_state();
     let directory = Directory::new();
     let path = directory.0.join("brainrouter.yaml");
     fs::write(
@@ -1131,6 +1161,7 @@ fn legacy_state_migrates_once_into_cards() {
 
 #[test]
 fn migration_validation_failures_report_the_source_path_and_cause() {
+    isolate_user_state();
     let directory = Directory::new();
     for (review, cause) in [
         (json!({"forced_mode":"unknown"}), "unknown routing mode"),
@@ -1171,6 +1202,7 @@ fn migration_validation_failures_report_the_source_path_and_cause() {
 
 #[test]
 fn migration_table_is_exact() {
+    isolate_user_state();
     let pins: std::collections::BTreeMap<String, LegacyPin> =
         std::collections::BTreeMap::new();
     let rows = [
