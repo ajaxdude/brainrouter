@@ -1785,9 +1785,17 @@ async fn l5_acs_in_process_review_stream_pin_without_inflight_row() {
         vec!["add", "."],
         vec!["commit", "-q", "-m", "fixture"],
     ] {
+        // current_dir does not beat inherited GIT_* variables (GIT_DIR,
+        // GIT_INDEX_FILE, GIT_OBJECT_DIRECTORY, GIT_CONFIG_GLOBAL...), and the
+        // runner's git config is not the fixture's: start from nothing.
         let out = Command::new("git")
             .args(&args)
             .current_dir(&project)
+            .env_clear()
+            .env("PATH", std::env::var_os("PATH").unwrap_or_default())
+            .env("GIT_CONFIG_NOSYSTEM", "1")
+            .env("HOME", &env.home)
+            .env("XDG_CONFIG_HOME", &env.config_home)
             .output()
             .expect("git");
         assert!(out.status.success(), "git {args:?}: {}", String::from_utf8_lossy(&out.stderr));

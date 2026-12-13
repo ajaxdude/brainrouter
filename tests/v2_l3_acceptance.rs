@@ -2698,7 +2698,11 @@ async fn l3_migration_no_routing_review_survivors_restore_dryrun() {
     let seed = v1_seed_yaml(&local.url, &cloud.url, false);
     let config_path = env.root.join("config.yaml");
     fs::write(&config_path, &seed).unwrap();
-    let out = Command::new(env!("CARGO_BIN_EXE_brainrouter"))
+    // Every child gets the fixture HOME/XDG: migration resolves role cards
+    // and snapshots from the environment, not from --config.
+    let mut cmd = Command::new(env!("CARGO_BIN_EXE_brainrouter"));
+    env.apply(&mut cmd, std::iter::empty::<(&str, &str)>());
+    let out = cmd
         .args(["serve", "--config"])
         .arg(&config_path)
         .arg("--dry-run")
@@ -2778,7 +2782,9 @@ async fn l3_migration_no_routing_review_survivors_restore_dryrun() {
     d.stop();
     let migrated = fs::read_to_string(&config_path).unwrap();
     assert_ne!(migrated, seed, "migration did not rewrite the config (expected: v1 keys consumed)");
-    let out = Command::new(env!("CARGO_BIN_EXE_brainrouter"))
+    let mut cmd = Command::new(env!("CARGO_BIN_EXE_brainrouter"));
+    env.apply(&mut cmd, std::iter::empty::<(&str, &str)>());
+    let out = cmd
         .args(["migration", "--config"])
         .arg(&config_path)
         .args(["restore", "v2.0-p3"])
