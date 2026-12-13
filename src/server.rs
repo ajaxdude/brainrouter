@@ -455,6 +455,11 @@ fn request_is_destructive(method: &str, path: &str, _has_query: bool) -> bool {
         // appears in GETs unmasked).
         || (matches!(method, "POST" | "DELETE") && path.starts_with("/api/roles"))
         || (matches!(method, "POST" | "DELETE") && path.starts_with("/api/policy"))
+        || (matches!(method, "POST" | "DELETE") && path.starts_with("/api/role-cards"))
+        // Provider records are rewritten by PUT/DELETE as well as POST.
+        || (matches!(method, "POST" | "PUT" | "DELETE" | "PATCH") && path.starts_with("/api/providers"))
+        // The dashboard's HTML resolve route changes a verdict like the JSON API.
+        || (method == "POST" && path.starts_with("/review/session/"))
         || (matches!(method, "POST" | "DELETE") && path.starts_with("/api/credentials"))
         || (method == "POST" && path.starts_with("/api/decision/"))
         // v2 L4 swap supervisor mutations (spawn/stop/pin/import/add/rm).
@@ -2467,13 +2472,13 @@ async fn handle_chat_completion(
         handle.set_catalog_id(catalog_id);
     }
     let (tx, rx) = tokio::sync::oneshot::channel();
+    let provenance = Arc::new(std::sync::OnceLock::<Provenance>::new());
+    let provenance_out = Arc::clone(&provenance);
     let routing_task = tokio::spawn(async move {
         let cancel_row = Arc::clone(&handle);
         let result = tokio::select! {
             // v2 L4: the in-flight row travels into `ensure_with_cancel`, so
             // a routed queue/load wait aborts when the row is cancelled.
-    let provenance = Arc::new(std::sync::OnceLock::<Provenance>::new());
-    let provenance_out = Arc::clone(&provenance);
             result = crate::router::with_request_cancel(
                 Some(cancel_row),
                 state.router.route_tagged_role(request, session_id, cwd, user_agent, &role),
@@ -2481,12 +2486,12 @@ async fn handle_chat_completion(
             _ = handle.cancelled() => Err(anyhow::anyhow!("Request cancelled")),
         };
         let stream_result = result.map(|(resp, info)| {
+            let _ = provenance_out.set(Provenance::from_route(&info));
             if !info.model_key.is_empty() {
                 handle.set_model(info.model_key.clone());
             }
             match resp {
                 ProviderResponse::Stream(s) => Box::pin(SniffStream::new(s, Arc::clone(&handle)))
-            let _ = provenance_out.set(Provenance::from_route(&info));
                     as crate::provider::SseStream,
             }
         });
@@ -2579,11 +2584,6 @@ async fn handle_chat_completion(
     Ok(response)
 }
 
-/// v2 L3: how long the proxy waits for the routing headline (connect /
-/// response-headline failure) before committing streamed 200 headers.
-const L3_FAST_FAIL_WINDOW: std::time::Duration = std::time::Duration::from_secs(15);
-
-/// Handle POST /v1/messages (Anthropic Messages API)
 /// Which backend actually served a routed request, surfaced to callers as
 /// `x-brainrouter-*` response headers. Only the fast path can carry them: a
 /// deferred (model-loading) response has already committed its headers.
@@ -2620,6 +2620,11 @@ impl Provenance {
     }
 }
 
+/// v2 L3: how long the proxy waits for the routing headline (connect /
+/// response-headline failure) before committing streamed 200 headers.
+const L3_FAST_FAIL_WINDOW: std::time::Duration = std::time::Duration::from_secs(15);
+
+/// Handle POST /v1/messages (Anthropic Messages API)
 ///
 /// Translates the Anthropic request to OpenAI format, routes through Bonsai,
 /// and translates the OpenAI SSE response back to Anthropic SSE events.
@@ -5566,6 +5571,23 @@ pub async fn run_with_listeners(
                     let io = TokioIo::new(stream);
                     let state = tcp_state.clone();
                     tokio::spawn(async move {
+                        // Resolve the cwd of the connecting OMP process once per
+                        // connection; all requests on this keep-alive connection
+                        // share the same process and thus the same cwd.
+                        // Synchronous on this task: the default blocking pool
+                        // saturates under full-suite load, and queueing there
+                        // burned the project-scope grace window before the
+                        // first probe ran (the scope flakes). The /proc scans
+                        // are a few reads of hot pseudo-files.
+                        // Bruce r2 nit 2: a local_addr() error skips the scan
+                        // entirely (empty cwd) — a port-0 fallback would match
+                        // LISTEN rows, the exact collision class removed.
+                        // Runs on the connection's own task, so one slow scan never
+                        // holds up accepting the next client.
+                        let conn_cwd = local_addr
+                            .as_ref()
+                            .and_then(|la| peer_cwd(&addr, la))
+                            .unwrap_or_default();
                         if let Err(e) = http1::Builder::new()
                             .serve_connection(io, service_fn(move |req| handle_request(req, state.clone(), conn_cwd.clone(), addr, None)))
                             .await
@@ -5613,23 +5635,6 @@ pub async fn run_with_listeners(
                                 // process that chdir'd after connecting —
                                 // the gate's black-box scope tests — must
                                 // resolve its CURRENT project scope; cheap
-                        // Resolve the cwd of the connecting OMP process once per
-                        // connection; all requests on this keep-alive connection
-                        // share the same process and thus the same cwd.
-                        // Synchronous on this task: the default blocking pool
-                        // saturates under full-suite load, and queueing there
-                        // burned the project-scope grace window before the
-                        // first probe ran (the scope flakes). The /proc scans
-                        // are a few reads of hot pseudo-files.
-                        // Bruce r2 nit 2: a local_addr() error skips the scan
-                        // entirely (empty cwd) — a port-0 fallback would match
-                        // LISTEN rows, the exact collision class removed.
-                        // Runs on the connection's own task, so one slow scan never
-                        // holds up accepting the next client.
-                        let conn_cwd = local_addr
-                            .as_ref()
-                            .and_then(|la| peer_cwd(&addr, la))
-                            .unwrap_or_default();
                                 // readlink on a live local process).
                                 if pid_for_request > 0 {
                                     crate::peer_cwd::cwd_from_pid(pid_for_request).unwrap_or_default()
@@ -6166,6 +6171,12 @@ mod tests {
         assert!(request_is_destructive("POST", "/api/roles/set", false));
         assert!(request_is_destructive("POST", "/api/roles/policy", false));
         assert!(request_is_destructive("POST", "/api/policy/set", false));
+        assert!(request_is_destructive("POST", "/api/role-cards/policy", false));
+        assert!(request_is_destructive("PUT", "/api/providers/deepinfra", false));
+        assert!(request_is_destructive("DELETE", "/api/providers/deepinfra", false));
+        assert!(request_is_destructive("POST", "/review/session/abc/resolve", false));
+        assert!(!request_is_destructive("GET", "/review/session/abc", false));
+        assert!(!request_is_destructive("GET", "/api/providers", false));
         assert!(request_is_destructive("DELETE", "/api/credentials/x", false));
         assert!(request_is_destructive("POST", "/api/credentials/add", false));
         assert!(request_is_destructive("POST", "/api/decision/test", false));
