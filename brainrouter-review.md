@@ -166,6 +166,12 @@ Sol reviewed 855d15c over 4 rounds. Two items were declined:
 - **Late verdicts are kept.** A verdict that completes just after the deadline is still accepted; the deadline bounds hangs and doesn't discard finished reviews.
 - **Stuck git keeps its worker.** A git subprocess that hangs keeps its blocking worker after the review escalates, because `spawn_blocking` can't be cancelled. Before this change, the same hang blocked the review forever.
 
+## Eighth batch (deployed 6:45 AM, master 822fc8f, Sol: no issues)
+
+| Commit | Change | Evidence |
+|---|---|---|
+| `822fc8f` | `/v1/chat/completions` and `/v1/messages`, on both the primary and LAN listeners, read the request body through a 64 MiB cap and answer 413 past it. Before, they buffered without limit; a body read error now gets 400 instead of a 500. | New unit test; routing_profiles, l6 LAN, anthropic_shim and daemon_availability tests pass. A live 70 MB probe got 413, and a normal cloud chat returned 200. |
+
 ### High (76)
 
 | # | Location | Finding | Fix | Status |
@@ -178,7 +184,7 @@ Sol reviewed 855d15c over 4 rounds. Two items were declined:
 | 6 | `src/router.rs:1559` | cancelled prefill leaks Active-Consumer-Set entry (guard installed after headers) | acquire drop guard before await | fixed in d9fd629 |
 | 7 | `src/router.rs:2088/2162` | LAN allowlist checks preview decision, dispatch re-classifies -> unexposed model reachable | authorize final model before each dispatch | open |
 | 8 | `src/router.rs:1757` | unbounded response.text().await on error bodies blocks failover if body stalls | bounded read with timeout | fixed in 8947ebe |
-| 9 | `src/server.rs:605/2440/2593` | chat + messages collect unbounded request bodies | byte limit during collection, 413 | open |
+| 9 | `src/server.rs:605/2440/2593` | chat + messages collect unbounded request bodies | byte limit during collection, 413 | fixed in 822fc8f |
 | 10 | `src/server.rs:2565/2652` | keepalives inserted between raw upstream chunks can land mid-SSE-event and corrupt JSON | insert only at event boundaries | fixed in e3241c6 |
 | 11 | `src/server.rs:3847` | native registration builds entry with ${ls}/${common} macros the importer cannot resolve -> model can't start, returns reloaded:true | concrete exe | open |
 | 12 | `src/context.rs:73` | review scope = repo-wide git diff HEAD + all untracked files; no patch/revision selector -> unrelated work reviewed | accept explicit patch/range/staged | open |
@@ -222,7 +228,7 @@ Sol reviewed 855d15c over 4 rounds. Two items were declined:
 | 50 | `src/cockpit_config.rs:61` | GET /api/cockpit-config returns hf_token, ungated | secret-free DTO | fixed in e0131fb |
 | 51 | `src/lan.rs:179` | deleted LAN credential still valid (dup of credentials.rs:391) (FIXED 23a52a3) |  | open |
 | 52 | `src/lan.rs:416` | LAN allowlist checked on preview not dispatched wire model (alias) | enforce on final model | open |
-| 53 | `src/lan.rs:254` | LAN chat/messages bodies unbounded | cap + 413 | open |
+| 53 | `src/lan.rs:254` | LAN chat/messages bodies unbounded | cap + 413 | fixed in 822fc8f |
 | 54 | `src/provider_budget.rs:203` | concurrent completions roll back persisted spend (older snapshot renamed last) | ordered single writer | fixed in 08e3435 |
 | 55 | `src/plugins/mod.rs:871` | disabling one plugin SIGTERMs all recorded PIDs (incl. reused) | stop only target via owned child | open |
 | 56 | `src/plugins/rpc.rs:99` | RPC frame cap after read_until buffers whole frame (pre-auth DoS) | cap while reading | open |
