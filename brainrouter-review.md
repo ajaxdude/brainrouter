@@ -180,6 +180,16 @@ The per-minute timer that points Brainrouter's local leg at the resident engine 
 
 Declined residual: a review that starts between the busy check and `systemctl restart` (a window of milliseconds) is not protected; closing it needs a daemon-side drain gate.
 
+## Ninth batch (deployed 7:45 AM, master 1d5e3c5, Sol: 4 rounds)
+
+| Commit | Change | Evidence |
+|---|---|---|
+| `1d5e3c5` | Before serving, every new TCP connection looks up the client's cwd by finding which process holds the socket. A client missing from the recent-owner cache cost a walk over every fd on the box: about 4,800 links, 10 ms, run inline on a tokio worker. The walk now goes newest PID first, because new clients are usually new processes. A match then climbs the parent chain to the oldest process that still holds the socket, so a forked child that inherited it and changed directory can't take its parent's project scope (before, `/proc` order decided). | `/health` on a fresh connection, sandbox old vs new binary: p50 9.7–11.1 ms → 1.3–1.6 ms; p90 12.5–14.6 ms → 1.4–1.9 ms. Live after deploy: `/health` 2.2–3.6 ms; local chat TTFB 2.2–3.9 ms (baseline 8.9 ms, Crucible direct ~1 ms). New test: a child holding an inherited socket resolves to its parent. Full suite shows only known failures. |
+
+Declined residual: the parent-chain climb stops after 64 hops.
+
+Note: `l4_concurrent_ensure_one_spawn_all_attach_and_lock_release` now fails in most full-suite runs (it passes alone). It's in the native swap scheduler, which live (shim mode) doesn't use. It's worth a look before native mode is switched on.
+
 ### High (76)
 
 | # | Location | Finding | Fix | Status |
