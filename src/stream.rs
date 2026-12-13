@@ -237,6 +237,24 @@ pub struct KeepaliveStream<S: Stream> {
     sleep: Sleep,
     interval: Duration,
     format: StreamFormat,
+    /// The bytes forwarded so far end at an SSE event boundary. Upstream
+    /// chunks are raw TCP reads, not events: a heartbeat written after a
+    /// chunk that stopped mid-event lands inside it and corrupts that event
+    /// (e.g. a tool-call argument delta).
+    at_boundary: bool,
+    /// The last bytes forwarded, so a terminator split across chunks counts.
+    tail: Vec<u8>,
+}
+
+/// Whether the bytes forwarded so far, ending in `tail`, stop at an SSE event
+/// boundary (a blank line).
+fn ends_at_event_boundary(tail: &[u8]) -> bool {
+    // Two consecutive line endings, each `\r\n`, `\n` or `\r`.
+    let rest = tail
+        .strip_suffix(b"\r\n")
+        .or_else(|| tail.strip_suffix(b"\n"))
+        .or_else(|| tail.strip_suffix(b"\r"));
+    rest.is_some_and(|rest| rest.ends_with(b"\n") || rest.ends_with(b"\r"))
 }
 
 impl<S> KeepaliveStream<S>
@@ -249,6 +267,8 @@ where
             sleep: sleep(interval),
             interval,
             format,
+            at_boundary: true,
+            tail: Vec::new(),
         }
     }
 }
@@ -267,6 +287,14 @@ where
             Poll::Ready(item) => {
                 // Data or end — reset the keepalive clock and pass through.
                 this.sleep.reset(tokio::time::Instant::now() + *this.interval);
+                if let Some(Ok(bytes)) = &item {
+                    if !bytes.is_empty() {
+                        this.tail.extend_from_slice(&bytes[bytes.len().saturating_sub(4)..]);
+                        let excess = this.tail.len().saturating_sub(4);
+                        this.tail.drain(..excess);
+                        *this.at_boundary = ends_at_event_boundary(this.tail);
+                    }
+                }
                 return Poll::Ready(item);
             }
             Poll::Pending => {}
@@ -277,6 +305,11 @@ where
             Poll::Ready(_) => {
                 // Emit a keepalive and restart the clock.
                 this.sleep.reset(tokio::time::Instant::now() + *this.interval);
+                if !*this.at_boundary {
+                    // Mid-event: a heartbeat here would corrupt the event.
+                    // The stall detector still bounds a truly hung upstream.
+                    return Poll::Pending;
+                }
                 let bytes = match this.format {
                     StreamFormat::OpenAi => Bytes::from_static(KEEPALIVE_OPENAI),
                     StreamFormat::Anthropic => Bytes::from_static(KEEPALIVE_ANTHROPIC),
@@ -433,6 +466,37 @@ impl Stream for DeferredStream {
 
 #[cfg(test)]
 mod tests {
+    /// A heartbeat never lands inside an event: after a chunk that stops
+    /// mid-event the stream stays quiet until the event is completed.
+    #[test]
+    fn event_boundaries_accept_mixed_line_endings() {
+        for tail in [&b"}\n\n"[..], b"}\r\n\r\n", b"}\r\r", b"}\n\r\n", b"}\r\n\n", b"\n\r"] {
+            assert!(super::ends_at_event_boundary(tail), "{tail:?}");
+        }
+        for tail in [&b"}\n"[..], b"}\r\n", b"\"pa", b""] {
+            assert!(!super::ends_at_event_boundary(tail), "{tail:?}");
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn keepalive_waits_for_an_event_boundary() {
+        use futures_util::StreamExt;
+        let (tx, rx) = tokio::sync::mpsc::unbounded_channel::<anyhow::Result<Bytes>>();
+        let inner = tokio_stream::wrappers::UnboundedReceiverStream::new(rx);
+        let mut stream = Box::pin(KeepaliveStream::new(inner, Duration::from_secs(5), StreamFormat::OpenAi));
+        tx.send(Ok(Bytes::from_static(b"data: {\"choices\":[{\"delta\":{\"tool_calls\":[{\"index\":0,\"function\":{\"arguments\":\"{\\\"pa"))).unwrap();
+        assert!(stream.next().await.unwrap().is_ok());
+        // Mid-event and idle well past the interval: no heartbeat.
+        assert!(tokio::time::timeout(Duration::from_secs(12), stream.next()).await.is_err());
+        tx.send(Ok(Bytes::from_static(b"th\\\"}\"}}]}}]}\n"))).unwrap();
+        tx.send(Ok(Bytes::from_static(b"\n"))).unwrap();
+        stream.next().await.unwrap().unwrap();
+        stream.next().await.unwrap().unwrap();
+        // At a boundary again (terminator split across chunks): heartbeats resume.
+        let beat = tokio::time::timeout(Duration::from_secs(6), stream.next()).await.unwrap().unwrap().unwrap();
+        assert!(beat.starts_with(b"data: "));
+    }
+
     use super::*;
 
     #[tokio::test]
