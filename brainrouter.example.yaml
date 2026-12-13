@@ -131,6 +131,10 @@ models:
 #   # fallback_model on llama-swap instead of escalating (PRD H3 opt-out; the
 #   # served backend is recorded in session provenance). Default false.
 #   allow_local_fallback: false
+#   # Wall-clock budget for one review run (every attempt, chain hop and
+#   # retry). A reviewer still streaming reasoning past it escalates as
+#   # llm_error. Restart-applied. Default 600.
+#   deadline_secs: 600
 
 # Role cards replace the v1 `routing:` profile block and per-project pins.
 # Set them via the dashboard (role-card strip) or CLI:

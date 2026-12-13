@@ -1072,3 +1072,68 @@ async fn a_human_resolve_during_a_running_review_is_refused() {
     service.resolve_session(&session_id, "needs work".into()).unwrap();
     assert_eq!(sessions.get_session(&session_id).unwrap().status, ReviewStatus::NeedsRevision);
 }
+
+/// A reviewer that streams reasoning forever never trips an idle timeout;
+/// the run's wall-clock deadline ends it as an `llm_error` escalation.
+#[tokio::test]
+async fn a_review_that_never_finishes_escalates_at_its_deadline() {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    isolate_user_state();
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("http://{}", listener.local_addr().unwrap());
+    let server = tokio::spawn(async move {
+        loop {
+            let (mut socket, _) = listener.accept().await.unwrap();
+            tokio::spawn(async move {
+                let mut buf = vec![0u8; 64 * 1024];
+                let _ = socket.read(&mut buf).await;
+                let head = "HTTP/1.1 200 OK\r\ncontent-type: text/event-stream\r\ntransfer-encoding: chunked\r\n\r\n";
+                if socket.write_all(head.as_bytes()).await.is_err() {
+                    return;
+                }
+                let event = "data: {\"choices\":[{\"index\":0,\"delta\":{\"reasoning_content\":\"hmm \"}}]}\n\n";
+                let chunk = format!("{:x}\r\n{event}\r\n", event.len());
+                while socket.write_all(chunk.as_bytes()).await.is_ok() {
+                    tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+                }
+            });
+        }
+    });
+    let (_dir, cwd) = Dir::new();
+    let cards = Arc::new(RoleCardStore::memory(Default::default()));
+    cards
+        .set_assignment(GLOBAL_SCOPE, Role::Review, "cloud/syn/model-forever")
+        .unwrap();
+    let sessions = Arc::new(SessionManager::new());
+    let router = router_with(&url, cards.clone(), Arc::new(HealthTracker::new()));
+    let service = Arc::new(ReviewService::new(
+        router,
+        sessions.clone(),
+        cards,
+        ReviewConfig { deadline_secs: 1, ..Default::default() },
+        Default::default(),
+        fleet(&url),
+        "default-local".to_string(),
+    ));
+    let started = std::time::Instant::now();
+    let id = service.start_review_async(
+        "fb-test".into(),
+        "deadline".into(),
+        None,
+        vec![],
+        cwd.to_str().unwrap().into(),
+    );
+    let session = loop {
+        let session = sessions.get_session(&id).unwrap();
+        if session.status != ReviewStatus::Pending {
+            break session;
+        }
+        assert!(started.elapsed().as_secs() < 30, "the review ran past its deadline: {session:?}");
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+    };
+    server.abort();
+    assert_eq!(session.status, ReviewStatus::Escalated, "{session:?}");
+    assert_eq!(session.escalation_reason, Some(brainrouter::session::EscalationReason::LlmError));
+    assert!(session.llm_feedback.as_deref().unwrap_or_default().contains("deadline"), "{session:?}");
+    assert!(started.elapsed().as_secs() < 10);
+}

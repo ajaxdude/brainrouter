@@ -64,6 +64,15 @@ pub async fn run_loop(
     review_selector: String,
 ) -> Result<ReviewResult> {
     config.validate()?;
+    // One wall-clock budget for the whole run: retries and chain hops share it.
+    let deadline =
+        tokio::time::Instant::now() + std::time::Duration::from_secs(config.deadline_secs);
+    let past_deadline = || {
+        anyhow::anyhow!(
+            "review exceeded its {} s deadline (review.deadline_secs)",
+            config.deadline_secs
+        )
+    };
     // Resolve the reviewer backend for this run (design H2): auto→cloud-iff-
     // manifest-else-local; local only with a measured budget + /proc/meminfo
     // headroom + a permit; else cloud, or a terminal blocked reason. The permit
@@ -105,7 +114,22 @@ pub async fn run_loop(
     // approved design ONCE for the whole run. Fail closed to a human if it is
     // unavailable or not approved — never review as if approved.
     let design_content: Option<String> = if config.hankndory_integration {
-        match resolve_design(config, project_dir) {
+        // Off the executor and inside the run's deadline: it runs git.
+        let (design_config, design_dir) = (config.clone(), project_dir.to_string());
+        let resolving =
+            tokio::task::spawn_blocking(move || resolve_design(&design_config, &design_dir));
+        let resolved = tokio::select! {
+            biased;
+            _ = tokio::time::sleep_until(deadline) => Err((
+                EscalationReason::DesignUnavailable,
+                format!("{} while resolving the design document", past_deadline()),
+            )),
+            joined = resolving => joined.unwrap_or_else(|error| Err((
+                EscalationReason::DesignUnavailable,
+                format!("design document resolution failed: {error}"),
+            ))),
+        };
+        match resolved {
             Ok(content) => Some(content),
             Err((reason, message)) => {
                 let status = ReviewStatus::Escalated;
@@ -179,8 +203,36 @@ pub async fn run_loop(
         // Gather context fresh each iteration (git diff may change).
         // context::gather runs blocking I/O (git diff, fs reads); run off the async executor.
         let project_dir_owned = project_dir.to_string();
-        let ctx = tokio::task::spawn_blocking(move || context::gather(&project_dir_owned))
-            .await
+        let gathering = tokio::task::spawn_blocking(move || context::gather(&project_dir_owned));
+        // The deadline covers evidence too. A blocking task cannot be
+        // cancelled: a stuck git finishes in the background, unread.
+        let joined = tokio::select! {
+            biased;
+            _ = tokio::time::sleep_until(deadline) => None,
+            joined = gathering => Some(joined),
+        };
+        let Some(joined) = joined else {
+            status = ReviewStatus::Escalated;
+            escalation_reason = Some(EscalationReason::LlmError);
+            feedback = format!("LLM error: {} while gathering evidence", past_deadline());
+            session_history.push(format!(
+                "Iteration {}:\nStatus: {}\nFeedback: {}",
+                iteration_count, status, feedback
+            ));
+            sessions.update_session(
+                session_id,
+                SessionUpdate {
+                    status: Some(ReviewStatus::Escalated),
+                    feedback: Some(feedback.clone()),
+                    reviewer_type: Some(ReviewerType::Llm),
+                    escalation_reason: Some(EscalationReason::LlmError),
+                    review_model: None,
+                    llm_turns: Some(session_history.clone()),
+                },
+            );
+            break;
+        };
+        let ctx = joined
             .unwrap_or_else(|_| context::ReviewContext {
                 prd: None,
                 prd_cut: false,
@@ -230,22 +282,31 @@ pub async fn run_loop(
 
         // Route through the same Router used by the HTTP proxy, tagging the event
         // with this session_id so the dashboard can correlate review calls.
-        let result = call_llm_for_review(
-            router,
-            built.text,
-            session_id,
-            &choice,
-            project_dir,
-            max_output_tokens,
-            &fallback_chain,
-            config.allow_local_fallback,
-            admission,
-            direct_answer,
-            // Cut runaway thinking only when the direct-answer retry can
-            // follow; on the last attempt a late verdict beats none.
-            !direct_answer && iteration_count < config.max_iterations,
-        )
-        .await;
+        // Checked first so a spent budget never dials, and biased so a late
+        // verdict cannot win a poll after expiry.
+        let result = if tokio::time::Instant::now() >= deadline {
+            Err(past_deadline())
+        } else {
+            tokio::select! {
+                biased;
+                _ = tokio::time::sleep_until(deadline) => Err(past_deadline()),
+                result = call_llm_for_review(
+                    router,
+                    built.text,
+                    session_id,
+                    &choice,
+                    project_dir,
+                    max_output_tokens,
+                    &fallback_chain,
+                    config.allow_local_fallback,
+                    admission,
+                    direct_answer,
+                    // Cut runaway thinking only when the direct-answer retry can
+                    // follow; on the last attempt a late verdict beats none.
+                    !direct_answer && iteration_count < config.max_iterations,
+                ) => result,
+            }
+        };
 
         match result {
             Err(e) => {

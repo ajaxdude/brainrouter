@@ -67,6 +67,8 @@ pub struct ReviewService {
     /// YAML `review.allow_local_fallback` (PRD H3 opt-out), same boot-read
     /// semantics as `fallback_chain`.
     allow_local_fallback: bool,
+    /// YAML `review.deadline_secs`, same boot-read semantics.
+    deadline_secs: u64,
 }
 
 struct ActiveReviewGuard {
@@ -119,6 +121,7 @@ impl ReviewService {
             }),
             fallback_chain: config.fallback_chain.clone(),
             allow_local_fallback: config.allow_local_fallback,
+            deadline_secs: config.deadline_secs,
         }
     }
 
@@ -278,6 +281,7 @@ impl ReviewService {
             design_doc_path: extras.design_doc_path,
             fallback_chain: self.fallback_chain.clone(),
             allow_local_fallback: self.allow_local_fallback,
+            deadline_secs: self.deadline_secs,
         }
     }
 

@@ -785,6 +785,27 @@ pub struct ReviewConfig {
     /// it did before the field existed; the CLI hands this object to callers.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub allow_local_fallback: bool,
+
+    /// Wall-clock budget for one review run, across every attempt, chain hop
+    /// and retry. Idle timeouts alone never fire on a reviewer that keeps
+    /// streaming reasoning; past this the review escalates as `llm_error`.
+    /// Omitted from serialized output at its default, like
+    /// `allow_local_fallback`.
+    #[serde(
+        default = "default_review_deadline_secs",
+        skip_serializing_if = "is_default_review_deadline"
+    )]
+    pub deadline_secs: u64,
+}
+
+pub const DEFAULT_REVIEW_DEADLINE_SECS: u64 = 600;
+
+fn default_review_deadline_secs() -> u64 {
+    DEFAULT_REVIEW_DEADLINE_SECS
+}
+
+fn is_default_review_deadline(secs: &u64) -> bool {
+    *secs == DEFAULT_REVIEW_DEADLINE_SECS
 }
 
 
@@ -800,6 +821,7 @@ impl Default for ReviewConfig {
             design_doc_path: None,
             fallback_chain: Vec::new(),
             allow_local_fallback: false,
+            deadline_secs: DEFAULT_REVIEW_DEADLINE_SECS,
         }
     }
 }
@@ -807,6 +829,9 @@ impl Default for ReviewConfig {
 impl ReviewConfig {
     pub fn validate(&self) -> Result<()> {
         crate::roles::validate_iterations(self.max_iterations)?;
+        if !(1..=86_400).contains(&self.deadline_secs) {
+            anyhow::bail!("review.deadline_secs must be between 1 and 86400");
+        }
         for sel in &self.fallback_chain {
             let choice = crate::roles::ModelChoice::from_selector(sel)
                 .map_err(|e| anyhow::anyhow!("review.fallback_chain: {e}"))?;
