@@ -147,6 +147,14 @@ Known flake: `l5_exclusive_cutover…` sometimes fails with "spawn failed: writi
 
 Another known flake: `l4_concurrent_ensure…` sometimes fails when its test daemon exits at start. It passes on rerun.
 
+## Sixth batch (deployed 5:40 AM, master 706f7b7, Sol-reviewed clean after 3 rounds)
+
+| Commit | Change | Evidence |
+|---|---|---|
+| `706f7b7` | A human resolve (escalation UI, `/review/api/resolve`, `/review/api/lgtm`) that arrives while an LLM review run is in flight now returns HTTP 409, so the run's verdict can no longer overwrite it. Both start paths reserve the run's slot before the session becomes visible (`SessionManager::create_claimed_session`). Resolving an escalated session works as before. | New test `a_human_resolve_during_a_running_review_is_refused` fails without the fix; review_fallback 20/20; full suite shows only known failures; live review smoke test approved in 2 s |
+
+Another known flake: `engine_native::tests::http_get_parses_a_minimal_response` (1 s timeout) can fail under full-suite load. It passes on rerun.
+
 ### High (76)
 
 | # | Location | Finding | Fix | Status |
@@ -171,7 +179,7 @@ Another known flake: `l4_concurrent_ensure…` sometimes fails when its test dae
 | 18 | `src/provider/anthropic.rs:308` | streamed tool_use loses id/name, all args at index 0 | map block index | open |
 | 19 | `src/provider/anthropic.rs:224` | tool results don't round-trip | tool_result blocks | open |
 | 20 | `src/prompt.rs:212` | any dropped irrelevant README/PRD section (>4 KiB) sets truncated_required AND prompt says "approval is withheld: report needs_revision" (since df65bc9, Dec 6) -> LLM approval effectively impossible in repos with big docs |  | fixed in 0b724bf |
-| 21 | `src/review/mod.rs:295` | human resolve not atomic vs running LLM run; late resolve rewrites final verdict | run-scoped transition | open |
+| 21 | `src/review/mod.rs:295` | human resolve not atomic vs running LLM run; late resolve rewrites final verdict | run-scoped transition | fixed in 706f7b7 |
 | 22 | `src/review/mod.rs:497` | sessions in-memory only; restart loses all sessions/pending human decisions | persist snapshots | open |
 | 23 | `src/migration.rs:1651/1717` | p6/p3 restore with --state writes ambient deployment's providers/budget/role cards | derive from resolved root | open |
 | 24 | `src/migration.rs:1725` | p2 rollback deletes role_cards.json (absence treated as signal) | p3-only | fixed in 0a96bd2 |
