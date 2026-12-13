@@ -733,9 +733,24 @@ impl Stream for AnthropicSseAdapter {
 }
 
 /// Close only after actual upstream EOF, using any previously observed finish
-/// reason and final usage. EOF without [DONE] retains legacy wire compatibility.
+/// reason and final usage. EOF without [DONE] after a finish reason retains
+/// legacy wire compatibility; EOF with neither is reported as an error.
 fn close_stream_gracefully(adapter: &mut AnthropicSseAdapter) -> Vec<Bytes> {
     if adapter.state != AdapterState::Done {
+        // Neither a finish reason nor [DONE]: the upstream was cut off, and a
+        // client must not take the partial text as a finished turn.
+        if adapter.stop_reason.is_none() && !adapter.done_seen {
+            return vec![AnthropicSseAdapter::frame(
+                "error",
+                serde_json::json!({
+                    "type": "error",
+                    "error": {
+                        "type": "api_error",
+                        "message": "Upstream stream ended without a finish reason"
+                    }
+                }),
+            )];
+        }
         let mut frames = Vec::new();
         adapter.ensure_message_started(&mut frames);
         if let Err(error) = adapter.emit_tool_blocks(&mut frames) {
@@ -996,8 +1011,9 @@ mod tests {
 
     #[tokio::test]
     async fn empty_stream_emits_required_anthropic_frames() {
+        // No content, but a completed stream ([DONE]).
         let adapter = AnthropicSseAdapter::new(
-            Box::pin(futures_util::stream::empty()),
+            Box::pin(futures_util::stream::iter(vec![Ok::<_, anyhow::Error>(Bytes::from("data: [DONE]\n\n"))])),
             "claude-3-5-sonnet".to_string(),
         );
         let frames: Vec<_> = adapter.collect().await;
@@ -1097,7 +1113,7 @@ mod tests {
     async fn message_started_stream_emits_content_block_start() {
         // Test state where message_start was emitted but nothing else
         let mut adapter = AnthropicSseAdapter::new(
-            Box::pin(futures_util::stream::empty()),
+            Box::pin(futures_util::stream::iter(vec![Ok::<_, anyhow::Error>(Bytes::from("data: [DONE]\n\n"))])),
             "model".to_string(),
         );
         adapter.state = AdapterState::MessageStarted;
@@ -1183,5 +1199,20 @@ mod tests {
         req.stop_sequences = vec!["\nUser:".to_string()];
         let oai = anthropic_to_openai(req);
         assert_eq!(oai.stop.unwrap()[0], "\nUser:");
+    }
+
+    #[tokio::test]
+    async fn eof_without_a_finish_reason_is_an_error_not_end_turn() {
+        let partial = Bytes::from("data: {\"choices\":[{\"delta\":{\"content\":\"half\"}}]}\n\n");
+        let inner = futures_util::stream::iter(vec![Ok::<_, anyhow::Error>(partial)]);
+        let adapter = AnthropicSseAdapter::new(Box::pin(inner), "model".to_string());
+        let text: String = adapter
+            .map(|frame| String::from_utf8_lossy(&frame.unwrap()).into_owned())
+            .collect::<Vec<_>>()
+            .await
+            .concat();
+        assert!(text.contains("event: error"), "{text}");
+        assert!(!text.contains("message_stop"), "{text}");
+        assert!(!text.contains("end_turn"), "{text}");
     }
 }
