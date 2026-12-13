@@ -260,14 +260,11 @@ pub async fn run_loop(
                     continue;
                 }
                 let retryable = is_transient_failure(&e);
-                let transient_retries_used = session_history
-                    .iter()
-                    .filter(|turn| turn.contains(TRANSIENT_RETRY_NOTE))
-                    .count();
                 if retryable
                     && transient_retries_used < MAX_TRANSIENT_RETRIES
                     && iteration_count < config.max_iterations
                 {
+                    transient_retries_used += 1;
                     session_history.push(format!("{TRANSIENT_RETRY_NOTE}: {}", e));
                     sessions.increment_iteration(session_id);
                     continue;
