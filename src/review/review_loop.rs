@@ -18,9 +18,12 @@ use crate::{
 use super::{admission, context, prompt::build_review_prompt};
 
 /// Structured response the LLM is instructed to return.
-#[derive(Debug, Deserialize)]
+#[derive(Debug, Clone, Deserialize)]
 struct LlmReviewResponse {
     status: String,
+    /// Optional so a bare `{"status": ...}` still counts as a verdict when
+    /// checking for conflicts; an approval without feedback is rejected.
+    #[serde(default)]
     feedback: String,
 }
 
@@ -965,6 +968,16 @@ fn is_credit_exhaustion(error: &anyhow::Error) -> bool {
 /// Extract JSON from LLM response text (may be wrapped in markdown code fences).
 /// Handles truncated output from token limits by attempting to repair the JSON.
 fn parse_llm_response(text: &str) -> Result<LlmReviewResponse> {
+    let parsed = parse_verdict(text)?;
+    if map_status(&parsed.status) == ReviewStatus::Approved && parsed.feedback.trim().is_empty() {
+        anyhow::bail!(
+            "Could not parse JSON from LLM response: an approval without feedback is not a review"
+        );
+    }
+    Ok(parsed)
+}
+
+fn parse_verdict(text: &str) -> Result<LlmReviewResponse> {
     // Some gateways hand back the model's JSON as a JSON *string*, so every
     // quote arrives escaped. Unwrap that once before looking for fields.
     let unwrapped = match serde_json::from_str::<String>(text.trim()) {
@@ -975,6 +988,41 @@ fn parse_llm_response(text: &str) -> Result<LlmReviewResponse> {
         Err(_) => None,
     };
     let text: &str = unwrapped.as_deref().unwrap_or(text);
+    // A response that changes its mind ("approved" in one object,
+    // "needs_revision" in a later one, fenced or not) has no single verdict.
+    let Some(VerdictScan {
+        verdicts: found,
+        spans,
+        nested_in_broken_container,
+        starts,
+    }) = verdict_objects(text)
+    else {
+        anyhow::bail!(
+            "Could not parse JSON from LLM response: no single verdict can be established (repeated or non-string status, or too many JSON fragments)"
+        );
+    };
+    if let Some(first) = found.first() {
+        let status = map_status(&first.status);
+        if found.iter().any(|v| map_status(&v.status) != status) {
+            anyhow::bail!(
+                "Could not parse JSON from LLM response: it holds conflicting verdicts"
+            );
+        }
+        // An approval must be the only verdict-shaped thing in the answer;
+        // a needs_revision names a defect and stands on its own.
+        if status == ReviewStatus::Approved
+            && (nested_in_broken_container
+                || starts.first().is_some_and(|&at| enclosed(text, at))
+                || status_key_outside(text, &spans))
+        {
+            anyhow::bail!(
+                "Could not parse JSON from LLM response: an approval sits beside a verdict that does not parse"
+            );
+        }
+        // The top-level verdict wins over anything a later path might pick
+        // out of a fence or from inside an example.
+        return Ok(first.clone());
+    }
     // Strip markdown code fences if present
     let json_str = if let Some(start) = text.find("```json") {
         let after = &text[start + 7..];
@@ -1001,25 +1049,12 @@ fn parse_llm_response(text: &str) -> Result<LlmReviewResponse> {
         text.trim()
     };
 
+    // From here on the scan admitted no top-level verdict, so whatever these
+    // paths find sits inside something else (a list, a broken wrapper): good
+    // enough to name a defect, never to approve.
     // First try: parse as-is
     if let Ok(parsed) = serde_json::from_str::<LlmReviewResponse>(json_str) {
-        return Ok(parsed);
-    }
-
-    // A complete verdict object followed by prose (which may itself contain
-    // braces): read the first whole object and ignore what follows, unless
-    // what follows is another verdict that may contradict it.
-    if let Some(start) = text.find('{') {
-        let rest = &text[start..];
-        let mut objects = serde_json::Deserializer::from_str(rest).into_iter::<LlmReviewResponse>();
-        if let Some(Ok(parsed)) = objects.next() {
-            if rest[objects.byte_offset()..].contains("\"status\"") {
-                anyhow::bail!(
-                    "Could not parse JSON from LLM response: it holds more than one verdict"
-                );
-            }
-            return Ok(parsed);
-        }
+        return reject_damaged_approval(parsed);
     }
 
     // Second try: the JSON was likely truncated by the token limit.
@@ -1060,6 +1095,177 @@ fn reject_damaged_approval(parsed: LlmReviewResponse) -> Result<LlmReviewRespons
     }
     Ok(parsed)
 }
+
+/// Every complete top-level verdict object in the text, in order. Each
+/// complete JSON object or array is measured once and skipped whole, so a
+/// value nested in another (an example in a quoted config or list, a field
+/// inside the verdict) is never counted on its own. Gives up with `None`
+/// past `VERDICT_SCAN_LIMIT` candidates rather than report a partial scan,
+/// and on an object whose status is not one string (repeated, non-string).
+fn verdict_objects(text: &str) -> Option<VerdictScan> {
+    let mut found = Vec::new();
+    let mut spans_seen = Vec::new();
+    let mut first_verdict_at = None;
+    let mut unterminated_from = None;
+    let mut undecodable = false;
+    let mut starts = Vec::new();
+    let mut at = 0;
+    let mut candidates = 0;
+    while let Some(offset) = text[at..].find(['{', '[']) {
+        candidates += 1;
+        if candidates > VERDICT_SCAN_LIMIT {
+            return None;
+        }
+        let start = at + offset;
+        let mut spans = serde_json::Deserializer::from_str(&text[start..])
+            .into_iter::<serde::de::IgnoredAny>();
+        match spans.next() {
+            Some(Ok(_)) => {
+                let end = start + spans.byte_offset();
+                spans_seen.push((start, end));
+                // Only an object is a verdict: serde would also accept a
+                // two-string array as the struct's positional form.
+                // Any object with a string status is a verdict, whatever its
+                // feedback looks like (missing, null, wrong type).
+                if text[start..].starts_with('{') {
+                    // Measured but undecodable (a lone surrogate escape): its
+                    // verdict, if any, cannot be ruled out, so it vetoes an
+                    // approval without hiding a needs_revision.
+                    let Ok(value) = serde_json::from_str::<serde_json::Value>(&text[start..end])
+                    else {
+                        undecodable = true;
+                        at = end;
+                        continue;
+                    };
+                    if let serde_json::Value::Object(object) = value {
+                        if object.contains_key("status") {
+                            // A typed read: a repeated `status` key is an
+                            // error here, where a Value would keep the last.
+                            let probe =
+                                serde_json::from_str::<StatusProbe>(&text[start..end]).ok()?;
+                            first_verdict_at.get_or_insert(start);
+                            starts.push(start);
+                            found.push(LlmReviewResponse {
+                                status: probe.status,
+                                feedback: probe
+                                    .feedback
+                                    .as_ref()
+                                    .and_then(|f| f.as_str())
+                                    .unwrap_or_default()
+                                    .to_string(),
+                            });
+                        }
+                    }
+                }
+                at = end;
+            }
+            Some(Err(_)) => {
+                // A JSON-looking container that does not parse (unclosed, cut
+                // by a fence, malformed) may hold what the scan finds next,
+                // so a later verdict could be its example, not the answer.
+                if looks_like_json_container(&text[start..]) {
+                    unterminated_from.get_or_insert(start);
+                }
+                at = start + 1;
+            }
+            None => at = start + 1,
+        }
+    }
+    Some(VerdictScan {
+        verdicts: found,
+        spans: spans_seen,
+        starts,
+        nested_in_broken_container: undecodable
+            || matches!(
+                (first_verdict_at, unterminated_from),
+                (Some(verdict), Some(open)) if open < verdict
+            ),
+    })
+}
+
+/// Whether `pos` may sit inside a container opened earlier. Malformed JSON
+/// has no single reading (a missing quote or comma can make any earlier
+/// bracket the verdict's parent), so any bracket before the verdict counts:
+/// an approval must open the answer, after prose or a fence at most.
+fn enclosed(text: &str, pos: usize) -> bool {
+    text[..pos].contains(['[', ']', '{', '}'])
+}
+
+/// Whether `text` (starting at `{` or `[`) opens like JSON rather than prose:
+/// an object opens with a key or nested container, a list with any JSON
+/// value (`[the docs]` is prose, `[null, ...` is not).
+fn looks_like_json_container(text: &str) -> bool {
+    let inner = text[1..].trim_start();
+    if inner.starts_with(['"', '{', '[']) {
+        return true;
+    }
+    if !text.starts_with('[') {
+        return false;
+    }
+    if inner.starts_with(|c: char| c.is_ascii_digit() || c == '-') {
+        return true;
+    }
+    // A keyword opens a JSON list whatever follows it: a malformed separator
+    // is not evidence of prose.
+    ["null", "true", "false"].iter().any(|word| {
+        inner
+            .strip_prefix(word)
+            .is_some_and(|rest| {
+                let next = rest.trim_start();
+                next.is_empty()
+                    || next.starts_with([',', ']', '{', '[', '"'])
+                    // `[null 0` or `[true false`: a list missing its comma.
+                    || (next.len() < rest.len()
+                        && (next.starts_with(|c: char| c.is_ascii_digit() || c == '-')
+                            || ["null", "true", "false"].iter().any(|word| {
+                                next.strip_prefix(word).is_some_and(|after| {
+                                    !after.starts_with(|c: char| c.is_ascii_alphanumeric())
+                                })
+                            })))
+            })
+    })
+}
+
+/// What `verdict_objects` found.
+struct VerdictScan {
+    verdicts: Vec<LlmReviewResponse>,
+    /// Every complete JSON value measured, as byte ranges.
+    spans: Vec<(usize, usize)>,
+    /// A JSON-looking object or list that fails to parse starts before the
+    /// first verdict, which may therefore be an example inside it.
+    nested_in_broken_container: bool,
+    /// Byte offset of each verdict object; the first one decides, since the
+    /// rest must agree with it.
+    starts: Vec<usize>,
+}
+
+/// Whether a `"status":` key appears outside every complete JSON value the
+/// scan measured: a verdict-shaped fragment it could not parse (cut off,
+/// missing a brace) that might say something other than the parsed one.
+fn status_key_outside(text: &str, spans: &[(usize, usize)]) -> bool {
+    let mut at = 0;
+    while let Some(offset) = text[at..].find("\"status\"") {
+        let key = at + offset;
+        at = key + "\"status\"".len();
+        let is_key = text[at..].trim_start().starts_with(':');
+        if is_key && !spans.iter().any(|&(start, end)| start <= key && key < end) {
+            return true;
+        }
+    }
+    false
+}
+
+/// One object's verdict fields for the conflict scan. Feedback may have any
+/// shape; `status` must be a single string.
+#[derive(Deserialize)]
+struct StatusProbe {
+    status: String,
+    #[serde(default)]
+    feedback: Option<serde_json::Value>,
+}
+
+/// Upper bound on JSON starts `verdict_objects` tries in one response.
+const VERDICT_SCAN_LIMIT: usize = 4096;
 
 /// The output limit stopped the response: even a well-formed approval may
 /// have been cut before the reviewer finished, so it is retried like a parse
@@ -1245,6 +1451,89 @@ mod tests {
         assert!(parse_llm_response(trailing).is_ok(), "prose after a whole verdict");
         let two = r#"{"status": "approved", "feedback": "ok"} wait: {"status": "needs_revision", "feedback": "no"}"#;
         assert!(parse_llm_response(two).is_err(), "a second verdict makes it ambiguous");
+        let fenced = "```json\n{\"status\": \"approved\", \"feedback\": \"ok\"}\n```\nOn reflection:\n```json\n{\"status\": \"needs_revision\", \"feedback\": \"no\"}\n```";
+        assert!(parse_llm_response(fenced).is_err(), "conflicting fenced verdicts");
+        let quoted = r#"{"status": "approved", "feedback": "ok"} The "status" field is set."#;
+        assert!(parse_llm_response(quoted).is_ok(), "prose quoting the key is not a verdict");
+        let repeated = r#"{"status": "approved", "feedback": "ok"} {"status": "approved", "feedback": "ok"}"#;
+        assert!(parse_llm_response(repeated).is_ok(), "an agreeing repeat is not a conflict");
+        let example = r#"Config: {"example": {"status": "needs_revision", "feedback": "x"}} ```json
+{"status": "approved", "feedback": "ok"}
+```"#;
+        assert!(parse_llm_response(example).is_err(), "an approval after an example");
+        let listed = r#"Examples: [{"status": "needs_revision", "feedback": "x"}] ```json
+{"status": "approved", "feedback": "ok"}
+```"#;
+        assert!(parse_llm_response(listed).is_err(), "an approval after a listed example");
+        let example_first = r#"Examples: [{"status": "approved", "feedback": "example"}] {"status": "needs_revision", "feedback": "real"}"#;
+        let parsed = parse_llm_response(example_first).unwrap();
+        assert_eq!(map_status(&parsed.status), ReviewStatus::NeedsRevision, "the top-level verdict wins");
+        let broken_after = "Example: {\"status\": \"approved\", \"feedback\": \"e\"}\n```json\n{\"status\": \"needs_revision\", \"feedback\": \"real\"\n```";
+        assert!(parse_llm_response(broken_after).is_err(), "an approval beside a broken verdict");
+        let bare = r#"{"status": "approved", "feedback": "example"} {"status": "needs_revision"}"#;
+        assert!(parse_llm_response(bare).is_err(), "a verdict without feedback still conflicts");
+        let skipped = r#"Example: [{"status": "approved", "feedback": "example"}] {"status": "needs_revision", "feedback": "real""#;
+        assert!(parse_llm_response(skipped).is_err(), "the fallback never approves");
+        let unclosed = r#"{"example": {"status": "approved", "feedback": "example"}"#;
+        assert!(parse_llm_response(unclosed).is_err(), "an example in an unclosed wrapper");
+        let fenced_unclosed = "```json\n{\"example\": {\"status\": \"approved\", \"feedback\": \"example\"}\n```";
+        assert!(parse_llm_response(fenced_unclosed).is_err(), "a fence does not hide the broken wrapper");
+        let no_comma = r#"[null {"status": "approved", "feedback": "example"}]"#;
+        assert!(parse_llm_response(no_comma).is_err(), "a malformed list of values");
+        let surrogate = r#"{"status": "approved", "feedback": "ok"} {"status": "needs_revision", "feedback": "\uD800"}"#;
+        assert!(parse_llm_response(surrogate).is_err(), "an undecodable object is unresolved");
+        let number = r#"[null 0, {"status": "approved", "feedback": "example"}]"#;
+        assert!(parse_llm_response(number).is_err(), "a list missing a comma before a number");
+        let north = r#"See [true north](https://example.com). {"status": "approved", "feedback": "ok"}"#;
+        assert!(parse_llm_response(north).is_err(), "brackets before an approval");
+        let two = r#"[true false {"status": "approved", "feedback": "example"}]"#;
+        assert!(parse_llm_response(two).is_err(), "two keywords missing a comma");
+        let closer = r#"[true}, {"status": "approved", "feedback": "example"}]"#;
+        assert!(parse_llm_response(closer).is_err(), "a mismatched closer closes nothing");
+        let hidden = r#"The token "[draft" is shown here. [tru, "]", {"status": "approved", "feedback": "example"}]"#;
+        assert!(parse_llm_response(hidden).is_err(), "a quote in an open bracket may hide a closer");
+        let swallowed = r#"The token "[" is shown here. [tru, "]", {"status": "approved", "feedback": "example"}]"#;
+        assert!(parse_llm_response(swallowed).is_err(), "a span begun in prose swallowed the opener");
+        let balanced = r#"Use "[" with ]. [tru, "]", {"status": "approved", "feedback": "example"}]"#;
+        assert!(parse_llm_response(balanced).is_err(), "no span boundary is trusted");
+        let example = r#"Shape: [1, [2]]. {"status": "approved", "feedback": "ok"}"#;
+        assert!(parse_llm_response(example).is_err(), "a closed list before an approval");
+        // Any bracket before an approval may be its malformed parent (one
+        // missing quote away), so these fail closed and the review retries.
+        let key = r#"{note": "}", "review": {"status": "approved", "feedback": "example"}}"#;
+        assert!(parse_llm_response(key).is_err(), "a bare key one quote from nesting the verdict");
+        let fence = "Review:\n```json\n{\"status\": \"approved\", \"feedback\": \"ok\"}\n```";
+        assert!(parse_llm_response(fence).is_ok(), "prose and a fence before an approval");
+        let escaped = r#"[prose "\[tru, "]", {"status": "approved", "feedback": "example"}]"#;
+        assert!(parse_llm_response(escaped).is_err(), "an escaped bracket is still a bracket");
+        let typo = r#"[true nul, {"status": "approved", "feedback": "example"}]"#;
+        assert!(parse_llm_response(typo).is_err(), "an approval inside an unclosed list");
+        let quoted = r#"Re ["]", "x"] done. {"status": "approved", "feedback": "ok"}"#;
+        // A bracket in a string is indistinguishable from one in quoted
+        // prose, so the scan fails closed and the review retries.
+        assert!(parse_llm_response(quoted).is_err(), "an unbalanced example is ambiguous");
+        let link = r#"See [true-ish](https://example.com). {"status": "approved", "feedback": "ok"}"#;
+        assert!(parse_llm_response(link).is_err(), "a link before an approval");
+        let fixture = r#"{"status": "needs_revision", "feedback": "fix"} e.g. {"input": "\uD800"}"#;
+        assert_eq!(parse_llm_response(fixture).unwrap().status, "needs_revision");
+        let scalar = r#"[null, {"status": "approved", "feedback": "example"}"#;
+        assert!(parse_llm_response(scalar).is_err(), "an unclosed list of values");
+        let prose = r#"See [the docs] and {braces}. {"status": "approved", "feedback": "ok"}"#;
+        assert!(parse_llm_response(prose).is_err(), "prose brackets before an approval");
+        let twice = r#"{"status": "needs_revision", "status": "approved", "feedback": "Missing validation."}"#;
+        assert!(parse_llm_response(twice).is_err(), "a repeated status key is ambiguous");
+        let null = r#"{"status": "approved", "feedback": "ok"} {"status": "needs_revision", "feedback": null}"#;
+        assert!(parse_llm_response(null).is_err(), "a verdict with null feedback still conflicts");
+        assert!(parse_llm_response(r#"{"status": "approved"}"#).is_err(), "approval needs feedback");
+        let strings = r#"Needs ["read", "write"]. {"status": "approved", "feedback": "ok"}"#;
+        assert!(parse_llm_response(strings).is_err(), "a string array before an approval");
+        let flooded = format!(
+            "{}{}{}",
+            r#"{"status": "approved", "feedback": "ok"}"#,
+            "{}".repeat(VERDICT_SCAN_LIMIT),
+            r#"{"status": "needs_revision", "feedback": "no"}"#
+        );
+        assert!(parse_llm_response(&flooded).is_err(), "a scan that stops early proves nothing");
         let approved = parse_llm_response(clean).unwrap();
         assert!(reject_length_stopped_approval(approved, true).is_err());
         let revision = parse_llm_response(r#"{"status":"needs_revision","feedback":"x"}"#).unwrap();
