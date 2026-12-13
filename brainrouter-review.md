@@ -116,6 +116,20 @@ Remaining residual risks from this batch:
 - A chain member whose stream drops mid-body ends the walk; the retry restarts at the primary.
 - There is no absolute per-review deadline; the runaway cut bounds the worst case.
 
+## Third batch (deployed 3:50 AM, master 23a52a3, Sol-reviewed)
+
+| Commit | Change | Evidence |
+|---|---|---|
+| `0a96bd2` | Migration restore touches the role cards store only for a p3 rollback, and at a path the caller passes in. Before, a p2 restore deleted role_cards.json, and the p3 unit test could delete the live file under a plain `cargo test`. | p2 round-trip asserts the store survives; l3 23/23 |
+| `945912d` | Dashboard Models list escapes llama-swap model ids and ports; the copy button reads a data attribute instead of inline JS | `scripts/test-models-ui.cjs` renders a hostile id and fails without the fix |
+| `b00892e` | Review page: a Continue that escalates again re-enables the resolve buttons. The server holds that request until a human resolves it, so before this the human was locked out. Polls are applied in order, timestamps are compared to the nanosecond, and Continue is allowed only on an escalated session. | `scripts/test-session-ui.cjs` fails without the fix |
+| `08e3435` | Provider budget ledger: a stale snapshot never overwrites a newer one, so concurrent completions can no longer roll recorded spend back | unit test |
+| `23a52a3` | A credential revoked on disk stops resolving live. A LAN token the owner deleted after boot was previously still accepted. | unit test; live DeepInfra keyed request returned 200 after deploy |
+
+Residual: if the same review page is open in two tabs and both continue, one tab's escalation can unlock the other tab's running continuation. A full fix needs a server-issued attempt ID.
+
+The dashboard's 3-second full-history poll costs about 2 KB and 10 ms today, because sessions live in memory. It is left as a measured, deferred item.
+
 ### High (76)
 
 | # | Location | Finding | Fix | Status |
