@@ -67,6 +67,12 @@ impl Ledger {
 pub struct ProviderBudget {
     path: PathBuf,
     ledger: Mutex<Ledger>,
+    /// Snapshot order, taken under the ledger lock with the snapshot.
+    snapshots: std::sync::atomic::AtomicU64,
+    /// The newest snapshot on disk. Writers hold it across the write, so an
+    /// older snapshot that loses the race is skipped instead of renamed over
+    /// a newer one (which would roll recorded spend back).
+    written: Mutex<u64>,
 }
 
 impl ProviderBudget {
@@ -92,6 +98,8 @@ impl ProviderBudget {
         Ok(Self {
             path,
             ledger: Mutex::new(ledger),
+            snapshots: Default::default(),
+            written: Mutex::new(0),
         })
     }
 
@@ -117,6 +125,8 @@ impl ProviderBudget {
                 month: current_month(),
                 providers: BTreeMap::new(),
             }),
+            snapshots: Default::default(),
+            written: Mutex::new(0),
         }
     }
 
@@ -198,10 +208,28 @@ impl ProviderBudget {
             }
             // Serialize INSIDE the lock; write OUTSIDE it so the hot route
             // path never holds the ledger mutex across a blocking file write.
-            serde_json::to_string_pretty(&*ledger).context("serializing budget ledger")?
+            let text =
+                serde_json::to_string_pretty(&*ledger).context("serializing budget ledger")?;
+            let order = self
+                .snapshots
+                .fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+                + 1;
+            (order, text)
         };
+        self.write_snapshot(text.0, &text.1)
+    }
+
+    /// Write snapshot `order` unless a newer one is already on disk: every
+    /// snapshot holds all spend recorded before it.
+    fn write_snapshot(&self, order: u64, text: &str) -> Result<()> {
+        let mut written = self.written.lock().unwrap_or_else(|p| p.into_inner());
+        if order <= *written {
+            return Ok(());
+        }
         crate::plugins::store::atomic_write_0600(&self.path, text.as_bytes())
-            .with_context(|| format!("writing budget ledger {}", self.path.display()))
+            .with_context(|| format!("writing budget ledger {}", self.path.display()))?;
+        *written = order;
+        Ok(())
     }
 
     /// Serialized ledger view for diagnostics/tests.
@@ -228,6 +256,20 @@ pub fn estimate_tokens(bytes: usize) -> u64 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_stale_snapshot_never_overwrites_a_newer_one() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("budget.json");
+        let budget = ProviderBudget::load(path.clone()).unwrap();
+        budget.record("p", 1.0, false, 10, 10).unwrap();
+        let newest = std::fs::read_to_string(&path).unwrap();
+        // A writer that serialized before the record above and lost the race.
+        budget.write_snapshot(0, "{}").unwrap();
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), newest);
+        let reloaded = ProviderBudget::load(path).unwrap();
+        assert_eq!(reloaded.snapshot()["providers"]["p"]["actual_requests"], 1);
+    }
 
     #[test]
     fn estimator_is_ceiling_quarter_bytes() {
