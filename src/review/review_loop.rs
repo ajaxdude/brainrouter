@@ -624,7 +624,9 @@ async fn call_llm_for_review(
                         if !skipped.is_empty() {
                             msg += &format!("; skipped unhealthy: {}", skipped.join(", "));
                         }
-                        bail!("{msg}");
+                        // Keep the last hop's typed error so a transient
+                        // fault still earns the bounded retry.
+                        return Err(e).context(msg);
                     }
                     Some((sel, member)) => {
                         // P5 C2: peer members get a pre-dispatch probe — an
@@ -869,6 +871,12 @@ fn is_transient_failure(error: &anyhow::Error) -> bool {
     // the message cannot turn a deterministic failure into a retry.
     if error.downcast_ref::<EmptyReview>().is_some() {
         return false;
+    }
+    // The router's cloud failure carries its retry class as a field; its
+    // message is prose with the upstream status buried in it.
+    if let Some(unavailable) = error.downcast_ref::<crate::router::CloudReviewerUnavailable>() {
+        // A spent balance answers the same until it refills.
+        return unavailable.transient && !is_credit_exhaustion(error);
     }
     let text = error.to_string();
     // A dropped stream or a timeout has no HTTP status at all.
@@ -1352,6 +1360,7 @@ mod chain_policy_tests {
                 provider: "manifest".into(),
                 reason: "provider `manifest` circuit open".into(),
                 circuit_open: true,
+                transient: false,
             },
         ))
         .context("review failed on primary backend (x)")
@@ -1368,6 +1377,7 @@ mod chain_policy_tests {
             provider: "manifest".into(),
             reason: "upstream said circuit open".into(),
             circuit_open: false,
+            transient: false,
         });
         assert!(!may_walk_chain(&dialed));
     }

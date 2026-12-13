@@ -615,7 +615,10 @@ async fn spent_primary_and_dead_chain_escalate_naming_every_hop() {
     let (result, sessions) = run_review(
         &fleet.url,
         "cloud/limited/spent-reviewer",
-        config_with_chain(&["cloud/down/model-b"]),
+        ReviewConfig {
+            max_iterations: 1,
+            ..config_with_chain(&["cloud/down/model-b"])
+        },
         true,
         None,
     )
@@ -651,7 +654,10 @@ async fn no_chain_keeps_the_single_attempt_contract() {
     let (result, sessions) = run_review(
         &fleet.url,
         "cloud/down/dead-reviewer",
-        ReviewConfig::default(),
+        ReviewConfig {
+            max_iterations: 1,
+            ..Default::default()
+        },
         true,
         None,
     )
@@ -810,5 +816,42 @@ async fn dead_primary_escalates_without_walking_the_chain() {
         fleet.calls().iter().all(|(path, _)| path.starts_with("/down/")),
         "a 503 must not dial the chain: {:?}",
         fleet.calls()
+    );
+}
+
+/// A 503 from the cloud reviewer is transient: the run retries the primary
+/// once before escalating, instead of parking the caller on the first blip.
+#[tokio::test]
+async fn a_dead_primary_gets_one_transient_retry() {
+    let fleet = MockFleet::start().await;
+    let (result, sessions) = run_review(
+        &fleet.url,
+        "cloud/down/dead-reviewer",
+        ReviewConfig::default(),
+        true,
+        None,
+    )
+    .await;
+    let session = sessions.get_session(&result.session_id).unwrap();
+    assert_eq!(
+        session
+            .escalation_reason
+            .map(|r| format!("{r:?}"))
+            .as_deref(),
+        Some("LlmError")
+    );
+    assert_eq!(
+        fleet.calls(),
+        vec![
+            (
+                "/down/v1/chat/completions".to_string(),
+                "dead-reviewer".to_string()
+            ),
+            (
+                "/down/v1/chat/completions".to_string(),
+                "dead-reviewer".to_string()
+            ),
+        ],
+        "one attempt plus exactly one transient retry"
     );
 }

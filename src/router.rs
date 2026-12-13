@@ -76,6 +76,10 @@ pub struct CloudReviewerUnavailable {
     pub provider: String,
     pub reason: String,
     pub circuit_open: bool,
+    /// The provider failed in a way a later attempt may not repeat: a dropped
+    /// connection or stream, or a retryable HTTP status. The reason text is
+    /// prose, so the review loop's retry decision reads this instead.
+    pub transient: bool,
 }
 
 impl std::fmt::Display for CloudReviewerUnavailable {
@@ -1704,6 +1708,7 @@ impl Router {
                         None,
                         None,
                         false,
+                        false,
                     )
                     .await;
             }
@@ -1728,6 +1733,7 @@ impl Router {
         let budget_event = self.budget_event(&record);
 
         let mut primary_error: Option<String> = None;
+        let mut primary_transient = false;
         // Decided before any dial: the primary was skipped because its breaker
         // was already open, not because this request failed and opened it.
         let mut skipped_open_breaker = false;
@@ -1783,6 +1789,7 @@ impl Router {
                                 warn!(provider = %record.id, error = %error, "Manifest stream failed before metadata, falling back");
                                 self.health.report_failure(&record.id);
                                 primary_error = Some(error.to_string());
+                                primary_transient = true;
                             }
                         }
                     }
@@ -1795,6 +1802,8 @@ impl Router {
                     if e.is_backend_fault {
                         self.health.report_failure(&record.id);
                     }
+                    primary_transient = e.status.is_none()
+                        || matches!(e.status, Some(408 | 409 | 429 | 500 | 502 | 503 | 504));
                     primary_error = Some(e.message);
                 }
             }
@@ -1834,6 +1843,7 @@ impl Router {
             hop,
             budget_event,
             skipped_open_breaker,
+            primary_transient,
         )
         .await
     }
@@ -1851,6 +1861,7 @@ impl Router {
         hop: Option<crate::routing_events::HopInfo>,
         budget_event: Option<crate::routing_events::BudgetEvent>,
         skipped_open_breaker: bool,
+        transient: bool,
     ) -> Result<(ProviderResponse, RouteInfo)> {
         // Reviewer calls default to allow_local_fallback=false (PRD H3: a
         // cloud reviewer must not silently execute on a local model — wrong
@@ -1863,6 +1874,7 @@ impl Router {
                     provider: record.id.clone(),
                     reason: error,
                     circuit_open: skipped_open_breaker,
+                    transient,
                 }));
             }
             request.model = self.fallback_model.clone();
