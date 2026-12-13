@@ -267,6 +267,28 @@ impl Drop for Dir {
     }
 }
 
+/// In-process reviews append to the review ledger and read agent files under
+/// HOME/XDG. Point them at a per-process scratch root before any test touches
+/// them, so a plain `cargo test` never writes the developer's live state.
+fn isolate_user_state() {
+    static ONCE: std::sync::Once = std::sync::Once::new();
+    ONCE.call_once(|| {
+        let root =
+            std::env::temp_dir().join(format!("brainrouter-test-home-{}", std::process::id()));
+        for (var, sub) in [
+            ("HOME", "home"),
+            ("XDG_CONFIG_HOME", "config"),
+            ("XDG_STATE_HOME", "state"),
+            ("XDG_DATA_HOME", "data"),
+            ("XDG_CACHE_HOME", "cache"),
+        ] {
+            let dir = root.join(sub);
+            std::fs::create_dir_all(&dir).unwrap();
+            std::env::set_var(var, dir);
+        }
+    });
+}
+
 /// `human_resolves`: escalated reviews park until a human resolves the
 /// session (the MCP wait-for-human contract), so the escalation tests run a
 /// background "human" that resolves as soon as the session escalates.
@@ -282,6 +304,7 @@ async fn run_review(
     brainrouter::review::RequestReviewResult,
     Arc<SessionManager>,
 ) {
+    isolate_user_state();
     let (_dir, cwd) = Dir::new();
     let cards = Arc::new(RoleCardStore::memory(Default::default()));
     cards

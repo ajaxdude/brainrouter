@@ -59,6 +59,36 @@ impl Directory {
         fs::create_dir(&path).unwrap();
         Self(path)
     }
+
+    /// An empty git repository. Outside one the review context is incomplete
+    /// and an approval turns into an escalation that waits for a human.
+    fn repo() -> Self {
+        let directory = Self::new();
+        let git = std::process::Command::new("git").arg("init").arg("-q").arg(&directory.0).status();
+        assert!(git.map(|s| s.success()).unwrap_or(false), "git init");
+        directory
+    }
+}
+
+/// In-process reviews append to the review ledger and read agent files under
+/// HOME/XDG. Point them at a per-process scratch root before any test touches
+/// them, so a plain `cargo test` never writes the developer's live state.
+fn isolate_user_state() {
+    static ONCE: std::sync::Once = std::sync::Once::new();
+    ONCE.call_once(|| {
+        let root = std::env::temp_dir().join(format!("brainrouter-test-home-{}", std::process::id()));
+        for (var, sub) in [
+            ("HOME", "home"),
+            ("XDG_CONFIG_HOME", "config"),
+            ("XDG_STATE_HOME", "state"),
+            ("XDG_DATA_HOME", "data"),
+            ("XDG_CACHE_HOME", "cache"),
+        ] {
+            let dir = root.join(sub);
+            std::fs::create_dir_all(&dir).unwrap();
+            std::env::set_var(var, dir);
+        }
+    });
 }
 
 impl Drop for Directory {
@@ -387,8 +417,9 @@ async fn project_reviewer_pin_enters_the_snapshot_and_continuations_keep_it() {
     // stored snapshot even after the global card changes.
     let upstream = SyntheticProviders::start().await;
     let store = cards(); // global review card = cloud/vendor/reviewer-2026
-    let repo = std::env::temp_dir().join(format!("br-cards-review-{}", uuid::Uuid::new_v4()));
-    fs::create_dir_all(repo.join(".git")).unwrap();
+    isolate_user_state();
+    let directory = Directory::repo();
+    let repo = directory.0.clone();
     store
         .set_assignment(repo.to_str().unwrap(), Role::Review, "cloud/project-reviewer")
         .unwrap();
@@ -406,9 +437,13 @@ async fn project_reviewer_pin_enters_the_snapshot_and_continuations_keep_it() {
         "default-local".to_string(),
     ));
 
-    let pinned = service
-        .start_review("t".into(), "pinned review".into(), None, vec![], repo.to_str().unwrap().into())
-        .await
+    let pinned = tokio::time::timeout(
+        std::time::Duration::from_secs(30),
+        service
+            .start_review("t".into(), "pinned review".into(), None, vec![], repo.to_str().unwrap().into()),
+    )
+    .await
+    .expect("review finished (an escalation waits for a human)")
         .unwrap();
     assert_eq!(pinned.status, ReviewStatus::Approved);
     assert_eq!(
@@ -420,9 +455,13 @@ async fn project_reviewer_pin_enters_the_snapshot_and_continuations_keep_it() {
     let snapshot = sessions.get_session(&pinned.session_id).unwrap().review_selector;
     assert_eq!(snapshot.as_deref(), Some("cloud/project-reviewer"));
 
-    let global = service
-        .start_review("t2".into(), "global review".into(), None, vec![], String::new())
-        .await
+    let global = tokio::time::timeout(
+        std::time::Duration::from_secs(30),
+        service
+            .start_review("t2".into(), "global review".into(), None, vec![], String::new()),
+    )
+    .await
+    .expect("review finished (an escalation waits for a human)")
         .unwrap();
     assert_eq!(global.status, ReviewStatus::Approved);
     assert_eq!(
@@ -440,12 +479,12 @@ async fn project_reviewer_pin_enters_the_snapshot_and_continuations_keep_it() {
         &("/cloud/v1/chat/completions".into(), "project-reviewer".into())
     );
 
-    fs::remove_dir_all(&repo).ok();
 }
 
 #[tokio::test]
 async fn cloud_ids_survive_review_and_continuation_snapshots() {
-    let directory = Directory::new();
+    isolate_user_state();
+    let directory = Directory::repo();
     let upstream = SyntheticProviders::start().await;
     let store = cards();
     let router = router(&upstream, store.clone(), true, false);
