@@ -1296,18 +1296,12 @@ pub fn run_migration_standalone(args: MigrationArgs) -> Result<()> {
             if let Some(state) = &args.state {
                 candidates.push(state.clone());
             }
-            candidates.push(brainrouter::paths::brainrouter_state());
-            let derived = [
-                brainrouter::paths::env_dir("XDG_STATE_HOME", "", ".local/state"),
-            ];
-            for base in derived {
-                let cand = base.join("brainrouter");
-                if !candidates.contains(&cand) {
-                    candidates.push(cand);
-                }
-            }
-            // Config-adjacent probes: <config-dir>/../state/brainrouter and
-            // <config-dir>/brainrouter-state (isolated-deployment layouts).
+            // Config-adjacent probes FIRST: an explicit `--config` targets an
+            // isolated deployment, so its own XDG tree must win over the
+            // ambient user state (otherwise a restore aimed at a test/fixture
+            // config can silently restore the operator's real YAML from
+            // `~/.local/state/brainrouter`). Only roots that actually carry a
+            // snapshot for this phase are chosen below.
             for probe in [
                 config_dir.join("state/brainrouter"),
                 config_dir.join("../state/brainrouter"),
@@ -1316,6 +1310,16 @@ pub fn run_migration_standalone(args: MigrationArgs) -> Result<()> {
                 let probe = probe.canonicalize().unwrap_or(probe.clone());
                 if !candidates.contains(&probe) {
                     candidates.push(probe);
+                }
+            }
+            candidates.push(brainrouter::paths::brainrouter_state());
+            let derived = [
+                brainrouter::paths::env_dir("XDG_STATE_HOME", "", ".local/state"),
+            ];
+            for base in derived {
+                let cand = base.join("brainrouter");
+                if !candidates.contains(&cand) {
+                    candidates.push(cand);
                 }
             }
             let has_snap = |root: &std::path::Path| -> bool {

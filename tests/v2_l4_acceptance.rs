@@ -32,9 +32,11 @@
 //! - (3) Adoption (fixture tier = marker scan; host tier is a Bailey card):
 //!   * `l4_adoption_marker_live_child_adopted_spec_stale_and_dead_swept`
 //! - (4) Shim parity + import (fixture tier = recorded config.yaml):
-//!   * `l4_v1_floor_shim_mode_routing_and_event_fields` (v1 floors)
+//!   * `l4_v1_floor_shim_mode_routing_and_event_fields` (v1 floors, incl.
+//!     the forwarded-body keeper probe: no L4 field added upstream)
 //!   * `l4_import_llama_swap_macros_groups_fidelity_idempotent_dryrun`
-//! - (5) Platform probe:
+//! - (5) Platform probe (ids, unknown banner, min_mem gate, offer matrix,
+//!   budget source order GTT → VRAM → 75% MemTotal):
 //!   * `l4_platform_probe_ids_banner_and_min_mem_gate`
 //! - (6) Progress: covered inside the lifecycle row (`progress.fraction` /
 //!   `eta_ms` while `state == "loading"`, absent when ready).
@@ -327,6 +329,9 @@ struct Mock {
     url: String,
     running: Arc<Mutex<Value>>,
     hits: Arc<Mutex<Vec<String>>>,
+    /// Parsed upstream chat bodies, in arrival order (the v1 keeper probe:
+    /// what the router actually forwarded, not what the client sent).
+    bodies: Arc<Mutex<Vec<Value>>>,
 }
 
 impl Mock {
@@ -336,6 +341,10 @@ impl Mock {
 
     fn chat_hits(&self) -> usize {
         self.hits.lock().unwrap().len()
+    }
+
+    fn chat_bodies(&self) -> Vec<Value> {
+        self.bodies.lock().unwrap().clone()
     }
 }
 
@@ -350,12 +359,19 @@ fn spawn_mock(cfg: MockCfg) -> Mock {
     let running = Arc::new(Mutex::new(cfg.running.clone()));
     let models = Arc::new(cfg.models.clone());
     let hits = Arc::new(Mutex::new(Vec::new()));
-    let (r2, m2, h2, cfg2) = (running.clone(), models.clone(), hits.clone(), Arc::new(cfg));
+    let bodies = Arc::new(Mutex::new(Vec::new()));
+    let (r2, m2, h2, b2, cfg2) = (
+        running.clone(),
+        models.clone(),
+        hits.clone(),
+        bodies.clone(),
+        Arc::new(cfg),
+    );
     tokio::spawn(async move {
         let listener = tokio::net::TcpListener::from_std(listener).unwrap();
         loop {
             let Ok((mut sock, _)) = listener.accept().await else { continue };
-            let (r, m, h, cfg) = (r2.clone(), m2.clone(), h2.clone(), cfg2.clone());
+            let (r, m, h, b, cfg) = (r2.clone(), m2.clone(), h2.clone(), b2.clone(), cfg2.clone());
             tokio::spawn(async move {
                 use tokio::io::{AsyncReadExt, AsyncWriteExt};
                 let mut buf = vec![0u8; 256 * 1024];
@@ -425,6 +441,7 @@ fn spawn_mock(cfg: MockCfg) -> Mock {
                         .unwrap_or("")
                         .to_string();
                     h.lock().unwrap().push(model.clone());
+                    b.lock().unwrap().push(body.clone());
                     if cfg.fail_chat {
                         let _ = write_plain(
                             &mut sock,
@@ -474,6 +491,7 @@ fn spawn_mock(cfg: MockCfg) -> Mock {
         url: format!("http://127.0.0.1:{port}"),
         running,
         hits,
+        bodies,
     }
 }
 
@@ -935,6 +953,35 @@ async fn l4_v1_floor_shim_mode_routing_and_event_fields() {
     assert_eq!(events["success"], json!(true), "v1 floor event: {events}");
     assert_eq!(events["effective_provider"], json!("llama-swap"), "{events}");
     assert_eq!(mock.chat_hits(), 1, "v1 floor routes exactly one upstream call");
+
+    // Keeper probe (L4 spec "Contracts kept": shim-mode routing byte-identical,
+    // v1 floors). No scheduler involvement ⇒ the forwarded body is the v1
+    // body: every client field verbatim, no L4 field invented.
+    let sent = json!({
+        "model": "ray-l4-v1-model",
+        "messages": [{"role": "user", "content": "ray-l4 v1 floor"}],
+        "stream": true,
+    });
+    let upstream = mock.chat_bodies();
+    assert_eq!(upstream.len(), 1, "exactly one forwarded body: {upstream:?}");
+    let body = &upstream[0];
+    for (key, value) in sent.as_object().unwrap() {
+        assert_eq!(
+            body.get(key), Some(value),
+            "v1 floor: forwarded `{key}` must be the client's, byte-for-byte: {body}"
+        );
+    }
+    for (key, value) in body.as_object().unwrap() {
+        assert!(
+            !key.starts_with("swap") && key != "catalog_id",
+            "v1 floor: L4 must not add `{key}` to the upstream body: {body}"
+        );
+        assert!(
+            sent.get(key).is_some(),
+            "v1 floor: forwarded body gained a field the client never sent (`{key}`): {body}"
+        );
+        let _ = value;
+    }
 }
 
 // ── (5) Platform probe ─────────────────────────────────────────────────────
@@ -1050,6 +1097,23 @@ async fn l4_platform_probe_ids_banner_and_min_mem_gate() {
             assert!(offered, "unknown platform is fail-open: `{engine}` must be offered: {probe}");
         }
     }
+    // Budget source order (L4 spec §"Residency view": budget cap =
+    // probe-reported platform budget — GTT on unified memory, VRAM+policy
+    // elsewhere, else three quarters of RAM). The live `/proc` + sysfs facts
+    // are the only kernel-sourced fixture a black-box probe exposes; the
+    // env-override precedence is asserted in (d).
+    let facts = &probe["facts"];
+    let mem_total = facts["mem_total_gib"].as_f64().unwrap_or(0.0);
+    assert!(mem_total > 0.0, "probe must report MemTotal: {probe}");
+    let gtt = facts["gtt_budget_gib"].as_f64().filter(|v| *v > 0.0);
+    let vram = facts["vram_budget_gib"].as_f64().filter(|v| *v > 0.0);
+    let want_budget = gtt.or(vram).unwrap_or(mem_total * 0.75);
+    let got_budget = probe["budget_gib"].as_f64().unwrap_or(-1.0);
+    assert!(
+        (got_budget - want_budget).abs() < 1e-6,
+        "budget_gib must follow GTT → VRAM → 75% MemTotal: facts gtt={gtt:?} vram={vram:?} \
+         mem_total={mem_total} ⇒ {want_budget}, probe says {got_budget}: {probe}"
+    );
     assert_offers_match_spec(&probe, known);
 
     // (b) Feed overlay via the cache: a matching platform names the host.
@@ -2338,6 +2402,25 @@ async fn l4_migration_v2_p4_snapshot_dryrun_restore_and_state_files() {
     assert_eq!(status, 200, "pin: {text}");
     d.stop();
 
+    // v2.0-p4's snapshot holds SWAP STATE ONLY. Restoring it must leave the
+    // unrelated stores byte-for-byte untouched (config, credentials, cards).
+    let config_path = env.root.join("config.yaml");
+    let credentials_path = env.state_dir().join("credentials.json");
+    let cards_path = env.state_dir().join("role_cards.json");
+    fs::write(&credentials_path, r#"{"credentials":{}}"#).unwrap();
+    fs::write(
+        &cards_path,
+        r#"{"ray-l4-sentinel":"role cards must survive a p4 restore"}"#,
+    )
+    .unwrap();
+    let config_before = fs::read(&config_path).unwrap();
+    let credentials_before = fs::read(&credentials_path).unwrap();
+    let cards_before = fs::read(&cards_path).unwrap();
+    assert!(
+        String::from_utf8_lossy(&config_before).contains("llama_swap"),
+        "precondition: the boot config is on disk"
+    );
+
     let run = run_cli(
         &env,
         &[
@@ -2349,6 +2432,21 @@ async fn l4_migration_v2_p4_snapshot_dryrun_restore_and_state_files() {
         ],
     );
     run.ok("migration restore v2.0-p4");
+    assert_eq!(
+        fs::read(&config_path).unwrap(),
+        config_before,
+        "restore v2.0-p4 must not touch the config YAML (p4 snapshots swap state only)"
+    );
+    assert_eq!(
+        fs::read(&credentials_path).unwrap(),
+        credentials_before,
+        "restore v2.0-p4 must not touch the credentials store"
+    );
+    assert_eq!(
+        fs::read(&cards_path).unwrap(),
+        cards_before,
+        "restore v2.0-p4 must not touch the role-cards store"
+    );
     assert_eq!(
         fs::read_to_string(env.swap_catalog_path()).unwrap(),
         pre_catalog,
