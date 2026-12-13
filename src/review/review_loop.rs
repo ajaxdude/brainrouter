@@ -561,8 +561,11 @@ async fn call_llm_for_review(
                 let error_text = e.to_string();
                 // The chain is a credit-outage hop, not a general retry: a
                 // resolution or outage error must surface on the primary,
-                // or the owner's chosen reviewer is silently replaced.
-                if !may_walk_chain(&e) {
+                // or the owner's chosen reviewer is silently replaced. Once
+                // the primary has licensed the walk, a failed member only
+                // passes the review on to the next one.
+                let walking = primary_error.is_some();
+                if !walking && !may_walk_chain(&e) {
                     let mut msg = match &primary_error {
                         None => format!("review failed on primary backend ({error_text})"),
                         Some(pe) => format!(

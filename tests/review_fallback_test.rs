@@ -321,16 +321,25 @@ async fn run_review(
             }
         });
     }
-    let result = service
-        .start_review(
+    // An escalation nobody resolves waits forever; fail instead of hanging.
+    let result = tokio::time::timeout(
+        std::time::Duration::from_secs(30),
+        service.start_review(
             "fb-test".into(),
             "fallback selector coverage".into(),
             None,
             vec![],
             cwd.to_str().unwrap().into(),
+        ),
+    )
+    .await
+    .unwrap_or_else(|_| {
+        panic!(
+            "review did not finish in 30 s (escalated with no resolver?): {:?}",
+            sessions.list_sessions()
         )
-        .await
-        .unwrap();
+    })
+    .unwrap();
     (result, sessions)
 }
 
@@ -342,11 +351,11 @@ fn config_with_chain(chain: &[&str]) -> ReviewConfig {
 }
 
 #[tokio::test]
-async fn dead_primary_hops_to_the_single_chain_member() {
+async fn spent_primary_hops_to_the_single_chain_member() {
     let fleet = MockFleet::start().await;
     let (result, sessions) = run_review(
         &fleet.url,
-        "cloud/down/dead-reviewer",
+        "cloud/limited/spent-reviewer",
         config_with_chain(&["cloud/deep/model-b"]),
         false,
         None,
@@ -362,8 +371,8 @@ async fn dead_primary_hops_to_the_single_chain_member() {
         fleet.calls(),
         vec![
             (
-                "/down/v1/chat/completions".to_string(),
-                "dead-reviewer".into()
+                "/limited/v1/chat/completions".to_string(),
+                "spent-reviewer".into()
             ),
             ("/deep/v1/chat/completions".to_string(), "model-b".into()),
         ],
@@ -457,7 +466,7 @@ async fn chain_walks_past_a_dead_member() {
     let fleet = MockFleet::start().await;
     let (result, sessions) = run_review(
         &fleet.url,
-        "cloud/down/dead-reviewer",
+        "cloud/limited/spent-reviewer",
         config_with_chain(&["cloud/down/model-b", "cloud/deep/model-c"]),
         false,
         None,
@@ -473,8 +482,8 @@ async fn chain_walks_past_a_dead_member() {
         fleet.calls(),
         vec![
             (
-                "/down/v1/chat/completions".to_string(),
-                "dead-reviewer".into()
+                "/limited/v1/chat/completions".to_string(),
+                "spent-reviewer".into()
             ),
             ("/down/v1/chat/completions".to_string(), "model-b".into()),
             ("/deep/v1/chat/completions".to_string(), "model-c".into()),
@@ -497,7 +506,7 @@ async fn unreachable_peer_member_is_skipped_not_dialed() {
     let fleet = MockFleet::start().await;
     let (result, sessions) = run_review(
         &fleet.url,
-        "cloud/down/dead-reviewer",
+        "cloud/limited/spent-reviewer",
         config_with_chain(&["cloud/peerdead/reviewer", "cloud/peerup/reviewer"]),
         false,
         None,
@@ -513,8 +522,8 @@ async fn unreachable_peer_member_is_skipped_not_dialed() {
         fleet.calls(),
         vec![
             (
-                "/down/v1/chat/completions".to_string(),
-                "dead-reviewer".into()
+                "/limited/v1/chat/completions".to_string(),
+                "spent-reviewer".into()
             ),
             ("/syn/v1/chat/completions".to_string(), "reviewer".into()),
         ],
@@ -537,7 +546,7 @@ async fn open_breaker_skips_peer_member_before_any_dial() {
     let fleet = MockFleet::start().await;
     let (result, sessions) = run_review(
         &fleet.url,
-        "cloud/down/dead-reviewer",
+        "cloud/limited/spent-reviewer",
         config_with_chain(&["cloud/peerup/reviewer"]),
         true,
         Some("peerup"),
@@ -562,8 +571,8 @@ async fn open_breaker_skips_peer_member_before_any_dial() {
     assert_eq!(
         fleet.calls(),
         vec![(
-            "/down/v1/chat/completions".to_string(),
-            "dead-reviewer".into()
+            "/limited/v1/chat/completions".to_string(),
+            "spent-reviewer".into()
         )],
         "breaker rule short-circuits the peer member before any HTTP dial"
     );
@@ -601,11 +610,11 @@ async fn healthy_primary_never_dials_the_chain() {
 }
 
 #[tokio::test]
-async fn all_backends_down_escalates_naming_every_hop() {
+async fn spent_primary_and_dead_chain_escalate_naming_every_hop() {
     let fleet = MockFleet::start().await;
     let (result, sessions) = run_review(
         &fleet.url,
-        "cloud/down/dead-reviewer",
+        "cloud/limited/spent-reviewer",
         config_with_chain(&["cloud/down/model-b"]),
         true,
         None,
@@ -773,4 +782,33 @@ async fn runaway_reasoning_on_the_last_attempt_is_not_cut() {
     .await;
     assert_eq!(result.status, ReviewStatus::NeedsRevision, "{:?}", result.feedback);
     assert_eq!(fleet.calls().len(), 1);
+}
+
+/// A backend fault on the primary is not a licence to change vendor: only a
+/// spent balance or an open breaker walks the chain (`may_walk_chain`). The
+/// run retries the primary and escalates rather than answering from another
+/// vendor's model.
+#[tokio::test]
+async fn dead_primary_escalates_without_walking_the_chain() {
+    let fleet = MockFleet::start().await;
+    let (result, sessions) = run_review(
+        &fleet.url,
+        "cloud/down/dead-reviewer",
+        config_with_chain(&["cloud/deep/model-b"]),
+        true,
+        None,
+    )
+    .await;
+    let session = sessions.get_session(&result.session_id).unwrap();
+    assert_eq!(
+        session.escalation_reason.map(|r| format!("{r:?}")).as_deref(),
+        Some("LlmError"),
+        "{:?}",
+        session.llm_feedback
+    );
+    assert!(
+        fleet.calls().iter().all(|(path, _)| path.starts_with("/down/")),
+        "a 503 must not dial the chain: {:?}",
+        fleet.calls()
+    );
 }
