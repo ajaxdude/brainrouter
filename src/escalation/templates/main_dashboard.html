@@ -2408,15 +2408,17 @@ async function loadModels() {
       const key = m.id || m.model || '';
       const loaded = (m.status && m.status.value === 'loaded') || m.loaded;
       const dot = loaded ? 'var(--green)' : 'var(--textMute)';
-      const port = m.port ? ' · :' + m.port : '';
+      // llama-swap metadata is untrusted: escape it, and pass the id to the
+      // click handler through a data attribute, not inline JS.
+      const port = m.port ? ' · :' + escHtml(String(m.port)) : '';
       const val = 'brainrouter/' + key;
       return '<div style="display:flex;align-items:center;gap:10px;background:var(--panel);border:1px solid var(--border);border-radius:8px;padding:10px 12px">'
         + '<span style="width:8px;height:8px;border-radius:50%;background:' + dot + '"></span>'
         + '<div style="flex:1;min-width:0">'
-        + '  <div style="font-size:12px;font-weight:600;color:var(--text)">' + key + ' <span style="font-size:10px;color:var(--textMute);font-weight:400">' + (loaded ? 'loaded' : 'unloaded') + port + '</span></div>'
-        + '  <div style="font-size:11px;font-family:\'JetBrains Mono\',monospace;color:var(--textMute)">' + val + (serveVia[key] ? ' · serve via ' + escHtml(serveVia[key]) : '') + '</div>'
+        + '  <div style="font-size:12px;font-weight:600;color:var(--text)">' + escHtml(key) + ' <span style="font-size:10px;color:var(--textMute);font-weight:400">' + (loaded ? 'loaded' : 'unloaded') + port + '</span></div>'
+        + '  <div style="font-size:11px;font-family:\'JetBrains Mono\',monospace;color:var(--textMute)">' + escHtml(val) + (serveVia[key] ? ' · serve via ' + escHtml(serveVia[key]) : '') + '</div>'
         + '</div>'
-        + '<button onclick="copyOmpValue(\'' + key + '\')" style="font-size:11px;padding:5px 10px;border-radius:6px;border:1px solid var(--border);background:var(--panel);color:var(--text);cursor:pointer;white-space:nowrap">Copy for OMP</button>'
+        + '<button data-key="' + escHtml(key) + '" onclick="copyOmpValue(this.dataset.key)" style="font-size:11px;padding:5px 10px;border-radius:6px;border:1px solid var(--border);background:var(--panel);color:var(--text);cursor:pointer;white-space:nowrap">Copy for OMP</button>'
         + '</div>';
     }).join('');
   } catch (e) {
