@@ -160,6 +160,12 @@ pub async fn run_loop(
     let mut escalation_reason: Option<EscalationReason> = None;
     // Seed with any prior turns so a "continue" run keeps the review's context.
     let mut session_history: Vec<String> = initial_history.to_vec();
+    // Fingerprint of the evidence the latest `needs_revision` verdict was
+    // given on. The caller is blocked on this run, so the tree only changes
+    // under us when someone edits concurrently; re-reviewing identical
+    // evidence just repeats the verdict until `max_iterations` escalates it.
+    let mut revision_evidence: Option<u64> = None;
+    let mut returned_for_revision = false;
 
     while iteration_count < config.max_iterations {
         iteration_count += 1;
@@ -185,6 +191,16 @@ pub async fn run_loop(
                 git_diff_incomplete: true,
                 agents_content: None,
             });
+
+        let evidence = evidence_fingerprint(&ctx);
+        if revision_evidence == Some(evidence) {
+            // Nothing changed since the reviewer asked for revisions: hand the
+            // verdict back so the author can act on it (README caller contract).
+            iteration_count -= 1;
+            returned_for_revision = true;
+            info!(session_id, "Evidence unchanged since needs_revision; returning verdict to caller");
+            break;
+        }
 
         let built = build_review_prompt(
             &ctx,
@@ -342,7 +358,8 @@ pub async fn run_loop(
                             break;
                         }
 
-                        // needs_revision — increment and continue
+                        // needs_revision — re-review only if the evidence changes.
+                        revision_evidence = Some(evidence);
                         sessions.increment_iteration(session_id);
                     }
                     Err(e) => {
@@ -378,7 +395,9 @@ pub async fn run_loop(
     }
 
     // All iterations exhausted without approval — escalate
-    if !matches!(status, ReviewStatus::Approved | ReviewStatus::Escalated) {
+    if !returned_for_revision
+        && !matches!(status, ReviewStatus::Approved | ReviewStatus::Escalated)
+    {
         status = ReviewStatus::Escalated;
         escalation_reason = Some(EscalationReason::MaxIterations);
         feedback = format!(
@@ -420,6 +439,16 @@ async fn review_attempt(
     allow_local_fallback: bool,
 ) -> Result<(crate::provider::ProviderResponse, crate::router::RouteInfo)> {
     let request = ChatCompletionRequest {
+/// Identity of the evidence a verdict was given on: the gathered diff and
+/// whether it was complete.
+fn evidence_fingerprint(ctx: &context::ReviewContext) -> u64 {
+    use std::hash::{Hash, Hasher};
+    let mut hasher = std::collections::hash_map::DefaultHasher::new();
+    ctx.git_diff.hash(&mut hasher);
+    ctx.git_diff_incomplete.hash(&mut hasher);
+    hasher.finish()
+}
+
         model: target.selector(),
         messages: vec![
             ChatMessage {
