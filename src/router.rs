@@ -1764,7 +1764,9 @@ impl Router {
                                 if let Some(model) = model {
                                     model_key = model;
                                 }
-                                self.health.report_success(&record.id);
+                                // Breaker success is reported when the stream
+                                // completes (BudgetCaptureStream): a 200 that
+                                // then stalls or drops is not a success.
                                 accepted = Some(stream);
                             }
                             ManifestPeek::PseudoError => {
@@ -1785,7 +1787,6 @@ impl Router {
                         }
                     }
                     _ => {
-                        self.health.report_success(&record.id);
                         accepted = Some(stream);
                     }
                 },
@@ -2681,6 +2682,8 @@ fn wrap_with_budget_capture(
                 completion_tokens: None,
                 buffer: Vec::new(),
                 recorded: false,
+                settled: false,
+                done_seen: false,
             }))
         }
     }
@@ -2698,9 +2701,30 @@ struct BudgetCaptureStream {
     completion_tokens: Option<u64>,
     buffer: Vec<u8>,
     recorded: bool,
+    /// The breaker verdict for this stream is in: success at a clean EOF, or
+    /// on drop after the terminal `[DONE]` frame (callers such as the reviewer
+    /// stop reading there, so EOF is never polled); failure on a stream error
+    /// or an in-band SSE `error` frame. A stream dropped before either is neutral.
+    settled: bool,
+    /// The terminal `[DONE]` frame arrived. Success is provisional until EOF:
+    /// a transport error after it still counts, a drop after it (the
+    /// reviewer stops reading there) is a success.
+    done_seen: bool,
 }
 
 impl BudgetCaptureStream {
+    fn settle(&mut self, success: bool) {
+        if self.settled {
+            return;
+        }
+        self.settled = true;
+        if success {
+            self.health.report_success(&self.plan.provider_id);
+        } else {
+            self.health.report_failure(&self.plan.provider_id);
+        }
+    }
+
     fn observe(&mut self, bytes: &[u8]) {
         self.response_bytes += bytes.len();
         const MAX_BUFFER: usize = 1024 * 1024;
@@ -2713,9 +2737,16 @@ impl BudgetCaptureStream {
             let Some(payload) = text.trim().strip_prefix("data:") else {
                 continue;
             };
+            if payload.trim() == "[DONE]" {
+                self.done_seen = true;
+                continue;
+            }
             let Ok(value) = serde_json::from_str::<serde_json::Value>(payload.trim()) else {
                 continue;
             };
+            if value.get("error").is_some_and(|e| !e.is_null()) {
+                self.settle(false);
+            }
             if let Some(usage) = value.get("usage") {
                 if let Some(tokens) = usage.get("prompt_tokens").and_then(serde_json::Value::as_u64) {
                     self.prompt_tokens = Some(tokens);
@@ -2786,11 +2817,12 @@ impl futures_util::Stream for BudgetCaptureStream {
             std::task::Poll::Ready(Some(Err(error))) => {
                 // L6-2: a stream that dies mid-flight is a backend fault —
                 // the header-time breaker never saw it.
-                this.health.report_failure(&this.plan.provider_id);
+                this.settle(false);
                 this.record();
                 std::task::Poll::Ready(Some(Err(error)))
             }
             std::task::Poll::Ready(None) => {
+                this.settle(true);
                 this.record();
                 std::task::Poll::Ready(None)
             }
@@ -2801,6 +2833,9 @@ impl futures_util::Stream for BudgetCaptureStream {
 
 impl Drop for BudgetCaptureStream {
     fn drop(&mut self) {
+        if self.done_seen {
+            self.settle(true);
+        }
         self.record();
     }
 }
@@ -3230,6 +3265,75 @@ fn extract_prompt_excerpt(request: &ChatCompletionRequest) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn metered(health: &Arc<HealthTracker>, items: Vec<anyhow::Result<bytes::Bytes>>) -> crate::provider::SseStream {
+        let plan = MeterPlan {
+            provider_id: "p".into(),
+            price: None,
+            request_bytes: 0,
+            budget_mode: crate::providers::BudgetMode::Warn,
+            monthly_budget_usd: None,
+        };
+        match wrap_with_budget_capture(
+            ProviderResponse::Stream(Box::pin(futures_util::stream::iter(items))),
+            Arc::new(crate::provider_budget::ProviderBudget::in_memory()),
+            Arc::clone(health),
+            Arc::new(RoutingEvents::new()),
+            0,
+            plan,
+        ) {
+            ProviderResponse::Stream(stream) => stream,
+        }
+    }
+
+    #[tokio::test]
+    async fn breaker_counts_streams_that_die_after_a_200() {
+        use futures_util::StreamExt;
+        let health = Arc::new(HealthTracker::new());
+        let dying = || vec![Ok(bytes::Bytes::from_static(b"data: {}\n\n")), Err(anyhow::anyhow!("reset"))];
+        for _ in 0..3 {
+            metered(&health, dying()).collect::<Vec<_>>().await;
+        }
+        assert!(!health.is_healthy("p"), "three mid-stream deaths open the breaker");
+
+        let health = Arc::new(HealthTracker::new());
+        metered(&health, dying()).collect::<Vec<_>>().await;
+        metered(&health, dying()).collect::<Vec<_>>().await;
+        metered(&health, vec![Ok(bytes::Bytes::from_static(b"data: [DONE]\n\n"))]).collect::<Vec<_>>().await;
+        metered(&health, dying()).collect::<Vec<_>>().await;
+        assert!(health.is_healthy("p"), "a completed stream resets the failure count");
+
+        // The reviewer stops reading at [DONE] and drops the stream: still a success.
+        let health = Arc::new(HealthTracker::new());
+        metered(&health, dying()).collect::<Vec<_>>().await;
+        metered(&health, dying()).collect::<Vec<_>>().await;
+        let mut stream = metered(&health, vec![
+            Ok(bytes::Bytes::from_static(b"data: [DONE]\n\n")),
+            Err(anyhow::anyhow!("never polled")),
+        ]);
+        stream.next().await;
+        drop(stream);
+        metered(&health, dying()).collect::<Vec<_>>().await;
+        assert!(health.is_healthy("p"), "[DONE] settles the stream as a success");
+
+        // A transport error after [DONE] still counts.
+        let health = Arc::new(HealthTracker::new());
+        for _ in 0..3 {
+            metered(&health, vec![
+                Ok(bytes::Bytes::from_static(b"data: [DONE]\n\n")),
+                Err(anyhow::anyhow!("reset")),
+            ]).collect::<Vec<_>>().await;
+        }
+        assert!(!health.is_healthy("p"), "[DONE] is provisional until EOF");
+
+        // An in-band SSE error frame then a clean EOF is a failure.
+        let health = Arc::new(HealthTracker::new());
+        let in_band = || vec![Ok(bytes::Bytes::from_static(b"data: {\"error\":{\"message\":\"overloaded\"}}\n\n"))];
+        for _ in 0..3 {
+            metered(&health, in_band()).collect::<Vec<_>>().await;
+        }
+        assert!(!health.is_healthy("p"), "in-band error frames open the breaker");
+    }
     use bytes::Bytes;
     use chrono::Utc;
 
