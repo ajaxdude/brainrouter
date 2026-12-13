@@ -155,20 +155,31 @@ Another known flake: `l4_concurrent_ensure…` sometimes fails when its test dae
 
 Another known flake: `engine_native::tests::http_get_parses_a_minimal_response` (1 s timeout) can fail under full-suite load. It passes on rerun.
 
+## Seventh batch (deployed 6:29 AM, master 855d15c, Sol-reviewed)
+
+| Commit | Change | Evidence |
+|---|---|---|
+| `f8eb8ee` | The Anthropic Messages shim (`/v1/messages`) emits an `error` event when the upstream stream ends with neither a finish reason nor `[DONE]`. It used to synthesize a successful `end_turn`, so clients took truncated text as a finished turn. | New unit test; anthropic unit tests 30/30; anthropic_shim, daemon_availability and l6 integration tests pass. Sol: no issues. |
+| `855d15c` | One wall-clock deadline per review run: `review.deadline_secs`, default 600 s, read at boot. It covers design-document resolution, evidence gathering and every LLM attempt, chain hop and retry. A reviewer that keeps streaming reasoning never trips an idle timeout; it now escalates as `llm_error` at the deadline. | New test: a reviewer that streams reasoning forever escalates at a 1 s deadline. review_fallback 21/21; live review smoke test approved in 2 s. |
+
+Sol reviewed 855d15c over 4 rounds. Two items were declined:
+- **Late verdicts are kept.** A verdict that completes just after the deadline is still accepted; the deadline bounds hangs and doesn't discard finished reviews.
+- **Stuck git keeps its worker.** A git subprocess that hangs keeps its blocking worker after the review escalates, because `spawn_blocking` can't be cancelled. Before this change, the same hang blocked the review forever.
+
 ### High (76)
 
 | # | Location | Finding | Fix | Status |
 |---|---|---|---|---|
 | 1 | `src/review/review_loop.rs:345` | needs_revision re-reviews unchanged tree up to max_iterations before author can revise (ledger: 177 max_iterations@5, 138 llm_error@4) | return first valid needs_revision when evidence unchanged | fixed in f29edfb |
 | 2 | `src/review/review_loop.rs:919` | truncated/finish_reason=length output can parse as approved with placeholder feedback | require complete verdict + nonblank feedback + clean termination to approve | fixed in 1ce60ad/dbae8a2/7b84dbb |
-| 3 | `src/review/review_loop.rs:635` | no absolute review deadline; idle watchdog reset by reasoning chunks -> 427 s reviews | one absolute deadline across attempts | fixed in b848438 (partly: runaway reasoning cut; no absolute deadline yet) |
+| 3 | `src/review/review_loop.rs:635` | no absolute review deadline; idle watchdog reset by reasoning chunks -> 427 s reviews | one absolute deadline across attempts | fixed in 855d15c |
 | 4 | `src/review/review_loop.rs:793 + router.rs:1797` | cloud ProviderError stringified -> 429/503/stalls bypass transient retry | keep typed cause | fixed in 8e80c72 |
 | 5 | `src/review/review_loop.rs:549` | cloud->local last-resort fallback skips local admission/budget, sends cloud-sized prompt+64K to resident engine | admit actual local target, rebuild prompt | fixed in 471280e |
 | 6 | `src/router.rs:1559` | cancelled prefill leaks Active-Consumer-Set entry (guard installed after headers) | acquire drop guard before await | fixed in d9fd629 |
 | 7 | `src/router.rs:2088/2162` | LAN allowlist checks preview decision, dispatch re-classifies -> unexposed model reachable | authorize final model before each dispatch | open |
 | 8 | `src/router.rs:1757` | unbounded response.text().await on error bodies blocks failover if body stalls | bounded read with timeout | fixed in 8947ebe |
 | 9 | `src/server.rs:605/2440/2593` | chat + messages collect unbounded request bodies | byte limit during collection, 413 | open |
-| 10 | `src/server.rs:2565/2652` | keepalives inserted between raw upstream chunks can land mid-SSE-event and corrupt JSON | insert only at event boundaries | fixed in e3241c6 (heartbeat path) |
+| 10 | `src/server.rs:2565/2652` | keepalives inserted between raw upstream chunks can land mid-SSE-event and corrupt JSON | insert only at event boundaries | fixed in e3241c6 |
 | 11 | `src/server.rs:3847` | native registration builds entry with ${ls}/${common} macros the importer cannot resolve -> model can't start, returns reloaded:true | concrete exe | open |
 | 12 | `src/context.rs:73` | review scope = repo-wide git diff HEAD + all untracked files; no patch/revision selector -> unrelated work reviewed | accept explicit patch/range/staged | open |
 | 13 | `src/context.rs:235` | git diff/ls-files failures become empty output == "complete" evidence | fail closed | fixed in be89484 |
@@ -187,8 +198,8 @@ Another known flake: `engine_native::tests::http_get_parses_a_minimal_response` 
 | 26 | `src/daemon.rs:1243` | shutdown doesn't drain streams/reviews; restart loses all review sessions (404) | drain + persist | open |
 | 27 | `src/daemon.rs:1256` | native engine can spawn after shutdown sweep (GPU process leak) | serialize | open |
 | 28 | `src/mcp_server.rs:203` | intermediate needs_revision returned as final (mitigated by early-return fix) |  | fixed in f29edfb |
-| 29 | `src/anthropic.rs:631 + stream.rs:280` | keepalive into partial SSE line (dup of stream.rs finding) |  | fixed in e3241c6 |
-| 30 | `src/anthropic.rs:704` | clean EOF without finish/[DONE] reported as end_turn success | require finish | open |
+| 29 | `src/anthropic.rs:631 + stream.rs:280` | keepalive into partial SSE line (dup of stream.rs finding) (FIXED e3241c6) |  | fixed in e3241c6 |
+| 30 | `src/anthropic.rs:704` | clean EOF without finish/[DONE] reported as end_turn success | require finish | fixed in f8eb8ee |
 | 31 | `src/anthropic.rs:148` | stream:false Messages requests get SSE | aggregate JSON | open |
 | 32 | `src/cli.rs:1669` | (dup of migration restore root) |  | open |
 | 33 | `src/cli.rs:1283/1187` | unreachable daemon falls through to direct local plugin removal | fail closed | open |
