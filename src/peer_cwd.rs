@@ -124,19 +124,54 @@ fn find_cwd_for_inode(inode: u64) -> Option<String> {
         .copied()
         .find_map(|pid| resolve(pid).map(|cwd| (pid, cwd)))
         .or_else(|| {
-            std::fs::read_dir("/proc")
+            let mut pids: Vec<u32> = std::fs::read_dir("/proc")
                 .ok()?
                 .flatten()
                 .filter_map(|e| e.file_name().to_str().and_then(|n| n.parse::<u32>().ok()))
                 .filter(|pid| !recent.contains(pid))
-                .find_map(|pid| resolve(pid).map(|cwd| (pid, cwd)))
+                .collect();
+            // Newest first: a client not in the recent list is usually a
+            // process that just started (curl, a fresh agent), so this finds
+            // it in a few readlinks instead of walking every fd on the box.
+            pids.sort_unstable_by(|a, b| b.cmp(a));
+            pids.into_iter().find_map(|pid| resolve(pid).map(|cwd| (pid, cwd)))
         })?;
+    // A forked child can inherit the socket; the connection belongs to the
+    // oldest holder, so climb to the highest ancestor that still holds it.
+    let (owner, cwd) = oldest_holder(owner, cwd, &target);
     if let Ok(mut r) = RECENT_OWNERS.lock() {
         r.retain(|p| *p != owner);
         r.insert(0, owner);
         r.truncate(RECENT_OWNERS_CAP);
     }
     Some(cwd)
+}
+
+fn oldest_holder(pid: u32, cwd: String, target: &str) -> (u32, String) {
+    // Walk the whole (bounded) chain: an intermediate process that closed its
+    // copy must not hide an older ancestor that still holds the socket.
+    let mut best = (pid, cwd);
+    let mut current = pid;
+    for _ in 0..64 {
+        let Some(parent) = parent_pid(current).filter(|p| *p > 0) else { break };
+        current = parent;
+        if pid_owns(parent, target) {
+            if let Some(parent_cwd) = cwd_from_pid(parent as i32) {
+                best = (parent, parent_cwd);
+            }
+        }
+    }
+    best
+}
+
+fn parent_pid(pid: u32) -> Option<u32> {
+    // Bytes, not a String: the Name: line need not be UTF-8.
+    let status = std::fs::read(format!("/proc/{pid}/status")).ok()?;
+    status
+        .split(|b| *b == b'\n')
+        .find_map(|line| line.strip_prefix(b"PPid:"))
+        .and_then(|value| std::str::from_utf8(value).ok())
+        .and_then(|value| value.trim().parse().ok())
 }
 
 fn pid_owns(pid: u32, target: &str) -> bool {
@@ -167,6 +202,57 @@ mod tests {
         // Second lookup is served from the recent-owner list.
         assert_eq!(peer_cwd(&peer, &local).as_deref(), Some(me.as_str()));
         drop(client);
+    }
+
+    /// A child that inherited the client socket and changed directory does
+    /// not take the connection from its parent.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn an_inherited_socket_resolves_to_the_oldest_holder() {
+        use std::os::fd::AsRawFd;
+        use std::os::unix::process::CommandExt;
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let client = std::net::TcpStream::connect(listener.local_addr().unwrap()).unwrap();
+        let (_server, peer) = listener.accept().unwrap();
+        let fd = client.as_raw_fd();
+        let mut command = std::process::Command::new("sleep");
+        command.arg("5").current_dir("/");
+        // F_DUPFD makes a new descriptor without close-on-exec, so the child
+        // holds the socket.
+        unsafe {
+            command.pre_exec(move || {
+                if libc::fcntl(fd, libc::F_DUPFD, 100) < 0 {
+                    return Err(std::io::Error::last_os_error());
+                }
+                Ok(())
+            });
+        }
+        let mut child = command.spawn().unwrap();
+        let inode = find_inode_for_client_port(
+            peer.port(),
+            listener.local_addr().unwrap().port(),
+            &kernel_hex_addr(&listener.local_addr().unwrap().ip()),
+            "/proc/net/tcp",
+        )
+        .unwrap();
+        let target = format!("socket:[{inode}]");
+        let held = (0..200).any(|_| {
+            std::thread::sleep(std::time::Duration::from_millis(5));
+            pid_owns(child.id(), &target)
+        });
+        assert!(held, "the child never held the socket");
+        let me = std::env::current_dir().unwrap().to_str().unwrap().to_string();
+        let (owner, cwd) = oldest_holder(child.id(), "/".to_string(), &target);
+        child.kill().unwrap();
+        child.wait().unwrap();
+        assert_eq!((owner, cwd), (std::process::id(), me));
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn reads_the_parent_pid() {
+        let me = std::process::id();
+        assert_eq!(parent_pid(me), Some(std::os::unix::process::parent_id()));
     }
 
     #[test]
