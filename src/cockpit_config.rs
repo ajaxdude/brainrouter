@@ -306,9 +306,40 @@ fn write_atomic(path: &Path, cfg: &CockpitConfig) -> std::io::Result<()> {
     result
 }
 
+impl CockpitConfigStatus {
+    /// The status as the dashboard may see it: the saved Hugging Face token
+    /// is reported as present, never echoed. Downloads read the token from
+    /// disk themselves (model_downloads::hf_token_env).
+    pub fn redacted(mut self) -> Self {
+        if let Some(config) = self.config.as_mut() {
+            if config.hf_token.is_some() {
+                config.hf_token = Some("[redacted]".to_string());
+            }
+        }
+        self
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_dashboard_view_never_carries_the_hf_token() {
+        let status = CockpitConfigStatus {
+            path: "/x".into(),
+            exists: true,
+            owner_uid: None,
+            config: Some(CockpitConfig {
+                hf_token: Some("hf_secret".into()),
+                ..Default::default()
+            }),
+            error: None,
+        };
+        let json = serde_json::to_string(&status.redacted()).unwrap();
+        assert!(!json.contains("hf_secret"), "{json}");
+        assert!(json.contains("[redacted]"));
+    }
 
     #[test]
     fn config_path_ends_with_the_cockpit_relative_path() {

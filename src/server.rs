@@ -4446,7 +4446,7 @@ pub async fn model_downloads_verify_response(body: &Bytes) -> Response<Full<Byte
 /// mismatch between brainrouter and an interactively-run cockpit is
 /// visible in the dashboard rather than silent.
 pub async fn cockpit_config_status_response() -> Response<Full<Bytes>> {
-    json_response(StatusCode::OK, &crate::cockpit_config::load())
+    json_response(StatusCode::OK, &crate::cockpit_config::load().redacted())
 }
 
 #[derive(serde::Deserialize)]
