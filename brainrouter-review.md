@@ -190,6 +190,41 @@ Declined residual: the parent-chain climb stops after 64 hops.
 
 Note: `l4_concurrent_ensure_one_spawn_all_attach_and_lock_release` now fails in most full-suite runs (it passes alone). It's in the native swap scheduler, which live (shim mode) doesn't use. It's worth a look before native mode is switched on.
 
+## Status at handoff (7:50 AM Dec 13)
+
+**HIGH findings: 29 of 76 fixed, 47 still open.** Not every HIGH was fixed. Fixes went first to the live request and review paths. The open ones, by how much they matter to the live service:
+
+- **Live path, worth fixing next:**
+  - #12: the review scope is the whole repo's `git diff HEAD` plus every untracked file, and the caller can't pick a patch or revision. This is pain point 2b: a gate review can judge unstaged work that wasn't submitted.
+  - #22 and #26: review sessions are in memory only, and shutdown doesn't drain them, so any restart drops a running or parked review. Every deploy tonight was checked against `/review/api/sessions` and `/api/inflight` first for this reason.
+- **Enabled live, loopback only:** #67-69 in the benchmark lab (`benchmarks.lab.enabled: true`). They only fire when a benchmark job is submitted.
+- **Not reachable in the live configuration:**
+  - The Anthropic `/v1/messages` items (#18, #19, #31): 0 requests in the last 8 h.
+  - The LAN items (#7, #52): there's no LAN listener; brainrouter listens only on 127.0.0.1:9099.
+  - #15, the role-card policy: there are no role-card policies or assignments.
+  - The native swap scheduler and engine items (#34-46): live runs in shim mode.
+  - Plugins (#48, #55-60).
+  - The installer and deploy scripts (#61-66).
+  - Migration and CLI restore (#23, #25, #32, #33).
+  - Llama-swap native registration (#11, #49).
+  - The podman test cleanup (#75).
+
+**Review API, live, since the 12:16 AM deploy:** 6 real gate reviews, all usable verdicts (6 needs_revision, the first after 1 dial). None hit `llm_error` or `max_iterations`. Before (Dec 11-13, 340 events): 42 usable verdicts and 298 escalations (177 `max_iterations`, 101 `llm_error`). Excluded from the after count:
+- 17 events at 12:32 AM, written within 130 ms of each other. They were a test-suite run that leaked into the live `review_ledger.json` before the isolation fix (`957a23b`, `3296c8f`). They have not been removed from the live ledger yet.
+- 3 approvals at 4:24, 5:40 and 6:29 AM, which were my post-deploy smoke tests.
+
+**Deploys:** the coordinator pre-authorized merging and deploying with no per-deploy approval: "No need to wait for my approval… merge, deploy when neither Dory nor Bruce mid-review, health check, auto rollback; report before/after numbers and SHA; if regression hold." Each deploy:
+- ran only after `/review/api/sessions` and `/api/inflight` were empty;
+- restarted `brainrouter.service` with about 2 s of downtime;
+- health-checked and test-chatted, with automatic rollback on failure.
+
+Each batch was reported to the coordinator with its SHA and rollback command.
+
+**Rollback:**
+- To the previous binary (822fc8f): `~/.local/bin/brainrouter-rollback.sh`.
+- To the original pre-review binary (61a29e4): `cp -p ~/ai/projects/brainrouter/target/release/brainrouter.bak-61a29e4 ~/ai/projects/brainrouter/target/release/brainrouter && systemctl --user restart brainrouter`.
+- A backup is kept for every intermediate SHA: `brainrouter.bak-<sha>`.
+
 ### High (76)
 
 | # | Location | Finding | Fix | Status |
