@@ -104,42 +104,47 @@ fn find_inode_in_table(client_port: u16, daemon_port: u16, rem_hex: &str, data: 
     None
 }
 
+/// PIDs that recently owned a client socket, most recent first. Clients keep
+/// reconnecting from the same few processes, so checking these first turns the
+/// common case from a walk over every fd of every process into a handful of
+/// readlinks.
+static RECENT_OWNERS: std::sync::Mutex<Vec<u32>> = std::sync::Mutex::new(Vec::new());
+const RECENT_OWNERS_CAP: usize = 32;
+
 /// Scan /proc/{pid}/fd for a symlink pointing to socket:[inode], then read
-/// /proc/{pid}/cwd.
+/// /proc/{pid}/cwd. Recently matched owners are tried before the full walk.
 fn find_cwd_for_inode(inode: u64) -> Option<String> {
     let target = format!("socket:[{}]", inode);
-    let proc = std::fs::read_dir("/proc").ok()?;
-
-    for entry in proc.flatten() {
-        let name = entry.file_name();
-        let pid_str = match name.to_str() {
-            Some(s) => s,
-            None => continue,
-        };
-        if !pid_str.bytes().all(|b| b.is_ascii_digit()) {
-            continue;
-        }
-
-        let fd_dir = format!("/proc/{}/fd", pid_str);
-        let fds = match std::fs::read_dir(&fd_dir) {
-            Ok(d) => d,
-            Err(_) => continue, // no permission or process gone
-        };
-
-        for fd_entry in fds.flatten() {
-            match std::fs::read_link(fd_entry.path()) {
-                Ok(link) if link.to_str() == Some(&target) => {
-                    // Found the process. Read its cwd.
-                    let cwd_link = format!("/proc/{}/cwd", pid_str);
-                    if let Ok(cwd) = std::fs::read_link(&cwd_link) {
-                        return cwd.to_str().map(|s| s.trim_end_matches(" (deleted)").to_string());
-                    }
-                }
-                _ => {}
-            }
-        }
+    let recent: Vec<u32> = RECENT_OWNERS.lock().map(|r| r.clone()).unwrap_or_default();
+    // An owner whose cwd cannot be read (it exited, or the socket was handed
+    // to a child) does not end the search: another process may hold it too.
+    let resolve = |pid: u32| pid_owns(pid, &target).then(|| cwd_from_pid(pid as i32)).flatten();
+    let (owner, cwd) = recent
+        .iter()
+        .copied()
+        .find_map(|pid| resolve(pid).map(|cwd| (pid, cwd)))
+        .or_else(|| {
+            std::fs::read_dir("/proc")
+                .ok()?
+                .flatten()
+                .filter_map(|e| e.file_name().to_str().and_then(|n| n.parse::<u32>().ok()))
+                .filter(|pid| !recent.contains(pid))
+                .find_map(|pid| resolve(pid).map(|cwd| (pid, cwd)))
+        })?;
+    if let Ok(mut r) = RECENT_OWNERS.lock() {
+        r.retain(|p| *p != owner);
+        r.insert(0, owner);
+        r.truncate(RECENT_OWNERS_CAP);
     }
-    None
+    Some(cwd)
+}
+
+fn pid_owns(pid: u32, target: &str) -> bool {
+    let Ok(fds) = std::fs::read_dir(format!("/proc/{pid}/fd")) else {
+        return false; // no permission or process gone
+    };
+    fds.flatten()
+        .any(|fd| std::fs::read_link(fd.path()).ok().and_then(|l| l.to_str().map(|t| t == target)).unwrap_or(false))
 }
 
 #[cfg(test)]
@@ -148,6 +153,21 @@ mod tests {
 
     const HEADER: &str =
         "  sl  local_address rem_address   st tx_queue rx_queue tr tm->when retrnsmt   uid  timeout inode\n";
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn resolves_own_socket_and_caches_owner() {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let client = std::net::TcpStream::connect(listener.local_addr().unwrap()).unwrap();
+        let (_server, peer) = listener.accept().unwrap();
+        let local = listener.local_addr().unwrap();
+        let me = std::env::current_dir().unwrap().to_str().unwrap().to_string();
+        assert_eq!(peer_cwd(&peer, &local).as_deref(), Some(me.as_str()));
+        assert!(RECENT_OWNERS.lock().unwrap().contains(&std::process::id()));
+        // Second lookup is served from the recent-owner list.
+        assert_eq!(peer_cwd(&peer, &local).as_deref(), Some(me.as_str()));
+        drop(client);
+    }
 
     #[test]
     fn parses_ipv4_socket_inode_column() {
