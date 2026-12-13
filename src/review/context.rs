@@ -21,6 +21,9 @@ const MAX_DIRTY_DIFF: usize = 400 * 1024;
 /// review never needed, and a name they can look up beats a truncated hunk.
 const MAX_COMMITTED_DIFF: usize = 60 * 1024;
 const MAX_UNTRACKED_FILE_CONTENT: usize = 32 * 1024;
+/// How much of an oversize untracked file is read to decide whether it is text
+/// worth shipping or a binary no reviewer could have read.
+const TEXT_SNIFF_BYTES: u64 = 4096;
 
 /// Gathered context for a single review pass.
 pub struct ReviewContext {
@@ -190,28 +193,147 @@ fn load_untracked_files(project_root: &Path) -> (String, bool) {
             continue;
         }
         if metadata.len() as usize > MAX_FILE_SIZE {
-            // A placeholder where the file's contents should be is lost
-            // evidence, not a note.
-            incomplete = true;
+            // Too big to ship whole, so whether that costs evidence depends on
+            // what the file is: text a reviewer could have read is a loss, a
+            // binary is not reviewable in any form. Flagging every oversize
+            // file cost five consecutive reviews of a repository whose only
+            // untracked file was a 231 KB PNG.
+            if looks_like_text(&read_head(&path, TEXT_SNIFF_BYTES)) {
+                incomplete = true;
+            }
             sections.push(format!(
                 "--- /dev/null\n+++ b/{relative}\n[untracked file exceeds review limit]"
             ));
             continue;
         }
-        let Ok(content) = std::fs::read_to_string(&path) else {
-            incomplete = true;
+        // Bounded: the size check above can race a file that is still growing.
+        let read = std::fs::File::open(&path).and_then(|file| {
+            use std::io::Read;
+            let mut bytes = Vec::new();
+            file.take(MAX_FILE_SIZE as u64 + 1).read_to_end(&mut bytes)?;
+            Ok(bytes)
+        });
+        let bytes = match read {
+            Ok(bytes) if bytes.len() > MAX_FILE_SIZE => {
+                incomplete |= looks_like_text(&bytes[..TEXT_SNIFF_BYTES as usize]);
+                sections.push(format!(
+                    "--- /dev/null\n+++ b/{relative}\n[untracked file exceeds review limit]"
+                ));
+                continue;
+            }
+            Ok(bytes) => bytes,
+            Err(_) => {
+                // git lists the file and it cannot be opened at all: evidence
+                // that could not be gathered, whatever the reason.
+                incomplete = true;
+                sections.push(format!(
+                    "--- /dev/null\n+++ b/{relative}\n[unreadable untracked file]"
+                ));
+                continue;
+            }
+        };
+        if let Some((content, exact)) = decode_utf16(&bytes) {
+            // A repaired decode is not the bytes on disk: it still gates.
+            incomplete |= !exact || content.len() > MAX_UNTRACKED_FILE_CONTENT;
             sections.push(format!(
-                "--- /dev/null\n+++ b/{relative}\n[binary or unreadable untracked file]"
+                "--- /dev/null\n+++ b/{relative}\n[UTF-16 file, shown decoded{}]\n{}",
+                if exact { "" } else { " with damaged code units replaced" },
+                truncate(content, MAX_UNTRACKED_FILE_CONTENT)
             ));
             continue;
-        };
-        incomplete |= content.len() > MAX_UNTRACKED_FILE_CONTENT;
-        sections.push(format!(
-            "--- /dev/null\n+++ b/{relative}\n{}",
-            truncate(content, MAX_UNTRACKED_FILE_CONTENT)
-        ));
+        }
+        if !looks_like_text(&bytes) {
+            // Named where its content would be, which is all a reviewer could
+            // ever have done with it: nothing was lost, so it gates nothing.
+            sections.push(format!(
+                "--- /dev/null\n+++ b/{relative}\n[binary untracked file, {} bytes, not reviewable as text]",
+                bytes.len()
+            ));
+            continue;
+        }
+        match String::from_utf8(bytes) {
+            Ok(content) => {
+                incomplete |= content.len() > MAX_UNTRACKED_FILE_CONTENT;
+                sections.push(format!(
+                    "--- /dev/null\n+++ b/{relative}\n{}",
+                    truncate(content, MAX_UNTRACKED_FILE_CONTENT)
+                ));
+            }
+            Err(repair) => {
+                // Text the reviewer could have read, just not as UTF-8: Latin-1
+                // comments, UTF-16, one corrupted byte. A repaired copy is worth
+                // shipping, and the flag stays up, because the bytes shown are
+                // not the bytes on disk.
+                incomplete = true;
+                let raw = repair.into_bytes();
+                let shown = String::from_utf8_lossy(&raw).into_owned();
+                sections.push(format!(
+                    "--- /dev/null\n+++ b/{relative}\n[not valid UTF-8, shown with undecodable bytes replaced]\n{}",
+                    truncate(shown, MAX_UNTRACKED_FILE_CONTENT)
+                ));
+            }
+        }
     }
     (sections.join("\n\n"), incomplete)
+}
+
+/// The first `limit` bytes of a file, empty when it cannot be opened. An empty
+/// head reads as text, so a file that is both oversize and unopenable still
+/// reports itself as lost evidence.
+fn read_head(path: &Path, limit: u64) -> Vec<u8> {
+    use std::io::Read;
+    let Ok(mut file) = std::fs::File::open(path) else {
+        return Vec::new();
+    };
+    let mut buf = Vec::new();
+    let _ = file.by_ref().take(limit).read_to_end(&mut buf);
+    buf
+}
+
+/// Whether a window into a file is text. The test is git's: a NUL byte means
+/// binary. UTF-8 validity is not the test, because Latin-1 comments, UTF-16 and
+/// a file with one corrupted byte are all text a reviewer could have read.
+fn looks_like_text(head: &[u8]) -> bool {
+    if utf16_order(head).is_some() {
+        return true;
+    }
+    let nuls = head.iter().filter(|b| **b == 0).count();
+    if nuls == 0 {
+        return true;
+    }
+    // Valid UTF-8 with a stray NUL (a string literal, a fixture) is source;
+    // NUL padding (archive headers, images) is not. A head cut mid code point
+    // is still valid UTF-8 up to the cut.
+    let utf8 = match std::str::from_utf8(head) {
+        Ok(_) => true,
+        Err(error) => error.error_len().is_none(),
+    };
+    utf8 && (nuls <= 4 || nuls * 100 < head.len())
+}
+
+/// Byte order of a UTF-16 file, recognised by its BOM: text full of NUL bytes
+/// that must not be mistaken for a binary.
+fn utf16_order(bytes: &[u8]) -> Option<bool> {
+    match bytes {
+        [0xFF, 0xFE, ..] => Some(true),
+        [0xFE, 0xFF, ..] => Some(false),
+        _ => None,
+    }
+}
+
+/// The decoded text, and whether it is exact (no odd trailing byte, no
+/// unpaired surrogate replaced).
+fn decode_utf16(bytes: &[u8]) -> Option<(String, bool)> {
+    let little = utf16_order(bytes)?;
+    let body = &bytes[2..];
+    let units: Vec<u16> = body
+        .chunks_exact(2)
+        .map(|pair| if little { u16::from_le_bytes([pair[0], pair[1]]) } else { u16::from_be_bytes([pair[0], pair[1]]) })
+        .collect();
+    Some(match String::from_utf16(&units) {
+        Ok(text) => (text, body.len() % 2 == 0),
+        Err(_) => (String::from_utf16_lossy(&units), false),
+    })
 }
 
 /// Whether git can read this directory at all. A failure here means every diff
@@ -571,6 +693,225 @@ mod tests {
         assert!(ctx.git_diff.contains("committed change"));
         assert!(ctx.git_diff.contains("untracked.txt"));
         assert!(ctx.git_diff.contains("untracked change"));
+
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    /// A 231 KB PNG left untracked vetoed five consecutive reviews of a
+    /// repository: the gatherer could not decode it, called that lost evidence,
+    /// and the loop refuses to approve over lost evidence. A binary is not
+    /// reviewable as text, so naming it must not gate the verdict.
+    #[test]
+    fn an_untracked_binary_is_named_and_gates_nothing() {
+        let root = std::env::temp_dir().join(format!(
+            "brainrouter-review-binary-{}",
+            uuid::Uuid::new_v4()
+        ));
+        std::fs::create_dir_all(&root).unwrap();
+        std::fs::write(root.join("tracked.txt"), "base\n").unwrap();
+        git(&root, &["init", "-q"]);
+        git(
+            &root,
+            &["config", "user.email", "brainrouter@example.invalid"],
+        );
+        git(&root, &["config", "user.name", "Brainrouter Test"]);
+        git(&root, &["add", "."]);
+        git(&root, &["commit", "-q", "-m", "base"]);
+
+        std::fs::write(root.join("tracked.txt"), "a tracked change\n").unwrap();
+        // A PNG chunk header: the NUL bytes are what git calls binary on.
+        std::fs::write(
+            root.join("logo.png"),
+            b"\x89PNG\r\n\x1a\n\0\0\0\rIHDR",
+        )
+        .unwrap();
+
+        let ctx = gather(root.to_str().unwrap());
+        assert!(ctx.git_diff.contains("logo.png"));
+        assert!(ctx.git_diff.contains("not reviewable as text"));
+        assert!(
+            !ctx.git_diff_incomplete,
+            "an untracked binary lost no evidence: {}",
+            ctx.git_diff
+        );
+
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    /// UTF-16 text is full of NUL bytes but is text: shown decoded, not named
+    /// as a binary the reviewer never sees.
+    #[test]
+    fn an_untracked_utf16_text_file_is_shown_decoded() {
+        let root = std::env::temp_dir().join(format!(
+            "brainrouter-review-utf16-{}",
+            uuid::Uuid::new_v4()
+        ));
+        std::fs::create_dir_all(&root).unwrap();
+        std::fs::write(root.join("tracked.txt"), "base\n").unwrap();
+        git(&root, &["init", "-q"]);
+        git(&root, &["config", "user.email", "brainrouter@example.invalid"]);
+        git(&root, &["config", "user.name", "Brainrouter Test"]);
+        git(&root, &["add", "."]);
+        git(&root, &["commit", "-q", "-m", "base"]);
+
+        let mut bytes = vec![0xFF, 0xFE];
+        for unit in "Remove-Item -Recurse build".encode_utf16() {
+            bytes.extend_from_slice(&unit.to_le_bytes());
+        }
+        std::fs::write(root.join("clean.ps1"), bytes).unwrap();
+
+        let ctx = gather(root.to_str().unwrap());
+        assert!(ctx.git_diff.contains("Remove-Item -Recurse build"), "{}", ctx.git_diff);
+        assert!(!ctx.git_diff.contains("not reviewable as text"));
+        assert!(!ctx.git_diff_incomplete, "{}", ctx.git_diff);
+
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    /// Valid UTF-8 source with a NUL in it is shown; damaged UTF-16 is shown
+    /// repaired and still gates.
+    #[test]
+    fn nul_in_utf8_is_text_and_damaged_utf16_gates() {
+        let root = std::env::temp_dir().join(format!(
+            "brainrouter-review-nul-{}",
+            uuid::Uuid::new_v4()
+        ));
+        std::fs::create_dir_all(&root).unwrap();
+        git(&root, &["init", "-q"]);
+        std::fs::write(root.join("sep.js"), "export const SEP = \"a\0b\";\n").unwrap();
+        let ctx = gather(root.to_str().unwrap());
+        assert!(ctx.git_diff.contains("export const SEP"), "{}", ctx.git_diff);
+        assert!(!ctx.git_diff_incomplete, "{}", ctx.git_diff);
+
+        // A tar header: ASCII name, then NUL padding. Valid UTF-8, still binary.
+        let mut tar = b"notes.txt".to_vec();
+        tar.resize(512, 0);
+        std::fs::write(root.join("bundle.tar"), tar).unwrap();
+        let ctx = gather(root.to_str().unwrap());
+        assert!(ctx.git_diff.contains("not reviewable as text"), "{}", ctx.git_diff);
+        assert!(!ctx.git_diff_incomplete, "{}", ctx.git_diff);
+
+        let mut bytes = vec![0xFF, 0xFE];
+        for unit in "echo hi".encode_utf16() {
+            bytes.extend_from_slice(&unit.to_le_bytes());
+        }
+        bytes.push(0x41); // odd trailing byte
+        std::fs::write(root.join("broken.ps1"), bytes).unwrap();
+        let ctx = gather(root.to_str().unwrap());
+        assert!(ctx.git_diff.contains("echo hi"), "{}", ctx.git_diff);
+        assert!(ctx.git_diff_incomplete, "a repaired decode is not the bytes on disk");
+
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    /// The other half of the rule: an oversize untracked text file holds content
+    /// a reviewer could have read, and still says so.
+    #[test]
+    fn an_oversize_untracked_text_file_still_gates_the_review() {
+        let root = std::env::temp_dir().join(format!(
+            "brainrouter-review-oversize-{}",
+            uuid::Uuid::new_v4()
+        ));
+        std::fs::create_dir_all(&root).unwrap();
+        std::fs::write(root.join("tracked.txt"), "base\n").unwrap();
+        git(&root, &["init", "-q"]);
+        git(
+            &root,
+            &["config", "user.email", "brainrouter@example.invalid"],
+        );
+        git(&root, &["config", "user.name", "Brainrouter Test"]);
+        git(&root, &["add", "."]);
+        git(&root, &["commit", "-q", "-m", "base"]);
+
+        std::fs::write(root.join("tracked.txt"), "a tracked change\n").unwrap();
+        std::fs::write(
+            root.join("generated.rs"),
+            "// generated by something enormous\n".repeat(20_000),
+        )
+        .unwrap();
+
+        let ctx = gather(root.to_str().unwrap());
+        assert!(ctx.git_diff.contains("generated.rs"));
+        assert!(ctx.git_diff.contains("exceeds review limit"));
+        assert!(
+            ctx.git_diff_incomplete,
+            "oversize untracked text is evidence a reviewer could have read"
+        );
+
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    /// The measured trigger: a 231 KB PNG is over the size cap as well as
+    /// undecodable, so it lands in the oversize branch, not the small-file one.
+    /// A regression that flips the sniff there must fail here.
+    #[test]
+    fn an_oversize_untracked_binary_gates_nothing() {
+        let root = std::env::temp_dir().join(format!(
+            "brainrouter-review-bigbinary-{}",
+            uuid::Uuid::new_v4()
+        ));
+        std::fs::create_dir_all(&root).unwrap();
+        std::fs::write(root.join("tracked.txt"), "base\n").unwrap();
+        git(&root, &["init", "-q"]);
+        git(
+            &root,
+            &["config", "user.email", "brainrouter@example.invalid"],
+        );
+        git(&root, &["config", "user.name", "Brainrouter Test"]);
+        git(&root, &["add", "."]);
+        git(&root, &["commit", "-q", "-m", "base"]);
+
+        std::fs::write(root.join("tracked.txt"), "a tracked change\n").unwrap();
+        let mut png = b"\x89PNG\r\n\x1a\n".to_vec();
+        png.resize(231 * 1024, 0x00);
+        std::fs::write(root.join("screenshot.png"), png).unwrap();
+
+        let ctx = gather(root.to_str().unwrap());
+        assert!(ctx.git_diff.contains("screenshot.png"));
+        assert!(ctx.git_diff.contains("exceeds review limit"));
+        assert!(
+            !ctx.git_diff_incomplete,
+            "an oversize binary lost no evidence: {}",
+            ctx.git_diff
+        );
+
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    /// The other side of git's rule: text that is not valid UTF-8 is still text,
+    /// so it reaches the reviewer repaired and still gates the verdict.
+    #[test]
+    fn untracked_text_that_is_not_utf8_is_repaired_and_still_gates() {
+        let root = std::env::temp_dir().join(format!(
+            "brainrouter-review-latin1-{}",
+            uuid::Uuid::new_v4()
+        ));
+        std::fs::create_dir_all(&root).unwrap();
+        std::fs::write(root.join("tracked.txt"), "base\n").unwrap();
+        git(&root, &["init", "-q"]);
+        git(
+            &root,
+            &["config", "user.email", "brainrouter@example.invalid"],
+        );
+        git(&root, &["config", "user.name", "Brainrouter Test"]);
+        git(&root, &["add", "."]);
+        git(&root, &["commit", "-q", "-m", "base"]);
+
+        std::fs::write(root.join("tracked.txt"), "a tracked change\n").unwrap();
+        std::fs::write(
+            root.join("latin1.rs"),
+            b"// caf\xe9: a comment written in Latin-1\n".repeat(4),
+        )
+        .unwrap();
+
+        let ctx = gather(root.to_str().unwrap());
+        assert!(ctx.git_diff.contains("latin1.rs"));
+        assert!(ctx.git_diff.contains("not valid UTF-8"));
+        assert!(ctx.git_diff.contains("a comment written in Latin-1"));
+        assert!(
+            ctx.git_diff_incomplete,
+            "non-UTF-8 text is evidence a reviewer could have read"
+        );
 
         let _ = std::fs::remove_dir_all(root);
     }
