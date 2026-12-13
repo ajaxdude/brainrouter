@@ -1635,13 +1635,16 @@ pub fn preview_v2_p2(
 
 /// `brainrouter migration restore <phase-tag>`: restore the newest snapshot
 /// for the phase — config YAML and credentials store files — and with them
-/// the pre-migration YAML keys (the Discord token) and grants.
+/// the pre-migration YAML keys (the Discord token) and grants. `cards_path`
+/// is the role cards store a `v2.0-p3` restore rolls back; no other phase
+/// touches it.
 pub fn restore(
     phase: &str,
     config_path: &Path,
     store: &CredentialStore,
     state_root: &Path,
     config_dir: &Path,
+    cards_path: &Path,
 ) -> Result<String> {
     // v2 L6: p6 owns the config YAML + providers.json + the monthly ledger.
     if phase == PHASE_V2_P6 {
@@ -1714,18 +1717,21 @@ pub fn restore(
             .context("restoring v1 routing profile state")?;
         restored.push("v1 routing profile state");
     }
-    let cards = crate::roles::RoleCardStore::default_path();
+    // Only p3 created the cards store, so only a p3 snapshot without one
+    // means "no cards before the migration"; other phases leave it alone.
     let snap_cards = snap_dir.join(SNAPSHOT_ROLE_CARDS_FILE);
-    if snap_cards.exists() {
-        // v2 L3 Step 9 B1: the p3 snapshot captured the cards store —
-        // restore it (the re-derivation on next boot must see the
-        // pre-migration cards, not none).
-        std::fs::copy(&snap_cards, &cards).context("restoring role cards store")?;
-        restored.push("role cards store (pre-migration snapshot)");
-    } else if cards.exists() {
-        std::fs::remove_file(&cards)
-            .with_context(|| format!("removing {}", cards.display()))?;
-        restored.push("role cards store (removed)");
+    if phase == PHASE_V2_P3 {
+        if snap_cards.exists() {
+            // v2 L3 Step 9 B1: the p3 snapshot captured the cards store —
+            // restore it (the re-derivation on next boot must see the
+            // pre-migration cards, not none).
+            std::fs::copy(&snap_cards, cards_path).context("restoring role cards store")?;
+            restored.push("role cards store (pre-migration snapshot)");
+        } else if cards_path.exists() {
+            std::fs::remove_file(cards_path)
+                .with_context(|| format!("removing {}", cards_path.display()))?;
+            restored.push("role cards store (removed)");
+        }
     }
     if restored.is_empty() {
         anyhow::bail!("snapshot {} contains no restorable files", snap_dir.display());
@@ -1962,7 +1968,7 @@ mod tests {
 
         // Restore returns the pristine v1 YAML byte-for-byte.
         std::fs::write(&config, "junk: true\n").unwrap();
-        let msg = restore(PHASE_V2_P3, &config, &store, &state, &config_dir).unwrap();
+        let msg = restore(PHASE_V2_P3, &config, &store, &state, &config_dir, &state.join("role_cards.json")).unwrap();
         assert!(msg.contains("restored"), "{msg}");
         assert!(std::fs::read_to_string(&config).unwrap().contains("routing:"), "v1 keys back");
     }
@@ -2001,8 +2007,11 @@ mod tests {
         assert!(run_v2_p2(&config, &store, &state).unwrap().is_empty());
 
         // Restore puts the YAML key (and value) back from the snapshot.
-        let msg = restore(PHASE_V2_P2, &config, &store, &state, dir.path()).unwrap();
+        let cards = dir.path().join("role_cards.json");
+        std::fs::write(&cards, "{}").unwrap();
+        let msg = restore(PHASE_V2_P2, &config, &store, &state, dir.path(), &cards).unwrap();
         assert!(msg.contains("restored v2.0-p2"));
+        assert!(cards.exists(), "a p2 restore leaves the role cards store alone");
         assert!(std::fs::read_to_string(&config).unwrap().contains("PLAINTEXT-TOK-1234"));
         assert!(store.exists("discord_token").unwrap());
     }
@@ -2056,7 +2065,7 @@ mod tests {
                 updated_at: String::new(),
             })
             .unwrap();
-        let msg = restore(PHASE_V2_P2, &config, &store, &state, dir.path()).unwrap();
+        let msg = restore(PHASE_V2_P2, &config, &store, &state, dir.path(), &dir.path().join("role_cards.json")).unwrap();
         assert!(msg.contains("credentials store"), "{msg}");
 
         // Every pre-migration credential + grant survives.
@@ -2103,7 +2112,7 @@ mod tests {
                 updated_at: String::new(),
             })
             .unwrap();
-        let err = restore(PHASE_V2_P2, &config, &store, &state, dir.path()).unwrap_err();
+        let err = restore(PHASE_V2_P2, &config, &store, &state, dir.path(), &dir.path().join("role_cards.json")).unwrap_err();
         assert!(err.to_string().contains("shape"), "{err}");
         assert!(store.exists("keep").unwrap(), "vault untouched after a failed restore");
     }

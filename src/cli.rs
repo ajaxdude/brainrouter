@@ -1672,6 +1672,7 @@ pub fn run_migration_standalone(args: MigrationArgs) -> Result<()> {
                 &store,
                 &state_root,
                 &config_dir,
+                &brainrouter::roles::RoleCardStore::default_path(),
             )?;
             println!("{msg}");
             Ok(())
@@ -1698,6 +1699,7 @@ fn run_migration(action: MigrationAction) -> Result<()> {
                 &store,
                 &brainrouter::paths::brainrouter_state(),
                 &config_dir,
+                &brainrouter::roles::RoleCardStore::default_path(),
             )?;
             println!("{msg}");
         }
