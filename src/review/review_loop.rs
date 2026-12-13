@@ -165,6 +165,9 @@ pub async fn run_loop(
     // under us when someone edits concurrently; re-reviewing identical
     // evidence just repeats the verdict until `max_iterations` escalates it.
     let mut revision_evidence: Option<u64> = None;
+    // Set after a reasoning-exhaustion failure: the next attempt asks for a
+    // direct answer instead of repeating the same runaway thinking.
+    let mut direct_answer = false;
     let mut returned_for_revision = false;
 
     while iteration_count < config.max_iterations {
@@ -249,6 +252,7 @@ pub async fn run_loop(
             max_output_tokens,
             &fallback_chain,
             config.allow_local_fallback,
+            direct_answer,
         )
         .await;
 
@@ -260,6 +264,17 @@ pub async fn run_loop(
                 // ends at `finish_reason=length` every time; the message itself
                 // says it needs a configuration change, so a second 32k-token
                 // attempt is a certain repeat.
+                if !direct_answer
+                    && is_reasoning_exhaustion(&e)
+                    && iteration_count < config.max_iterations
+                {
+                    direct_answer = true;
+                    session_history.push(format!(
+                        "{REASONING_RETRY_NOTE}: {e}"
+                    ));
+                    sessions.increment_iteration(session_id);
+                    continue;
+                }
                 let retryable = is_transient_failure(&e);
                 let transient_retries_used = session_history
                     .iter()
@@ -296,11 +311,14 @@ pub async fn run_loop(
                 break;
             }
             Ok((raw_text, route_info, served_selector)) => {
-                let review_model = format!(
+                let mut review_model = format!(
                     "requested {}; actual {}",
                     served_selector,
                     route_info.display()
                 );
+                if direct_answer {
+                    review_model.push_str(" [thinking disabled after a reasoning-exhausted attempt]");
+                }
 
                 // Parse the JSON response from the LLM
                 match parse_llm_response(&raw_text) {
@@ -427,18 +445,6 @@ pub async fn run_loop(
     })
 }
 
-/// One reviewer dial: build the payload and route it. The Router resolves the
-/// choice and overwrites the wire `model` with the target's own id.
-async fn review_attempt(
-    router: &Arc<Router>,
-    prompt: &str,
-    target: &crate::roles::ModelChoice,
-    session_id: &str,
-    project_dir: &str,
-    max_output_tokens: usize,
-    allow_local_fallback: bool,
-) -> Result<(crate::provider::ProviderResponse, crate::router::RouteInfo)> {
-    let request = ChatCompletionRequest {
 /// Identity of the evidence a verdict was given on: the gathered diff and
 /// whether it was complete.
 fn evidence_fingerprint(ctx: &context::ReviewContext) -> u64 {
@@ -449,6 +455,19 @@ fn evidence_fingerprint(ctx: &context::ReviewContext) -> u64 {
     hasher.finish()
 }
 
+/// One reviewer dial: build the payload and route it. The Router resolves the
+/// choice and overwrites the wire `model` with the target's own id.
+async fn review_attempt(
+    router: &Arc<Router>,
+    prompt: &str,
+    target: &crate::roles::ModelChoice,
+    session_id: &str,
+    project_dir: &str,
+    max_output_tokens: usize,
+    allow_local_fallback: bool,
+    direct_answer: bool,
+) -> Result<(crate::provider::ProviderResponse, crate::router::RouteInfo)> {
+    let request = ChatCompletionRequest {
         model: target.selector(),
         messages: vec![
             ChatMessage {
@@ -473,7 +492,13 @@ fn evidence_fingerprint(ctx: &context::ReviewContext) -> u64 {
         max_tokens: Some(max_output_tokens.min(u32::MAX as usize) as u32),
         top_p: None,
         stop: None,
-        extra: serde_json::Value::Object(serde_json::Map::new()),
+        extra: if direct_answer {
+            // Chat-template switch honoured by DeepSeek/Qwen/GLM servings:
+            // answer without a thinking phase.
+            serde_json::json!({"chat_template_kwargs": {"thinking": false, "enable_thinking": false}})
+        } else {
+            serde_json::Value::Object(serde_json::Map::new())
+        },
     };
     router
         .route_with_choice(
@@ -503,6 +528,7 @@ async fn call_llm_for_review(
     max_output_tokens: usize,
     fallback_chain: &[(String, crate::roles::ModelChoice)],
     allow_local_fallback: bool,
+    direct_answer: bool,
 ) -> Result<(String, crate::router::RouteInfo, String)> {
     // Primary attempt, then one bounded chain walk: one attempt per chain
     // member, in order. `outcome` carries the current attempt; on a skipped
@@ -519,6 +545,7 @@ async fn call_llm_for_review(
         project_dir,
         max_output_tokens,
         allow_local_fallback && choice.backend() == "local",
+        direct_answer,
     )
     .await;
     // The local leg is the last resort: it runs only once the chain is spent,
@@ -583,6 +610,7 @@ async fn call_llm_for_review(
                             project_dir,
                             max_output_tokens,
                             true,
+                            direct_answer,
                         )
                         .await;
                     }
@@ -639,6 +667,7 @@ async fn call_llm_for_review(
                             project_dir,
                             max_output_tokens,
                             false,
+                            direct_answer,
                         )
                         .await;
                     }
@@ -750,6 +779,7 @@ async fn call_llm_for_review(
                     )
                 };
                 return Err(anyhow::Error::new(EmptyReview {
+                    reasoning_exhausted: reasoning_chars > 0 && finish_reason == "length",
                     finish_reason: finish_reason.clone(),
                     said,
                 }));
@@ -787,12 +817,18 @@ const MAX_TRANSIENT_RETRIES: usize = 1;
 /// Session-history tag for a retried transient failure.
 const TRANSIENT_RETRY_NOTE: &str = "transient failure, retrying";
 
+/// Session-history tag for the one retry with reasoning disabled.
+const REASONING_RETRY_NOTE: &str = "reviewer spent its output budget reasoning; retrying with thinking disabled";
+
 /// The reviewer answered nothing and stopped at its output-token limit: a
 /// deterministic failure, kept typed so no wording change can make it a retry.
 #[derive(Debug)]
 struct EmptyReview {
     finish_reason: String,
     said: String,
+    /// The output budget went to reasoning: the one failure a retry with
+    /// thinking disabled can fix.
+    reasoning_exhausted: bool,
 }
 
 impl std::fmt::Display for EmptyReview {
@@ -806,6 +842,13 @@ impl std::fmt::Display for EmptyReview {
 }
 
 impl std::error::Error for EmptyReview {}
+
+/// The reviewer spent its whole output budget thinking and wrote no verdict.
+fn is_reasoning_exhaustion(error: &anyhow::Error) -> bool {
+    error
+        .downcast_ref::<EmptyReview>()
+        .is_some_and(|empty| empty.reasoning_exhausted)
+}
 
 /// Whether another full-prompt call has a chance. An allowlist, not the
 /// absence of determinism: everything not named here escalates on the first
@@ -1287,7 +1330,9 @@ mod chain_policy_tests {
         let starved = anyhow::Error::new(super::EmptyReview {
             finish_reason: "length".into(),
             said: "spent its budget on 119863 characters of reasoning".into(),
+            reasoning_exhausted: true,
         });
+        assert!(super::is_reasoning_exhaustion(&starved));
         assert!(!is_credit_exhaustion(&starved));
         assert!(!may_walk_chain(&starved));
         assert!(
