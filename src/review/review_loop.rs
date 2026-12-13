@@ -237,6 +237,9 @@ pub async fn run_loop(
             &fallback_chain,
             config.allow_local_fallback,
             direct_answer,
+            // Cut runaway thinking only when the direct-answer retry can
+            // follow; on the last attempt a late verdict beats none.
+            !direct_answer && iteration_count < config.max_iterations,
         )
         .await;
 
@@ -508,6 +511,7 @@ async fn call_llm_for_review(
     fallback_chain: &[(String, crate::roles::ModelChoice)],
     allow_local_fallback: bool,
     direct_answer: bool,
+    cut_runaway_reasoning: bool,
 ) -> Result<(String, crate::router::RouteInfo, String)> {
     // Primary attempt, then one bounded chain walk: one attempt per chain
     // member, in order. `outcome` carries the current attempt; on a skipped
@@ -668,6 +672,10 @@ async fn call_llm_for_review(
             // the escalation says "could not parse JSON" and blames the parser.
             let mut finish_reason = String::new();
             let mut reasoning_chars = 0usize;
+            // Thinking that runs past REASONING_RUNAWAY_CHARS with no answer yet
+            // is a loop that ends at the output limit with nothing to show;
+            // stopping it here saves minutes before the direct-answer retry.
+            let mut runaway = false;
 
             'outer: while let Some(chunk_result) = stream.next().await {
                 let chunk = chunk_result?;
@@ -710,6 +718,14 @@ async fn call_llm_for_review(
                                         reasoning_chars += thought.chars().count();
                                     }
                                 }
+                                if cut_runaway_reasoning
+                                    && reasoning_chars > REASONING_RUNAWAY_CHARS
+                                    && collected.trim().is_empty()
+                                {
+                                    runaway = true;
+                                    byte_buf.clear();
+                                    break 'outer;
+                                }
                             }
                         }
                     }
@@ -738,7 +754,11 @@ async fn call_llm_for_review(
             }
 
             if collected.trim().is_empty() {
-                let said = if reasoning_chars > 0 && finish_reason == "length" {
+                let said = if runaway {
+                    format!(
+                        "the model reasoned for {reasoning_chars} characters without starting its answer and was stopped early (runaway reasoning)"
+                    )
+                } else if reasoning_chars > 0 && finish_reason == "length" {
                     format!(
                         "the model spent its {max_output_tokens}-token output budget on {reasoning_chars} characters of reasoning (finish_reason={finish_reason}) and returned no review text; raise the output budget or pick a model that answers directly"
                     )
@@ -758,7 +778,7 @@ async fn call_llm_for_review(
                     )
                 };
                 return Err(anyhow::Error::new(EmptyReview {
-                    reasoning_exhausted: reasoning_chars > 0 && finish_reason == "length",
+                    reasoning_exhausted: runaway || (reasoning_chars > 0 && finish_reason == "length"),
                     finish_reason: finish_reason.clone(),
                     said,
                 }));
@@ -795,6 +815,11 @@ const MAX_TRANSIENT_RETRIES: usize = 1;
 
 /// Session-history tag for a retried transient failure.
 const TRANSIENT_RETRY_NOTE: &str = "transient failure, retrying";
+
+/// Reasoning past this many characters with no answer started is treated as
+/// exhausted. Normal reviews think 5K-50K characters; the runs that hit the
+/// 64K-token limit had spent 230K-254K, about seven minutes of streaming.
+const REASONING_RUNAWAY_CHARS: usize = 128 * 1024;
 
 /// Session-history tag for the one retry with reasoning disabled.
 const REASONING_RETRY_NOTE: &str = "reviewer spent its output budget reasoning; retrying with thinking disabled";

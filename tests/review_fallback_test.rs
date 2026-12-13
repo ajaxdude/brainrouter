@@ -51,6 +51,21 @@ fn verdict_sse(model: &Value, status: &str, feedback: &str) -> String {
     format!("data: {chunk}\n\ndata: [DONE]\n\n")
 }
 
+/// A reasoning model stuck thinking: 140K characters of reasoning before a
+/// `needs_revision` answer it would only reach at the output limit.
+fn runaway_thinking_sse(model: &Value) -> String {
+    let thought = "x".repeat(1000);
+    let mut out = String::new();
+    for _ in 0..140 {
+        let chunk = json!({
+            "id":"fb","model":model,
+            "choices":[{"index":0,"delta":{"reasoning_content":thought},"finish_reason":null}]
+        });
+        out.push_str(&format!("data: {chunk}\n\n"));
+    }
+    out + &verdict_sse(model, "needs_revision", "reached only after runaway thinking")
+}
+
 /// Synthetic provider fleet: any path containing `/down` fails with 503;
 /// everything else returns the approved-review SSE.
 struct MockFleet {
@@ -92,6 +107,13 @@ impl MockFleet {
                                             429,
                                             r#"{"error":{"message":"You've exceeded your subscription rate limits. Upgrade, or try again later."}}"#.to_string(),
                                         )
+                                    } else if path.contains("/thinker") {
+                                        let thinking_off = body["chat_template_kwargs"]["thinking"] == Value::Bool(false);
+                                        if thinking_off {
+                                            (200, approved_sse(&body["model"]))
+                                        } else {
+                                            (200, runaway_thinking_sse(&body["model"]))
+                                        }
                                     } else if path.contains("/revise") {
                                         (200, verdict_sse(&body["model"], "needs_revision", "add a test"))
                                     } else {
@@ -158,6 +180,8 @@ fn fleet(url: &str) -> Arc<ProviderStore> {
         // A provider that answers every dial with 429 (rate limit), for the
         // chain-walk coverage below.
         record("limited", format!("{url}/limited/v1")),
+        // Thinks without end unless thinking is switched off.
+        record("thinker", format!("{url}/thinker/v1")),
         // Always asks for revisions.
         record("revise", format!("{url}/revise/v1")),
         // P5 Part C chain members: a LIVE peer (serves the fleet) and a peer
@@ -706,4 +730,47 @@ async fn needs_revision_returns_to_the_caller_after_one_dial() {
     let session = sessions.get_session(&result.session_id).unwrap();
     assert_eq!(session.status, ReviewStatus::NeedsRevision);
     assert!(session.escalation_reason.is_none());
+}
+
+/// Runaway reasoning is cut off mid-stream and retried once with thinking
+/// off, instead of streaming to the output limit for minutes.
+#[tokio::test]
+async fn runaway_reasoning_is_cut_short_and_retried_without_thinking() {
+    let fleet = MockFleet::start().await;
+    let (result, sessions) = run_review(
+        &fleet.url,
+        "cloud/thinker/model-t",
+        config_with_chain(&[]),
+        false,
+        None,
+    )
+    .await;
+    assert_eq!(result.status, ReviewStatus::Approved, "{:?}", result.feedback);
+    assert_eq!(fleet.calls().len(), 2, "the thinking dial, then the direct one");
+    let session = sessions.get_session(&result.session_id).unwrap();
+    assert!(
+        session.llm_turns.iter().any(|t| t.contains("runaway reasoning")),
+        "the history names the cut-off: {:?}",
+        session.llm_turns
+    );
+}
+
+/// With no attempt left for the retry, runaway thinking is allowed to finish:
+/// a late verdict beats an escalation.
+#[tokio::test]
+async fn runaway_reasoning_on_the_last_attempt_is_not_cut() {
+    let fleet = MockFleet::start().await;
+    let (result, _sessions) = run_review(
+        &fleet.url,
+        "cloud/thinker/model-t",
+        ReviewConfig {
+            max_iterations: 1,
+            ..config_with_chain(&[])
+        },
+        false,
+        None,
+    )
+    .await;
+    assert_eq!(result.status, ReviewStatus::NeedsRevision, "{:?}", result.feedback);
+    assert_eq!(fleet.calls().len(), 1);
 }
