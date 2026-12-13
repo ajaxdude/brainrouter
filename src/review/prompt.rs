@@ -46,7 +46,7 @@ pub fn build_review_prompt(
     // about (a model spends its whole output budget thinking), and a cut blob
     // hid whole features. Split at headings, keep the sections the change can
     // touch (named files, the diff's own text), and drop the rest only with a
-    // record. `sections_dropped` gates a confident approval, so a review never
+    // record. The omission is named to the reviewer, so a review never
     // claims to have read a PRD it was not shown.
     let mut sections_dropped = 0usize;
     let mut dropped_names: Vec<String> = Vec::new();
@@ -169,7 +169,7 @@ pub fn build_review_prompt(
         sections.push(Section {
             kind: SectionKind::Criteria,
             text: format!(
-                "# DOCUMENTATION NOT SHOWN\n\nThis review omits {sections_dropped} documentation section(s): {}.\nThey did not name anything the diff touches, so approval is withheld: report needs_revision for what you did see, and say which omitted section your verdict depends on.",
+                "# DOCUMENTATION NOT SHOWN\n\nThis review omits {sections_dropped} documentation section(s): {}.\nThey name nothing the diff touches. Judge the change on the evidence shown; if your verdict genuinely depends on an omitted section, say which one in your feedback.",
                 dropped_names.join(", ")
             ),
             upstream_truncated: false,
@@ -207,9 +207,10 @@ pub fn build_review_prompt(
         // A context that lost evidence anywhere (a cut section, or nothing
         // gathered at all, where there is no diff body to carry the flag) must
         // not end in a confident `approved`.
-        truncated_required: plan.truncated_required
-            || ctx.git_diff_incomplete
-            || sections_dropped > 0,
+        // Documentation filtered out for naming nothing the diff touches is
+        // stated to the reviewer above but is not lost evidence: gating on it
+        // made approval unreachable in any repository with a large PRD.
+        truncated_required: plan.truncated_required || ctx.git_diff_incomplete,
         protected_overflow: plan.protected_overflow,
         max_output_tokens: plan.max_output_tokens,
     }
@@ -513,8 +514,8 @@ mod sectioning_tests {
         );
         let built = build_review_prompt(&ctx, "T", "s", None, &[], None, false);
         assert!(
-            built.truncated_required,
-            "a dropped section forbids a confident approval"
+            !built.truncated_required,
+            "an irrelevant section is named, not counted as lost diff evidence"
         );
     }
 
@@ -551,6 +552,10 @@ mod sectioning_tests {
             built.text.contains("DOCUMENTATION NOT SHOWN")
                 && built.text.contains("Benchmark Explorer"),
             "an omission is stated, not silent"
+        );
+        assert!(
+            !built.truncated_required,
+            "irrelevant documentation is not diff evidence and must not block approval"
         );
     }
 
