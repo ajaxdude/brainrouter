@@ -84,7 +84,21 @@ fn load_git_diff_with(project_root: &Path) -> (String, bool) {
             if cut { TRUNCATED_EVIDENCE_MARKER } else { "" }
         ));
     }
-    let uncommitted = run_git(project_root, &["diff", "--find-renames", "HEAD"]);
+    let has_head = try_git(project_root, &["rev-parse", "--verify", "-q", "HEAD"]).is_some();
+    let uncommitted = if has_head {
+        try_git(project_root, &["diff", "--find-renames", "HEAD"])
+    } else {
+        // Before the first commit there is no HEAD: the index against the
+        // empty tree (what is staged) and the working tree against the index.
+        try_git(project_root, &["hash-object", "-t", "tree", "/dev/null"]).and_then(|empty| {
+            let staged = try_git(project_root, &["diff", "--cached", "--find-renames", &empty])?;
+            let unstaged = try_git(project_root, &["diff", "--find-renames"])?;
+            Some([staged, unstaged].into_iter().filter(|d| !d.is_empty()).collect::<Vec<_>>().join("\n"))
+        })
+    };
+    // A failed diff is not a clean tree.
+    incomplete |= uncommitted.is_none();
+    let uncommitted = uncommitted.unwrap_or_default();
     if !uncommitted.is_empty() {
         let cut = uncommitted.len() > MAX_DIRTY_DIFF;
         incomplete |= cut;
@@ -94,11 +108,19 @@ fn load_git_diff_with(project_root: &Path) -> (String, bool) {
             if cut { TRUNCATED_EVIDENCE_MARKER } else { "" }
         ));
     }
-    if let Some(base) = review_base(project_root) {
-        let committed = run_git(
+    let (base, base_lost) = review_base(project_root);
+    // An explicit base that does not resolve: the range asked for is unseen.
+    incomplete |= base_lost;
+    // A base diffed successfully names the change under review, even empty.
+    let mut base_diffed = false;
+    if let Some(base) = base {
+        let committed = try_git(
             project_root,
             &["diff", "--find-renames", &format!("{base}..HEAD")],
         );
+        incomplete |= committed.is_none();
+        base_diffed = committed.is_some();
+        let committed = committed.unwrap_or_default();
         if !committed.is_empty() {
             // `base..HEAD` is the change under review when a base is named,
             // whatever the working tree holds: a 60 KB branch summarized to a
@@ -118,8 +140,27 @@ fn load_git_diff_with(project_root: &Path) -> (String, bool) {
             ));
         }
     }
-    if sections.is_empty() {
-        let last_commit = run_git(project_root, &["diff", "--find-renames", "HEAD~1..HEAD"]);
+    if sections.is_empty() && !base_diffed && has_head {
+        // The latest commit's own change: against its parent, or the empty
+        // tree for a root commit. The commit object names its parents even
+        // when a shallow boundary hides them.
+        let parent = try_git(project_root, &["rev-parse", "--verify", "-q", "HEAD~1"]);
+        let is_root = try_git(project_root, &["cat-file", "-p", "HEAD"]).map(|commit| {
+            !commit
+                .lines()
+                .take_while(|line| !line.is_empty())
+                .any(|line| line.starts_with("parent "))
+        });
+        let from = match (parent, is_root) {
+            (Some(_), _) => Some("HEAD~1".to_string()),
+            (None, Some(true)) => try_git(project_root, &["hash-object", "-t", "tree", "/dev/null"]),
+            _ => None,
+        };
+        let last_commit = from.and_then(|from| {
+            try_git(project_root, &["diff", "--find-renames", &from, "HEAD"])
+        });
+        incomplete |= last_commit.is_none();
+        let last_commit = last_commit.unwrap_or_default();
         if !last_commit.is_empty() {
             sections.push(format!(
                 "[No task base or working-tree changes found; showing the most recent commit]\n\n{last_commit}"
@@ -132,27 +173,63 @@ fn load_git_diff_with(project_root: &Path) -> (String, bool) {
     (sections.join("\n\n"), incomplete)
 }
 
-fn review_base(project_root: &Path) -> Option<String> {
+/// The base the change under review starts from, and whether an explicitly
+/// named base (`BRAINROUTER_REVIEW_BASE`) failed to resolve.
+fn review_base(project_root: &Path) -> (Option<String>, bool) {
+    let mut lost = false;
     if let Ok(base) = std::env::var("BRAINROUTER_REVIEW_BASE") {
         let base = base.trim();
-        if !base.is_empty() && !run_git(project_root, &["rev-parse", "--verify", base]).is_empty() {
-            return Some(base.to_string());
+        if !base.is_empty() {
+            if !run_git(project_root, &["rev-parse", "--verify", base]).is_empty() {
+                return (Some(base.to_string()), false);
+            }
+            lost = true;
         }
+    }
+    // An unborn branch has no history to share with any upstream.
+    if try_git(project_root, &["rev-parse", "--verify", "-q", "HEAD"]).is_none() {
+        return (None, lost);
     }
     for reference in ["@{upstream}", "origin/HEAD", "origin/main", "origin/master"] {
-        let base = run_git(project_root, &["merge-base", "HEAD", reference]);
+        if try_git(project_root, &["rev-parse", "--verify", "-q", reference]).is_none() {
+            continue;
+        }
+        // The reference exists, so a merge base that cannot be computed (a
+        // shallow history hiding it, or git failing) is a range that cannot
+        // be seen. Exit 1 in a complete history is just unrelated histories.
+        let output = Command::new("git")
+            .args(["merge-base", "HEAD", reference])
+            .current_dir(project_root)
+            .output();
+        let base = match output {
+            Ok(out) if out.status.success() => String::from_utf8_lossy(&out.stdout).trim().to_string(),
+            Ok(out)
+                if out.status.code() == Some(1)
+                    && try_git(project_root, &["rev-parse", "--is-shallow-repository"]).as_deref()
+                        == Some("false") =>
+            {
+                continue;
+            }
+            _ => {
+                lost = true;
+                continue;
+            }
+        };
         if !base.is_empty() && base != run_git(project_root, &["rev-parse", "HEAD"]) {
-            return Some(base);
+            return (Some(base), lost);
         }
     }
-    None
+    (None, lost)
 }
 
 fn load_untracked_files(project_root: &Path) -> (String, bool) {
-    let output = run_git_raw(
+    let listed = try_git_raw(
         project_root,
         &["ls-files", "--others", "--exclude-standard", "-z"],
     );
+    // Untracked files that could not be listed are evidence never gathered.
+    let listing_failed = listed.is_none();
+    let output = listed.unwrap_or_default();
     // Count the files that are actually shown, not the raw entries: a path
     // that is not UTF-8 is dropped below and must flag itself, while >100
     // entries with <=100 readable ones is not a loss.
@@ -161,7 +238,7 @@ fn load_untracked_files(project_root: &Path) -> (String, bool) {
         .filter(|path| !path.is_empty())
         .collect();
     let shown = all_paths.len().min(MAX_UNTRACKED_FILES);
-    let mut incomplete = all_paths.len() > shown;
+    let mut incomplete = listing_failed || all_paths.len() > shown;
     let mut unreadable = 0usize;
     let mut paths: Vec<String> = Vec::new();
     for path in all_paths.iter().take(shown) {
@@ -355,12 +432,23 @@ fn run_git(project_dir: &Path, args: &[&str]) -> String {
 }
 
 fn run_git_raw(project_dir: &Path, args: &[&str]) -> Vec<u8> {
+    try_git_raw(project_dir, args).unwrap_or_default()
+}
+
+/// stdout of a git command, or None when it could not run or failed: for
+/// evidence, where a failure must not read as an empty (clean) result.
+fn try_git_raw(project_dir: &Path, args: &[&str]) -> Option<Vec<u8>> {
     let mut cmd = Command::new("git");
     cmd.args(args).current_dir(project_dir);
     match cmd.output() {
-        Ok(output) if output.status.success() => output.stdout,
-        _ => Vec::new(),
+        Ok(output) if output.status.success() => Some(output.stdout),
+        _ => None,
     }
+}
+
+/// Like `try_git_raw`, trimmed text.
+fn try_git(project_dir: &Path, args: &[&str]) -> Option<String> {
+    try_git_raw(project_dir, args).map(|out| String::from_utf8_lossy(&out).trim().to_string())
 }
 
 fn resolve_project_root(project_dir: &str) -> PathBuf {
@@ -1169,6 +1257,75 @@ mod incomplete_flag_tests {
             !incomplete,
             "a small working diff is the whole change: {diff}"
         );
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// A git diff that fails is evidence never gathered, not a clean tree;
+    /// and before the first commit, staged files are still shown.
+    #[test]
+    fn a_failed_git_diff_reports_itself_incomplete() {
+        let root = std::env::temp_dir().join(format!("brainrouter-faildiff-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).unwrap();
+        let git = |args: &[&str]| {
+            std::process::Command::new("git")
+                .args(args)
+                .current_dir(&root)
+                .output()
+                .unwrap();
+        };
+        git(&["init", "-q"]);
+        std::fs::write(root.join("staged.rs"), "fn main() {}\n").unwrap();
+        git(&["add", "staged.rs"]);
+        let (diff, incomplete) = load_git_diff_with(&root);
+        assert!(diff.contains("fn main"), "an unborn branch shows its staged file: {diff}");
+        assert!(!incomplete, "{diff}");
+        // Staged, then deleted from disk: still the staged content.
+        std::fs::remove_file(root.join("staged.rs")).unwrap();
+        let (diff, _) = load_git_diff_with(&root);
+        assert!(diff.contains("+fn main"), "the staged version is shown: {diff}");
+
+        // A config error makes `git diff` fail while the repository and
+        // `ls-files` still work.
+        git(&["config", "diff.renames", "bogus"]);
+        let (diff, incomplete) = load_git_diff_with(&root);
+        assert!(!diff.contains("fn main"), "the diff could not be taken: {diff}");
+        assert!(incomplete, "so the evidence must say it is incomplete");
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// With a clean tree the latest commit is shown: a root commit against
+    /// the empty tree; a shallow clone, whose parent is missing, is incomplete.
+    #[test]
+    fn the_latest_commit_fallback_fails_closed() {
+        let root = std::env::temp_dir().join(format!("brainrouter-lastcommit-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let repo = root.join("repo");
+        std::fs::create_dir_all(&repo).unwrap();
+        let git = |dir: &Path, args: &[&str]| {
+            std::process::Command::new("git")
+                .args(args)
+                .current_dir(dir)
+                .output()
+                .unwrap();
+        };
+        git(&repo, &["init", "-q"]);
+        git(&repo, &["config", "user.email", "t@t"]);
+        git(&repo, &["config", "user.name", "t"]);
+        std::fs::write(repo.join("first.rs"), "fn first() {}\n").unwrap();
+        git(&repo, &["add", "."]);
+        git(&repo, &["commit", "-qm", "root"]);
+        let (diff, incomplete) = load_git_diff_with(&repo);
+        assert!(diff.contains("fn first"), "a root commit is its own change: {diff}");
+        assert!(!incomplete, "{diff}");
+
+        std::fs::write(repo.join("second.rs"), "fn second() {}\n").unwrap();
+        git(&repo, &["add", "."]);
+        git(&repo, &["commit", "-qm", "second"]);
+        let url = format!("file://{}", repo.display());
+        git(&root, &["clone", "-q", "--depth", "1", &url, "shallow"]);
+        let (diff, incomplete) = load_git_diff_with(&root.join("shallow"));
+        assert!(incomplete, "a shallow boundary hides the latest change: {diff}");
         let _ = std::fs::remove_dir_all(&root);
     }
 
