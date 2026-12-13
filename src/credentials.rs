@@ -385,16 +385,15 @@ impl CredentialStore {
         Ok(data.credentials.values().cloned().collect())
     }
 
-    /// Resolve a credential with the VAULT FILE authoritative (rotations
-    /// written by a CLI/owner after boot are observed immediately; the
-    /// in-memory copy is the fallback for in-memory stores).
+    /// Resolve a credential with the VAULT FILE authoritative: rotations and
+    /// deletions written by a CLI/owner after boot are observed immediately,
+    /// so a revoked credential stops resolving. The in-memory copy serves
+    /// only in-memory stores and a vault file that cannot be read.
     pub fn resolve_live(&self, credential_id: &str) -> Result<SecretString> {
         let path = self.path();
         if !path.as_os_str().is_empty() && path.exists() {
             if let Ok(fresh) = CredentialStore::load(path.to_path_buf()) {
-                if let Ok(secret) = fresh.resolve(credential_id) {
-                    return Ok(secret);
-                }
+                return fresh.resolve(credential_id);
             }
         }
         self.resolve(credential_id)
@@ -518,6 +517,17 @@ mod tests {
         assert_eq!(mode, 0o600);
         // missing id is an error, not a panic
         assert!(st2.resolve("nope").is_err());
+    }
+
+    #[test]
+    fn resolve_live_sees_a_revocation_on_disk() {
+        let dir = tempfile::tempdir().unwrap();
+        let daemon = store(dir.path());
+        daemon.put(rec("lan_token", "tok-1", &[])).unwrap();
+        assert_eq!(daemon.resolve_live("lan_token").unwrap().expose(), "tok-1");
+        // The owner CLI deletes it through its own handle on the same file.
+        assert!(store(dir.path()).remove("lan_token").unwrap());
+        assert!(daemon.resolve_live("lan_token").is_err(), "a revoked token stops resolving");
     }
 
     /// Descriptors this process still holds under `dir`. Scoped to the test's
