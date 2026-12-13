@@ -886,8 +886,11 @@ fn is_transient_failure(error: &anyhow::Error) -> bool {
     // The router's cloud failure carries its retry class as a field; its
     // message is prose with the upstream status buried in it.
     if let Some(unavailable) = error.downcast_ref::<crate::router::CloudReviewerUnavailable>() {
-        // A spent balance answers the same until it refills.
-        return unavailable.transient && !is_credit_exhaustion(error);
+        // A spent balance answers the same until it refills. Read this hop's
+        // own reason: the walk's context also quotes the primary's error.
+        let reason = unavailable.reason.to_ascii_lowercase();
+        return unavailable.transient
+            && !(reason.contains("status 402") || has_quota_marker(&reason));
     }
     let text = error.to_string();
     // A dropped stream or a timeout has no HTTP status at all.

@@ -66,6 +66,9 @@ fn runaway_thinking_sse(model: &Value) -> String {
     out + &verdict_sse(model, "needs_revision", "reached only after runaway thinking")
 }
 
+/// Only `a_spent_primary_then_a_blip_on_the_member_is_retried` dials `/flaky`.
+static FLAKY_FAILED: AtomicBool = AtomicBool::new(false);
+
 /// Synthetic provider fleet: any path containing `/down` fails with 503;
 /// everything else returns the approved-review SSE.
 struct MockFleet {
@@ -107,6 +110,13 @@ impl MockFleet {
                                             429,
                                             r#"{"error":{"message":"You've exceeded your subscription rate limits. Upgrade, or try again later."}}"#.to_string(),
                                         )
+                                    } else if path.contains("/flaky") {
+                                        // 503 on the first dial only.
+                                        if FLAKY_FAILED.swap(true, std::sync::atomic::Ordering::SeqCst) {
+                                            (200, approved_sse(&body["model"]))
+                                        } else {
+                                            (503, "{}".to_string())
+                                        }
                                     } else if path.contains("/cutoff") {
                                         // A whole approval in a final frame that reports the
                                         // length stop and has no trailing newline.
@@ -188,6 +198,8 @@ fn fleet(url: &str) -> Arc<ProviderStore> {
         // A provider that answers every dial with 429 (rate limit), for the
         // chain-walk coverage below.
         record("limited", format!("{url}/limited/v1")),
+        // Fails its first dial with 503, then answers.
+        record("flaky", format!("{url}/flaky/v1")),
         // Approves in a final, length-stopped frame.
         record("cutoff", format!("{url}/cutoff/v1")),
         // Thinks without end unless thinking is switched off.
@@ -906,4 +918,22 @@ async fn a_length_stopped_approval_in_the_last_frame_is_not_trusted() {
     )
     .await;
     assert_ne!(result.status, ReviewStatus::Approved, "{:?}", result.feedback);
+}
+
+/// The primary's spent balance licenses the walk but says nothing about the
+/// member: a 503 there is a blip, and the run retries instead of escalating.
+#[tokio::test]
+async fn a_spent_primary_then_a_blip_on_the_member_is_retried() {
+    let fleet = MockFleet::start().await;
+    let (result, _sessions) = run_review(
+        &fleet.url,
+        "cloud/limited/spent-reviewer",
+        config_with_chain(&["cloud/flaky/model-f"]),
+        false,
+        None,
+    )
+    .await;
+    assert_eq!(result.status, ReviewStatus::Approved, "{:?}", result.feedback);
+    let models: Vec<String> = fleet.calls().into_iter().map(|(_, m)| m).collect();
+    assert_eq!(models, ["spent-reviewer", "model-f", "spent-reviewer", "model-f"]);
 }
