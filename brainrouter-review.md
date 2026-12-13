@@ -139,6 +139,14 @@ The dashboard's 3-second full-history poll costs about 2 KB and 10 ms today, bec
 
 Known flake: `l5_exclusive_cutover…` sometimes fails with "spawn failed: writing …conf" when two concurrent spawns write the same file. It passes on rerun and predates these batches.
 
+## Fifth batch (deployed 4:44 AM, master 471280e, Sol-reviewed clean)
+
+| Commit | Change | Evidence |
+|---|---|---|
+| `471280e` | The `review.allow_local_fallback` leg passes local admission (measured memory budget and concurrency permit) before dialing the resident engine. A leg that is not admitted is skipped and named. The live config sets no budgets, so live behaviour is unchanged until budgets are configured. | review_fallback 19/19; the new test fails without the fix |
+
+Another known flake: `l4_concurrent_ensure…` sometimes fails when its test daemon exits at start. It passes on rerun.
+
 ### High (76)
 
 | # | Location | Finding | Fix | Status |
@@ -147,7 +155,7 @@ Known flake: `l5_exclusive_cutover…` sometimes fails with "spawn failed: writi
 | 2 | `src/review/review_loop.rs:919` | truncated/finish_reason=length output can parse as approved with placeholder feedback | require complete verdict + nonblank feedback + clean termination to approve | fixed in 1ce60ad/dbae8a2/7b84dbb |
 | 3 | `src/review/review_loop.rs:635` | no absolute review deadline; idle watchdog reset by reasoning chunks -> 427 s reviews | one absolute deadline across attempts | fixed in b848438 (partly: runaway reasoning cut; no absolute deadline yet) |
 | 4 | `src/review/review_loop.rs:793 + router.rs:1797` | cloud ProviderError stringified -> 429/503/stalls bypass transient retry | keep typed cause | fixed in 8e80c72 |
-| 5 | `src/review/review_loop.rs:549` | cloud->local last-resort fallback skips local admission/budget, sends cloud-sized prompt+64K to resident engine | admit actual local target, rebuild prompt | open |
+| 5 | `src/review/review_loop.rs:549` | cloud->local last-resort fallback skips local admission/budget, sends cloud-sized prompt+64K to resident engine | admit actual local target, rebuild prompt | fixed in 471280e |
 | 6 | `src/router.rs:1559` | cancelled prefill leaks Active-Consumer-Set entry (guard installed after headers) | acquire drop guard before await | fixed in d9fd629 |
 | 7 | `src/router.rs:2088/2162` | LAN allowlist checks preview decision, dispatch re-classifies -> unexposed model reachable | authorize final model before each dispatch | open |
 | 8 | `src/router.rs:1757` | unbounded response.text().await on error bodies blocks failover if body stalls | bounded read with timeout | fixed in 8947ebe |
@@ -156,7 +164,7 @@ Known flake: `l5_exclusive_cutover…` sometimes fails with "spawn failed: writi
 | 11 | `src/server.rs:3847` | native registration builds entry with ${ls}/${common} macros the importer cannot resolve -> model can't start, returns reloaded:true | concrete exe | open |
 | 12 | `src/context.rs:73` | review scope = repo-wide git diff HEAD + all untracked files; no patch/revision selector -> unrelated work reviewed | accept explicit patch/range/staged | open |
 | 13 | `src/context.rs:235` | git diff/ls-files failures become empty output == "complete" evidence | fail closed | fixed in be89484 |
-| 14 | `src/admission.rs:223` | cloud->local fallback bypasses local admission permits/memory budget | admit actual target | open |
+| 14 | `src/admission.rs:223` | cloud->local fallback bypasses local admission permits/memory budget | admit actual target | fixed in 471280e |
 | 15 | `src/roles.rs:440` | project-only local-only policy ignored without project assignment -> auto prompt can go to cloud | include policies in scope hint | open |
 | 16 | `src/stream.rs:276` | keepalive injected mid-SSE-frame | boundary-aware | fixed in e3241c6 |
 | 17 | `src/provider/openai.rs:130, provider/anthropic.rs:123` | unbounded/undeadlined error body read | bounded read | fixed in 8947ebe |
