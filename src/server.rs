@@ -2434,6 +2434,28 @@ fn maybe_inject_pr_guidelines(request: &mut ChatCompletionRequest, enabled: bool
     );
 }
 
+/// Upper bound on an inference request body (chat or messages). Generous for
+/// long contexts and inline images; stops a runaway client from buffering
+/// without limit in the daemon.
+pub(crate) const MAX_INFERENCE_BODY_BYTES: usize = 64 * 1024 * 1024;
+
+/// Collect a request body, refusing it as soon as it passes `limit` bytes:
+/// 413 for an oversized body, 400 for a failed read.
+pub(crate) async fn collect_capped<B>(body: B, limit: usize) -> Result<Bytes, (StatusCode, String)>
+where
+    B: hyper::body::Body,
+    B::Error: Into<Box<dyn std::error::Error + Send + Sync>>,
+{
+    match http_body_util::Limited::new(body, limit).collect().await {
+        Ok(collected) => Ok(collected.to_bytes()),
+        Err(error) if error.is::<http_body_util::LengthLimitError>() => Err((
+            StatusCode::PAYLOAD_TOO_LARGE,
+            format!("request body exceeds {limit} bytes"),
+        )),
+        Err(error) => Err((StatusCode::BAD_REQUEST, format!("reading body: {error}"))),
+    }
+}
+
 /// Handle POST /v1/chat/completions
 async fn handle_chat_completion(
     req: Request<Incoming>,
@@ -2444,7 +2466,12 @@ async fn handle_chat_completion(
     peer_addr: SocketAddr,
     role: String,
 ) -> Result<Response<UnsyncBoxBody<Bytes, anyhow::Error>>, anyhow::Error> {
-    let body_bytes = req.collect().await?.to_bytes();
+    let body_bytes = match collect_capped(req.into_body(), MAX_INFERENCE_BODY_BYTES).await {
+        Ok(bytes) => bytes,
+        Err((status, error)) => {
+            return Ok(into_unsync(json_response(status, &ErrorResponse { error })))
+        }
+    };
     let mut request: ChatCompletionRequest = serde_json::from_slice(&body_bytes)?;
     // FR-D: inject the PR-generation guideline before the fingerprint/registry so
     // in-flight and routing fingerprints see identical messages.
@@ -2640,7 +2667,12 @@ async fn handle_anthropic_messages(
     peer_addr: SocketAddr,
     role: String,
 ) -> Result<Response<UnsyncBoxBody<Bytes, anyhow::Error>>, anyhow::Error> {
-    let body_bytes = req.collect().await?.to_bytes();
+    let body_bytes = match collect_capped(req.into_body(), MAX_INFERENCE_BODY_BYTES).await {
+        Ok(bytes) => bytes,
+        Err((status, error)) => {
+            return Ok(into_unsync(json_response(status, &ErrorResponse { error })))
+        }
+    };
     anthropic_messages_from_bytes(state, body_bytes, cwd, session_id, user_agent, peer_addr, role).await
 }
 
@@ -6058,6 +6090,14 @@ async fn handle_providers_api(
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[tokio::test]
+    async fn an_inference_body_over_the_cap_is_refused_with_413() {
+        let body = || http_body_util::Full::new(Bytes::from(vec![b"x"[0]; 11]));
+        let (status, _) = super::collect_capped(body(), 10).await.unwrap_err();
+        assert_eq!(status, StatusCode::PAYLOAD_TOO_LARGE);
+        assert_eq!(super::collect_capped(body(), 11).await.unwrap().len(), 11);
+    }
 
     fn ownership(id: &str) -> OwnershipEntry {
         OwnershipEntry {

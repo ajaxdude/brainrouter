@@ -251,13 +251,15 @@ async fn handle(
         }
         ("POST", "/v1/chat/completions") => {
             let headers = req.headers().clone();
-            let bytes = match req.collect().await {
-                Ok(body) => body.to_bytes(),
-                Err(error) => {
-                    return Ok(into_unsync(json_response(
-                        StatusCode::BAD_REQUEST,
-                        &json!({"error": format!("reading body: {error}")}),
-                    )))
+            let bytes = match crate::server::collect_capped(
+                req.into_body(),
+                crate::server::MAX_INFERENCE_BODY_BYTES,
+            )
+            .await
+            {
+                Ok(bytes) => bytes,
+                Err((status, error)) => {
+                    return Ok(into_unsync(json_response(status, &json!({ "error": error }))))
                 }
             };
             let request: crate::types::ChatCompletionRequest =
@@ -315,13 +317,15 @@ async fn handle(
         }
         ("POST", "/v1/messages") => {
             let headers = req.headers().clone();
-            let bytes = match req.collect().await {
-                Ok(body) => body.to_bytes(),
-                Err(error) => {
-                    return Ok(into_unsync(json_response(
-                        StatusCode::BAD_REQUEST,
-                        &json!({"error": format!("reading body: {error}")}),
-                    )))
+            let bytes = match crate::server::collect_capped(
+                req.into_body(),
+                crate::server::MAX_INFERENCE_BODY_BYTES,
+            )
+            .await
+            {
+                Ok(bytes) => bytes,
+                Err((status, error)) => {
+                    return Ok(into_unsync(json_response(status, &json!({ "error": error }))))
                 }
             };
             let parsed: crate::anthropic::AnthropicMessagesRequest =
