@@ -328,6 +328,20 @@ async fn run_review(
     brainrouter::review::RequestReviewResult,
     Arc<SessionManager>,
 ) {
+    run_review_admitted(fleet_url, review_selector, config, human_resolves, trip_open, Default::default()).await
+}
+
+async fn run_review_admitted(
+    fleet_url: &str,
+    review_selector: &str,
+    config: ReviewConfig,
+    human_resolves: bool,
+    trip_open: Option<&str>,
+    admission: brainrouter::config::ReviewAdmissionConfig,
+) -> (
+    brainrouter::review::RequestReviewResult,
+    Arc<SessionManager>,
+) {
     isolate_user_state();
     let (_dir, cwd) = Dir::new();
     let cards = Arc::new(RoleCardStore::memory(Default::default()));
@@ -347,7 +361,7 @@ async fn run_review(
         sessions.clone(),
         cards,
         config,
-        Default::default(),
+        admission,
         fleet(fleet_url),
         "default-local".to_string(),
     ));
@@ -956,4 +970,45 @@ async fn a_spent_primary_then_a_blip_on_the_member_is_retried() {
     assert_eq!(result.status, ReviewStatus::Approved, "{:?}", result.feedback);
     let models: Vec<String> = fleet.calls().into_iter().map(|(_, m)| m).collect();
     assert_eq!(models, ["spent-reviewer", "model-f", "spent-reviewer", "model-f"]);
+}
+
+/// The local leg after a spent chain passes local admission: a resident
+/// model whose measured budget does not fit is never dialed.
+#[tokio::test]
+async fn the_local_leg_needs_local_admission() {
+    isolate_user_state();
+    let local_dials = |fleet: &MockFleet| {
+        fleet
+            .calls()
+            .iter()
+            .filter(|c| c.0.contains("/local/") && c.0.ends_with("/chat/completions"))
+            .count()
+    };
+    let config = || ReviewConfig {
+        max_iterations: 1,
+        allow_local_fallback: true,
+        ..config_with_chain(&["cloud/down/model-b"])
+    };
+
+    // Ungated (no measured budget): the leg runs.
+    let fleet = MockFleet::start().await;
+    run_review(&fleet.url, "cloud/limited/spent-reviewer", config(), true, None).await;
+    assert_eq!(local_dials(&fleet), 1, "an ungated local leg is dialed");
+
+    // A budget far beyond any machine's memory: not admitted, not dialed.
+    let fleet = MockFleet::start().await;
+    let mut admission = brainrouter::config::ReviewAdmissionConfig::default();
+    admission.local_model_budget_mb.insert("default-local".into(), u64::MAX / 4);
+    let (result, sessions) = run_review_admitted(
+        &fleet.url,
+        "cloud/limited/spent-reviewer",
+        config(),
+        true,
+        None,
+        admission,
+    )
+    .await;
+    assert_eq!(local_dials(&fleet), 0, "an over-budget local leg is skipped");
+    let feedback = sessions.get_session(&result.session_id).unwrap().llm_feedback.unwrap_or_default();
+    assert!(feedback.contains("skipped unhealthy: local"), "the skip is named: {feedback}");
 }

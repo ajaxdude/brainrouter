@@ -239,6 +239,7 @@ pub async fn run_loop(
             max_output_tokens,
             &fallback_chain,
             config.allow_local_fallback,
+            admission,
             direct_answer,
             // Cut runaway thinking only when the direct-answer retry can
             // follow; on the last attempt a late verdict beats none.
@@ -515,6 +516,7 @@ async fn call_llm_for_review(
     max_output_tokens: usize,
     fallback_chain: &[(String, crate::roles::ModelChoice)],
     allow_local_fallback: bool,
+    admission: &admission::AdmissionCtx,
     direct_answer: bool,
     cut_runaway_reasoning: bool,
 ) -> Result<(String, crate::router::RouteInfo, String, bool)> {
@@ -539,6 +541,8 @@ async fn call_llm_for_review(
     // The local leg is the last resort: it runs only once the chain is spent,
     // so a rate-limited cloud reviewer hops to the next cloud vendor first.
     let mut local_tried = !allow_local_fallback;
+    // Held while the local leg runs, like the run's own admission permit.
+    let mut _local_permit = None;
 
     let mut chain_iter = fallback_chain.iter();
     let (provider_response, route_info, served_selector) = loop {
@@ -586,6 +590,30 @@ async fn call_llm_for_review(
                 match chain_iter.next() {
                     None if !local_tried => {
                         local_tried = true;
+                        // A cloud review that falls back to the resident
+                        // engine must pass the same local admission (memory
+                        // budget, concurrency permit) as a local review.
+                        if choice.backend() != "local" {
+                            match admission.resolve(&crate::roles::ModelChoice::local()) {
+                                admission::AdmissionResult::Admitted {
+                                    permit,
+                                    backend: admission::AdmittedBackend::Local,
+                                    ..
+                                } => _local_permit = permit,
+                                admission::AdmissionResult::Admitted { backend, .. } => {
+                                    warn!(session_id, backend = backend.as_str(), "local leg not admitted; review chain spent");
+                                    skipped.push("local (not admitted)".to_string());
+                                    outcome = Err(e);
+                                    continue;
+                                }
+                                admission::AdmissionResult::Blocked { reason } => {
+                                    warn!(session_id, %reason, "local leg not admitted; review chain spent");
+                                    skipped.push(format!("local ({reason})"));
+                                    outcome = Err(e);
+                                    continue;
+                                }
+                            }
+                        }
                         warn!(
                             session_id,
                             error = %error_text,
