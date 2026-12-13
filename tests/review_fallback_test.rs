@@ -107,6 +107,14 @@ impl MockFleet {
                                             429,
                                             r#"{"error":{"message":"You've exceeded your subscription rate limits. Upgrade, or try again later."}}"#.to_string(),
                                         )
+                                    } else if path.contains("/cutoff") {
+                                        // A whole approval in a final frame that reports the
+                                        // length stop and has no trailing newline.
+                                        let chunk = json!({
+                                            "id":"fb","model":body["model"],
+                                            "choices":[{"index":0,"delta":{"content":"{\"status\":\"approved\",\"feedback\":\"ok\"}"},"finish_reason":"length"}]
+                                        });
+                                        (200, format!("data: {chunk}"))
                                     } else if path.contains("/thinker") {
                                         let thinking_off = body["chat_template_kwargs"]["thinking"] == Value::Bool(false);
                                         if thinking_off {
@@ -180,6 +188,8 @@ fn fleet(url: &str) -> Arc<ProviderStore> {
         // A provider that answers every dial with 429 (rate limit), for the
         // chain-walk coverage below.
         record("limited", format!("{url}/limited/v1")),
+        // Approves in a final, length-stopped frame.
+        record("cutoff", format!("{url}/cutoff/v1")),
         // Thinks without end unless thinking is switched off.
         record("thinker", format!("{url}/thinker/v1")),
         // Always asks for revisions.
@@ -877,4 +887,23 @@ async fn a_dead_primary_gets_one_transient_retry() {
         ],
         "one attempt plus exactly one transient retry"
     );
+}
+
+/// An approval whose last, unterminated frame reports the output limit is not
+/// trusted: the reviewer may have been cut off before it finished.
+#[tokio::test]
+async fn a_length_stopped_approval_in_the_last_frame_is_not_trusted() {
+    let fleet = MockFleet::start().await;
+    let (result, _sessions) = run_review(
+        &fleet.url,
+        "cloud/cutoff/model-c",
+        ReviewConfig {
+            max_iterations: 1,
+            ..config_with_chain(&[])
+        },
+        true,
+        None,
+    )
+    .await;
+    assert_ne!(result.status, ReviewStatus::Approved, "{:?}", result.feedback);
 }

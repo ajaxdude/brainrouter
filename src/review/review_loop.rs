@@ -755,6 +755,17 @@ async fn call_llm_for_review(
                             {
                                 collected.push_str(content);
                             }
+                            // An unterminated last frame can still be the one
+                            // that reports the length stop.
+                            if let Some(reason) = parsed
+                                .get("choices")
+                                .and_then(|c| c.get(0))
+                                .and_then(|c| c.get("finish_reason"))
+                                .and_then(|r| r.as_str())
+                            {
+                                finish_reason.clear();
+                                finish_reason.push_str(reason);
+                            }
                         }
                     }
                 }
@@ -993,12 +1004,17 @@ fn parse_llm_response(text: &str) -> Result<LlmReviewResponse> {
     }
 
     // A complete verdict object followed by prose (which may itself contain
-    // braces): read the first whole object and ignore what follows.
+    // braces): read the first whole object and ignore what follows, unless
+    // what follows is another verdict that may contradict it.
     if let Some(start) = text.find('{') {
-        if let Some(Ok(parsed)) = serde_json::Deserializer::from_str(&text[start..])
-            .into_iter::<LlmReviewResponse>()
-            .next()
-        {
+        let rest = &text[start..];
+        let mut objects = serde_json::Deserializer::from_str(rest).into_iter::<LlmReviewResponse>();
+        if let Some(Ok(parsed)) = objects.next() {
+            if rest[objects.byte_offset()..].contains("\"status\"") {
+                anyhow::bail!(
+                    "Could not parse JSON from LLM response: it holds more than one verdict"
+                );
+            }
             return Ok(parsed);
         }
     }
@@ -1224,6 +1240,8 @@ mod tests {
         assert!(parse_llm_response(clean).is_ok());
         let trailing = r#"{"status": "approved", "feedback": "ok"} Checked config {default}."#;
         assert!(parse_llm_response(trailing).is_ok(), "prose after a whole verdict");
+        let two = r#"{"status": "approved", "feedback": "ok"} wait: {"status": "needs_revision", "feedback": "no"}"#;
+        assert!(parse_llm_response(two).is_err(), "a second verdict makes it ambiguous");
         let approved = parse_llm_response(clean).unwrap();
         assert!(reject_length_stopped_approval(approved, true).is_err());
         let revision = parse_llm_response(r#"{"status":"needs_revision","feedback":"x"}"#).unwrap();
