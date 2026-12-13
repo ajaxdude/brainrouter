@@ -455,6 +455,11 @@ fn request_is_destructive(method: &str, path: &str, _has_query: bool) -> bool {
         // appears in GETs unmasked).
         || (matches!(method, "POST" | "DELETE") && path.starts_with("/api/roles"))
         || (matches!(method, "POST" | "DELETE") && path.starts_with("/api/policy"))
+        || (matches!(method, "POST" | "DELETE") && path.starts_with("/api/role-cards"))
+        // Provider records are rewritten by PUT/DELETE as well as POST.
+        || (matches!(method, "POST" | "PUT" | "DELETE" | "PATCH") && path.starts_with("/api/providers"))
+        // The dashboard's HTML resolve route changes a verdict like the JSON API.
+        || (method == "POST" && path.starts_with("/review/session/"))
         || (matches!(method, "POST" | "DELETE") && path.starts_with("/api/credentials"))
         || (method == "POST" && path.starts_with("/api/decision/"))
         // v2 L4 swap supervisor mutations (spawn/stop/pin/import/add/rm).
@@ -6166,6 +6171,12 @@ mod tests {
         assert!(request_is_destructive("POST", "/api/roles/set", false));
         assert!(request_is_destructive("POST", "/api/roles/policy", false));
         assert!(request_is_destructive("POST", "/api/policy/set", false));
+        assert!(request_is_destructive("POST", "/api/role-cards/policy", false));
+        assert!(request_is_destructive("PUT", "/api/providers/deepinfra", false));
+        assert!(request_is_destructive("DELETE", "/api/providers/deepinfra", false));
+        assert!(request_is_destructive("POST", "/review/session/abc/resolve", false));
+        assert!(!request_is_destructive("GET", "/review/session/abc", false));
+        assert!(!request_is_destructive("GET", "/api/providers", false));
         assert!(request_is_destructive("DELETE", "/api/credentials/x", false));
         assert!(request_is_destructive("POST", "/api/credentials/add", false));
         assert!(request_is_destructive("POST", "/api/decision/test", false));

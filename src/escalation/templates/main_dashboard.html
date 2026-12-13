@@ -4148,12 +4148,18 @@ async function sendFeedback(sessionId) {
   const msg = prompt('Enter feedback for the review session:');
   if (!msg) return;
   try {
-    await fetch('/review/session/' + sessionId + '/resolve', {
+    const response = await fetch('/review/session/' + sessionId + '/resolve', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({ feedback: msg, action: 'feedback' }),
     });
-  } catch(e) {}
+    if (!response.ok) {
+      const body = await response.json().catch(() => ({}));
+      alert('Feedback was not saved: ' + (body.error || ('HTTP ' + response.status)));
+    }
+  } catch(e) {
+    alert('Feedback was not saved: ' + e);
+  }
   await refreshFast();
 }
 
