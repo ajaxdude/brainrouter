@@ -2467,6 +2467,8 @@ async fn handle_chat_completion(
         handle.set_catalog_id(catalog_id);
     }
     let (tx, rx) = tokio::sync::oneshot::channel();
+    let provenance = Arc::new(std::sync::OnceLock::<Provenance>::new());
+    let provenance_out = Arc::clone(&provenance);
     let routing_task = tokio::spawn(async move {
         let cancel_row = Arc::clone(&handle);
         let result = tokio::select! {
@@ -2479,6 +2481,7 @@ async fn handle_chat_completion(
             _ = handle.cancelled() => Err(anyhow::anyhow!("Request cancelled")),
         };
         let stream_result = result.map(|(resp, info)| {
+            let _ = provenance_out.set(Provenance::from_route(&info));
             if !info.model_key.is_empty() {
                 handle.set_model(info.model_key.clone());
             }
@@ -2503,12 +2506,15 @@ async fn handle_chat_completion(
                 stream
                     .map(|chunk| chunk.map(Frame::data).map_err(|e| e)),
             );
-            let response = Response::builder()
+            let mut builder = Response::builder()
                 .status(StatusCode::OK)
                 .header("content-type", "text/event-stream")
                 .header("cache-control", "no-cache")
-                .header("connection", "keep-alive")
-                .body(stream_body.boxed_unsync())?;
+                .header("connection", "keep-alive");
+            if let Some(provenance) = provenance.get() {
+                builder = provenance.apply(builder);
+            }
+            let response = builder.body(stream_body.boxed_unsync())?;
             return Ok(response);
         }
         Ok(Ok(Err(error))) => {
@@ -2571,6 +2577,42 @@ async fn handle_chat_completion(
         .header("connection", "keep-alive")
         .body(stream_body.boxed_unsync())?;
     Ok(response)
+}
+
+/// Which backend actually served a routed request, surfaced to callers as
+/// `x-brainrouter-*` response headers. Only the fast path can carry them: a
+/// deferred (model-loading) response has already committed its headers.
+struct Provenance {
+    provider: Option<String>,
+    model: String,
+    route: String,
+}
+
+impl Provenance {
+    fn from_route(info: &crate::router::RouteInfo) -> Self {
+        Self {
+            provider: info.provider.clone().or_else(|| info.effective_provider.clone()),
+            model: info.model_key.clone(),
+            route: info.display().replace('→', "->"),
+        }
+    }
+
+    fn apply(&self, mut builder: hyper::http::response::Builder) -> hyper::http::response::Builder {
+        let pairs = [
+            ("x-brainrouter-provider", self.provider.as_deref().unwrap_or("")),
+            ("x-brainrouter-model", self.model.as_str()),
+            ("x-brainrouter-route", self.route.as_str()),
+        ];
+        for (name, value) in pairs {
+            if value.is_empty() {
+                continue;
+            }
+            if let Ok(value) = hyper::header::HeaderValue::from_str(value) {
+                builder = builder.header(name, value);
+            }
+        }
+        builder
+    }
 }
 
 /// v2 L3: how long the proxy waits for the routing headline (connect /
