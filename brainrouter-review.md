@@ -130,6 +130,15 @@ Residual: if the same review page is open in two tabs and both continue, one tab
 
 The dashboard's 3-second full-history poll costs about 2 KB and 10 ms today, because sessions live in memory. It is left as a measured, deferred item.
 
+## Fourth batch (deployed 4:24 AM, master d9fd629, Sol-reviewed until clean)
+
+| Commit | Change | Evidence |
+|---|---|---|
+| `be89484` | Review evidence fails closed on git errors. A failed `git diff HEAD`, `base..HEAD`, `ls-files`, latest-commit diff or merge-base marks the diff incomplete instead of reading as a clean tree. So does an explicit `BRAINROUTER_REVIEW_BASE` that does not resolve. An unborn branch shows its staged and unstaged changes, a root commit is diffed against the empty tree, and a shallow boundary is flagged. | context tests 25/25, including an unborn repo, a broken git config, a root commit and a shallow clone; a live review on a scratch repo approved in 5 s, citing the file |
+| `d9fd629` | A native in-process route releases its Active-Consumer span when the client disconnects mid-prefill. Before, the span leaked and the engine stayed protected from eviction. | unit test drops a held span |
+
+Known flake: `l5_exclusive_cutover…` sometimes fails with "spawn failed: writing …conf" when two concurrent spawns write the same file. It passes on rerun and predates these batches.
+
 ### High (76)
 
 | # | Location | Finding | Fix | Status |
@@ -139,14 +148,14 @@ The dashboard's 3-second full-history poll costs about 2 KB and 10 ms today, bec
 | 3 | `src/review/review_loop.rs:635` | no absolute review deadline; idle watchdog reset by reasoning chunks -> 427 s reviews | one absolute deadline across attempts | fixed in b848438 (partly: runaway reasoning cut; no absolute deadline yet) |
 | 4 | `src/review/review_loop.rs:793 + router.rs:1797` | cloud ProviderError stringified -> 429/503/stalls bypass transient retry | keep typed cause | fixed in 8e80c72 |
 | 5 | `src/review/review_loop.rs:549` | cloud->local last-resort fallback skips local admission/budget, sends cloud-sized prompt+64K to resident engine | admit actual local target, rebuild prompt | open |
-| 6 | `src/router.rs:1559` | cancelled prefill leaks Active-Consumer-Set entry (guard installed after headers) | acquire drop guard before await | open |
+| 6 | `src/router.rs:1559` | cancelled prefill leaks Active-Consumer-Set entry (guard installed after headers) | acquire drop guard before await | fixed in d9fd629 |
 | 7 | `src/router.rs:2088/2162` | LAN allowlist checks preview decision, dispatch re-classifies -> unexposed model reachable | authorize final model before each dispatch | open |
 | 8 | `src/router.rs:1757` | unbounded response.text().await on error bodies blocks failover if body stalls | bounded read with timeout | fixed in 8947ebe |
 | 9 | `src/server.rs:605/2440/2593` | chat + messages collect unbounded request bodies | byte limit during collection, 413 | open |
 | 10 | `src/server.rs:2565/2652` | keepalives inserted between raw upstream chunks can land mid-SSE-event and corrupt JSON | insert only at event boundaries | fixed in e3241c6 (heartbeat path) |
 | 11 | `src/server.rs:3847` | native registration builds entry with ${ls}/${common} macros the importer cannot resolve -> model can't start, returns reloaded:true | concrete exe | open |
 | 12 | `src/context.rs:73` | review scope = repo-wide git diff HEAD + all untracked files; no patch/revision selector -> unrelated work reviewed | accept explicit patch/range/staged | open |
-| 13 | `src/context.rs:235` | git diff/ls-files failures become empty output == "complete" evidence | fail closed | open |
+| 13 | `src/context.rs:235` | git diff/ls-files failures become empty output == "complete" evidence | fail closed | fixed in be89484 |
 | 14 | `src/admission.rs:223` | cloud->local fallback bypasses local admission permits/memory budget | admit actual target | open |
 | 15 | `src/roles.rs:440` | project-only local-only policy ignored without project assignment -> auto prompt can go to cloud | include policies in scope hint | open |
 | 16 | `src/stream.rs:276` | keepalive injected mid-SSE-frame | boundary-aware | fixed in e3241c6 |
