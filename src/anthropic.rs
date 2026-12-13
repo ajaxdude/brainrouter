@@ -103,6 +103,7 @@ pub fn anthropic_to_openai(req: AnthropicMessagesRequest) -> ChatCompletionReque
             name: None,
             tool_calls: None,
             tool_call_id: None,
+            extra: Default::default(),
         });
     }
 
@@ -166,6 +167,7 @@ fn anthropic_message_to_openai(msg: AnthropicMessage) -> Vec<ChatMessage> {
             name: None,
             tool_calls: None,
             tool_call_id: None,
+            extra: Default::default(),
         }];
     };
 
@@ -208,6 +210,7 @@ fn anthropic_message_to_openai(msg: AnthropicMessage) -> Vec<ChatMessage> {
             name: None,
             tool_calls: (!tool_calls.is_empty()).then_some(tool_calls),
             tool_call_id: None,
+            extra: Default::default(),
         }];
     }
 
@@ -240,6 +243,7 @@ fn anthropic_message_to_openai(msg: AnthropicMessage) -> Vec<ChatMessage> {
                         name: None,
                         tool_calls: None,
                         tool_call_id: Some(tool_call_id.to_string()),
+                        extra: Default::default(),
                     });
                 }
                 Some(other) => warn!(block_type = other, "Dropping unsupported Anthropic user block"),
@@ -253,6 +257,7 @@ fn anthropic_message_to_openai(msg: AnthropicMessage) -> Vec<ChatMessage> {
                 name: None,
                 tool_calls: None,
                 tool_call_id: None,
+                extra: Default::default(),
             });
         }
         return messages;
@@ -264,6 +269,7 @@ fn anthropic_message_to_openai(msg: AnthropicMessage) -> Vec<ChatMessage> {
         name: None,
         tool_calls: None,
         tool_call_id: None,
+        extra: Default::default(),
     }]
 }
 

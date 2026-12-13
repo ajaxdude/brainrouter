@@ -446,6 +446,7 @@ mod tests {
                 name: None,
                 tool_calls: None,
                 tool_call_id: None,
+                extra: Default::default(),
             }],
             stream: Some(true),
             temperature: None,

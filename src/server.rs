@@ -1616,6 +1616,7 @@ async fn handle_request_inner(
                     name: None,
                     tool_calls: None,
                     tool_call_id: None,
+                    extra: Default::default(),
                 }],
                 stream: Some(false),
                 temperature: None,
@@ -1651,6 +1652,7 @@ async fn handle_request_inner(
                     name: None,
                     tool_calls: None,
                     tool_call_id: None,
+                    extra: Default::default(),
                 }],
                 stream: None,
                 temperature: None,
@@ -2427,6 +2429,7 @@ fn maybe_inject_pr_guidelines(request: &mut ChatCompletionRequest, enabled: bool
             name: None,
             tool_calls: None,
             tool_call_id: None,
+            extra: Default::default(),
         },
     );
 }

@@ -804,6 +804,7 @@ impl BenchmarkLab {
                     name: None,
                     tool_calls: None,
                     tool_call_id: None,
+                    extra: Default::default(),
                 },
                 ChatMessage {
                     role: "user".into(),
@@ -811,6 +812,7 @@ impl BenchmarkLab {
                     name: None,
                     tool_calls: None,
                     tool_call_id: None,
+                    extra: Default::default(),
                 },
             ],
             stream: Some(true),

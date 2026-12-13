@@ -2061,6 +2061,7 @@ impl Router {
                     name: None,
                     tool_calls: None,
                     tool_call_id: None,
+                    extra: Default::default(),
                 }],
                 stream: Some(true),
                 temperature: None,
@@ -2524,6 +2525,7 @@ fn merge_system_messages(messages: Vec<ChatMessage>) -> Vec<ChatMessage> {
         name: None,
         tool_calls: None,
         tool_call_id: None,
+        extra: Default::default(),
     }]
 }
 
@@ -2534,6 +2536,10 @@ fn sanitize_assistant_messages(messages: &mut [ChatMessage]) {
     for msg in messages.iter_mut() {
         if msg.role == "assistant" && msg.content.is_none() {
             msg.content = Some(serde_json::Value::String(String::new()));
+        }
+        // llama-server reads reasoning_content as a string and rejects null.
+        if msg.extra.get("reasoning_content").is_some_and(|v| !v.is_string()) {
+            msg.extra.remove("reasoning_content");
         }
     }
 }
@@ -3286,6 +3292,24 @@ mod tests {
         }
     }
 
+    #[test]
+    fn llama_sanitizer_drops_null_reasoning_content_and_keeps_strings() {
+        let mut request: ChatCompletionRequest = serde_json::from_value(serde_json::json!({
+            "model": "local",
+            "messages": [
+                {"role": "assistant", "content": null, "reasoning_content": null,
+                 "tool_calls": [{"id": "c1", "type": "function", "function": {"name": "ls", "arguments": "{}"}}]},
+                {"role": "tool", "tool_call_id": "c1", "content": "a.rs"},
+                {"role": "assistant", "content": "done", "reasoning_content": "checked a.rs"}
+            ]
+        }))
+        .unwrap();
+        sanitize_for_llama_family(&mut request);
+        let wire = serde_json::to_value(&request).unwrap();
+        assert!(wire["messages"][0].get("reasoning_content").is_none());
+        assert_eq!(wire["messages"][2]["reasoning_content"], "checked a.rs");
+    }
+
     #[tokio::test]
     async fn breaker_counts_streams_that_die_after_a_200() {
         use futures_util::StreamExt;
@@ -3344,6 +3368,7 @@ mod tests {
             name: None,
             tool_calls: None,
             tool_call_id: None,
+            extra: Default::default(),
         }
     }
 
@@ -3354,6 +3379,7 @@ mod tests {
             name: None,
             tool_calls: None,
             tool_call_id: None,
+            extra: Default::default(),
         }
     }
 
@@ -3474,6 +3500,7 @@ mod tests {
             name: None,
             tool_calls: None,
             tool_call_id: None,
+            extra: Default::default(),
         }
     }
 
@@ -3520,6 +3547,7 @@ mod tests {
             name: None,
             tool_calls: None,
             tool_call_id: None,
+            extra: Default::default(),
         });
         let result = merge_system_messages(msgs);
         assert_eq!(result.len(), 1);
@@ -3539,6 +3567,7 @@ mod tests {
                 name: None,
                 tool_calls: None,
                 tool_call_id: None,
+                extra: Default::default(),
             },
             sys("More"),
         ];
@@ -3558,6 +3587,7 @@ mod tests {
                 name: None,
                 tool_calls: Some(vec![serde_json::json!({"id": "1", "function": {"name": "read"}})]),
                 tool_call_id: None,
+                extra: Default::default(),
             },
             ChatMessage {
                 role: "assistant".to_string(),
@@ -3565,6 +3595,7 @@ mod tests {
                 name: None,
                 tool_calls: None,
                 tool_call_id: None,
+                extra: Default::default(),
             },
         ];
         sanitize_assistant_messages(&mut msgs);

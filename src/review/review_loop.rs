@@ -455,6 +455,7 @@ async fn review_attempt(
                 name: None,
                 tool_calls: None,
                 tool_call_id: None,
+                extra: Default::default(),
             },
             ChatMessage {
                 role: "user".to_string(),
@@ -462,6 +463,7 @@ async fn review_attempt(
                 name: None,
                 tool_calls: None,
                 tool_call_id: None,
+                extra: Default::default(),
             },
         ],
         stream: Some(true),

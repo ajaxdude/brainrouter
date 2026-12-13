@@ -673,6 +673,7 @@ fn synthetic_request(features: &RequestFeatures) -> ChatCompletionRequest {
                     name: None,
                     tool_calls: None,
                     tool_call_id: None,
+                    extra: Default::default(),
                 }]
             })
             .unwrap_or_default(),

@@ -91,6 +91,7 @@ pub fn rewrite_for_local(messages: Vec<ChatMessage>, custom_prompt: Option<&str>
                 name: None,
                 tool_calls: None,
                 tool_call_id: None,
+                extra: Default::default(),
             });
             injected = true;
         } else {
@@ -107,6 +108,7 @@ pub fn rewrite_for_local(messages: Vec<ChatMessage>, custom_prompt: Option<&str>
             name: None,
             tool_calls: None,
             tool_call_id: None,
+            extra: Default::default(),
         });
     }
 
@@ -126,6 +128,7 @@ pub fn rewrite_for_local(messages: Vec<ChatMessage>, custom_prompt: Option<&str>
                     name: None,
                     tool_calls: None,
                     tool_call_id: None,
+                    extra: Default::default(),
                 },
             );
         }
@@ -187,6 +190,7 @@ mod tests {
             name: None,
             tool_calls: None,
             tool_call_id: None,
+            extra: Default::default(),
         }
     }
 
