@@ -334,7 +334,7 @@ async fn handle_api_resolve(
 
     match review_service.resolve_session(&body.session_id, body.feedback) {
         Ok(()) => json_ok(&serde_json::json!({ "success": true })),
-        Err(e) => json_error(StatusCode::NOT_FOUND, &e.to_string()),
+        Err(e) => resolve_error(&e),
     }
 }
 
@@ -365,7 +365,7 @@ async fn handle_resolve(
 
     match review_service.resolve_session(&session_id, body.feedback.trim().to_string()) {
         Ok(()) => json_ok(&serde_json::json!({ "success": true, "session_id": session_id })),
-        Err(e) => json_error(StatusCode::NOT_FOUND, &e.to_string()),
+        Err(e) => resolve_error(&e),
     }
 }
 
@@ -441,7 +441,7 @@ async fn handle_lgtm(
 
     match review_service.resolve_session(&body.session_id, "lgtm".to_string()) {
         Ok(()) => json_ok(&serde_json::json!({ "success": true, "sessionId": body.session_id })),
-        Err(e) => json_error(StatusCode::NOT_FOUND, &e.to_string()),
+        Err(e) => resolve_error(&e),
     }
 }
 
@@ -766,4 +766,13 @@ impl From<&Session> for SessionDetail {
             cwd: s.cwd.clone(),
         }
     }
+}
+
+fn resolve_error(e: &anyhow::Error) -> Response<UnsyncBoxBody<Bytes, anyhow::Error>> {
+    let status = if e.downcast_ref::<crate::review::ReviewBusy>().is_some() {
+        StatusCode::CONFLICT
+    } else {
+        StatusCode::NOT_FOUND
+    };
+    json_error(status, &e.to_string())
 }

@@ -132,6 +132,9 @@ impl MockFleet {
                                         } else {
                                             (200, runaway_thinking_sse(&body["model"]))
                                         }
+                                    } else if path.contains("/slow") {
+                                        tokio::time::sleep(std::time::Duration::from_millis(500)).await;
+                                        (200, approved_sse(&body["model"]))
                                     } else if path.contains("/revise") {
                                         (200, verdict_sse(&body["model"], "needs_revision", "add a test"))
                                     } else {
@@ -206,6 +209,8 @@ fn fleet(url: &str) -> Arc<ProviderStore> {
         record("thinker", format!("{url}/thinker/v1")),
         // Always asks for revisions.
         record("revise", format!("{url}/revise/v1")),
+        // Approves after half a second, so a run can be caught in flight.
+        record("slow", format!("{url}/slow/v1")),
         // P5 Part C chain members: a LIVE peer (serves the fleet) and a peer
         // on a dead port (the listener was closed — connect-refused).
         record_with("peerup", format!("{url}/syn/v1"), true),
@@ -1011,4 +1016,59 @@ async fn the_local_leg_needs_local_admission() {
     assert_eq!(local_dials(&fleet), 0, "an over-budget local leg is skipped");
     let feedback = sessions.get_session(&result.session_id).unwrap().llm_feedback.unwrap_or_default();
     assert!(feedback.contains("skipped unhealthy: local"), "the skip is named: {feedback}");
+}
+
+/// A human resolve that lands while the LLM run is in flight is refused
+/// (the run's verdict would otherwise overwrite it), and the run's verdict
+/// stands.
+#[tokio::test]
+async fn a_human_resolve_during_a_running_review_is_refused() {
+    isolate_user_state();
+    let mock = MockFleet::start().await;
+    let (_dir, cwd) = Dir::new();
+    let cards = Arc::new(RoleCardStore::memory(Default::default()));
+    cards
+        .set_assignment(GLOBAL_SCOPE, Role::Review, "cloud/slow/model-s")
+        .unwrap();
+    let sessions = Arc::new(SessionManager::new());
+    let router = router_with(&mock.url, cards.clone(), Arc::new(HealthTracker::new()));
+    let service = Arc::new(ReviewService::new(
+        router,
+        sessions.clone(),
+        cards,
+        config_with_chain(&[]),
+        Default::default(),
+        fleet(&mock.url),
+        "default-local".to_string(),
+    ));
+    let svc = Arc::clone(&service);
+    let cwd = cwd.to_str().unwrap().to_string();
+    let run = tokio::spawn(async move {
+        svc.start_review("fb-test".into(), "race".into(), None, vec![], cwd)
+            .await
+    });
+    let mut session_id = None;
+    for _ in 0..5000 {
+        if let Some(s) = sessions.list_sessions().into_iter().find(|s| s.task_id == "fb-test") {
+            session_id = Some(s.id);
+            break;
+        }
+        assert!(!run.is_finished(), "the review ended before its session appeared");
+        tokio::time::sleep(std::time::Duration::from_millis(2)).await;
+    }
+    let session_id = session_id.expect("the review session never appeared");
+    let error = service
+        .resolve_session(&session_id, "needs work".into())
+        .expect_err("a resolve during the run must be refused");
+    assert!(error.downcast_ref::<brainrouter::review::ReviewBusy>().is_some(), "{error}");
+    let result = tokio::time::timeout(std::time::Duration::from_secs(30), run)
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap();
+    assert_eq!(result.status, ReviewStatus::Approved);
+    assert_eq!(sessions.get_session(&session_id).unwrap().status, ReviewStatus::Approved);
+    // Once the run is over, the human may resolve.
+    service.resolve_session(&session_id, "needs work".into()).unwrap();
+    assert_eq!(sessions.get_session(&session_id).unwrap().status, ReviewStatus::NeedsRevision);
 }

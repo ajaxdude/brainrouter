@@ -214,6 +214,29 @@ impl SessionManager {
         session
     }
 
+    /// Create a session that `claim` has reserved before it becomes
+    /// visible, so nothing can act on the session ahead of its owner.
+    /// Nothing is published if `claim` fails.
+    pub fn create_claimed_session<G>(
+        &self,
+        task_id: String,
+        summary: String,
+        details: Option<String>,
+        conversation_history: Vec<String>,
+        cwd: String,
+        review_config: Option<crate::config::ReviewConfig>,
+        review_selector: &str,
+        claim: impl FnOnce(&str) -> anyhow::Result<G>,
+    ) -> anyhow::Result<(Session, G)> {
+        let mut session = Session::new(task_id, summary, details, conversation_history, cwd);
+        session.review_config = review_config;
+        session.review_selector = Some(review_selector.to_string());
+        let guard = claim(&session.id)?;
+        let mut map = self.sessions.lock().unwrap();
+        map.insert(session.id.clone(), session.clone());
+        Ok((session, guard))
+    }
+
     /// Retrieve a session by ID.
     /// v2 L3: store the review-card snapshot (selector) taken at start.
     pub fn set_review_selector(&self, id: &str, selector: &str) {

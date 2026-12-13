@@ -37,6 +37,19 @@ pub struct RequestReviewResult {
     pub reviewer_type: ReviewerType,
 }
 
+/// A review run is in flight for this session, so it cannot be resolved or
+/// restarted until the run finishes.
+#[derive(Debug)]
+pub struct ReviewBusy(pub String);
+
+impl std::fmt::Display for ReviewBusy {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "Review session {} is already running", self.0)
+    }
+}
+
+impl std::error::Error for ReviewBusy {}
+
 /// Orchestrates review sessions. Shared via Arc in AppState.
 pub struct ReviewService {
     router: Arc<Router>,
@@ -112,7 +125,7 @@ impl ReviewService {
     fn begin_review(&self, session_id: &str) -> Result<ActiveReviewGuard> {
         let mut active = self.active_reviews.lock().unwrap();
         if !active.insert(session_id.to_string()) {
-            anyhow::bail!("Review session {session_id} is already running");
+            return Err(ReviewBusy(session_id.to_string()).into());
         }
         Ok(ActiveReviewGuard {
             session_id: session_id.to_string(),
@@ -137,17 +150,19 @@ impl ReviewService {
         // the session never re-resolves (continuations reuse the snapshot).
         let config_snapshot = self.get_config();
         let reviewer_selector = self.reviewer_selector(&cwd);
-        let session = self.sessions.create_session_with_config(
+        // The run claims its slot before the session is visible, so a human
+        // resolve cannot land ahead of the run and be overwritten by it.
+        let (session, active_review) = self.sessions.create_claimed_session(
             task_id.clone(),
             summary.clone(),
             details.clone(),
             conversation_history,
             cwd.clone(), // clone needed: cwd is moved into Session, but also needed for run_loop below
             Some(config_snapshot.clone()),
-        );
-        self.sessions.set_review_selector(&session.id, &reviewer_selector);
+            &reviewer_selector,
+            |id| self.begin_review(id),
+        )?;
         info!(session_id = %session.id, task_id = %task_id, "Created review session");
-        let active_review = self.begin_review(&session.id)?;
 
         // Register a notifier *before* the loop so we never miss a notification
         // that arrives between the loop returning Escalated and our first wait.
@@ -290,12 +305,13 @@ impl ReviewService {
 
     /// Resolve a session with human feedback (from the escalation UI).
     pub fn resolve_session(&self, session_id: &str, feedback: String) -> Result<()> {
-
-
         let _session = self
             .sessions
             .get_session(session_id)
             .ok_or_else(|| anyhow::anyhow!("Session not found: {}", session_id))?;
+        // A running LLM loop would overwrite the human verdict when it
+        // finishes; hold the slot so neither can race the other.
+        let _active_review = self.begin_review(session_id)?;
 
         // Determine approval status from feedback text
         let is_approval = {
@@ -494,20 +510,22 @@ impl ReviewService {
         // v2 L3: snapshot the review card (assignment + extras) at start.
         let config_snapshot = self.get_config();
         let reviewer_selector = self.reviewer_selector(&cwd);
-        let session = self.sessions.create_session_with_config(
-            task_id.clone(),
-            summary.clone(),
-            details.clone(),
-            conversation_history,
-            cwd.clone(),
-            Some(config_snapshot.clone()),
-        );
-        self.sessions.set_review_selector(&session.id, &reviewer_selector);
+        // Claimed before it is visible, as in start_review.
+        let (session, active_review) = self
+            .sessions
+            .create_claimed_session(
+                task_id.clone(),
+                summary.clone(),
+                details.clone(),
+                conversation_history,
+                cwd.clone(),
+                Some(config_snapshot.clone()),
+                &reviewer_selector,
+                |id| self.begin_review(id),
+            )
+            .expect("a fresh session id cannot already be active");
         let session_id = session.id.clone();
         info!(session_id = %session_id, task_id = %task_id, "Created review session (async mode)");
-        let active_review = self
-            .begin_review(&session_id)
-            .expect("new review session cannot already be active");
 
         // Spawn the review loop directly on the already-created session.
         // We do NOT call start_review() here — that would create a second session.
