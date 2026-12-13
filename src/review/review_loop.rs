@@ -294,7 +294,7 @@ pub async fn run_loop(
                 );
                 break;
             }
-            Ok((raw_text, route_info, served_selector)) => {
+            Ok((raw_text, route_info, served_selector, length_stop)) => {
                 let mut review_model = format!(
                     "requested {}; actual {}",
                     served_selector,
@@ -305,7 +305,9 @@ pub async fn run_loop(
                 }
 
                 // Parse the JSON response from the LLM
-                match parse_llm_response(&raw_text) {
+                match parse_llm_response(&raw_text)
+                    .and_then(|parsed| reject_length_stopped_approval(parsed, length_stop))
+                {
                     Ok(parsed) => {
                         status = map_status(&parsed.status);
                         feedback = parsed.feedback.clone();
@@ -512,7 +514,7 @@ async fn call_llm_for_review(
     allow_local_fallback: bool,
     direct_answer: bool,
     cut_runaway_reasoning: bool,
-) -> Result<(String, crate::router::RouteInfo, String)> {
+) -> Result<(String, crate::router::RouteInfo, String, bool)> {
     // Primary attempt, then one bounded chain walk: one attempt per chain
     // member, in order. `outcome` carries the current attempt; on a skipped
     // member it is put back untouched so the same failure walks to the next.
@@ -783,7 +785,8 @@ async fn call_llm_for_review(
                     said,
                 }));
             }
-            Ok((collected, route_info, served_selector))
+            // `true` when the output limit stopped the answer.
+            Ok((collected, route_info, served_selector, finish_reason == "length"))
         }
     }
 }
@@ -978,6 +981,17 @@ fn parse_llm_response(text: &str) -> Result<LlmReviewResponse> {
         return Ok(parsed);
     }
 
+    // A complete verdict object followed by prose (which may itself contain
+    // braces): read the first whole object and ignore what follows.
+    if let Some(start) = text.find('{') {
+        if let Some(Ok(parsed)) = serde_json::Deserializer::from_str(&text[start..])
+            .into_iter::<LlmReviewResponse>()
+            .next()
+        {
+            return Ok(parsed);
+        }
+    }
+
     // Second try: the JSON was likely truncated by the token limit.
     // Common truncation: the "feedback" string is cut mid-sentence.
     // Attempt repair by closing any open string and braces.
@@ -986,7 +1000,7 @@ fn parse_llm_response(text: &str) -> Result<LlmReviewResponse> {
         tracing::warn!(
             "Parsed review response after repairing truncated JSON (token limit likely hit)"
         );
-        return Ok(parsed);
+        return reject_damaged_approval(parsed);
     }
 
     // Third try: extract status and feedback fields manually with string search.
@@ -994,7 +1008,7 @@ fn parse_llm_response(text: &str) -> Result<LlmReviewResponse> {
     // the key fields are present.
     if let Some(resp) = extract_fields_manually(json_str) {
         tracing::warn!("Extracted review fields via manual parsing (JSON was malformed)");
-        return Ok(resp);
+        return reject_damaged_approval(resp);
     }
 
     let preview: String = text.chars().take(500).collect();
@@ -1002,6 +1016,34 @@ fn parse_llm_response(text: &str) -> Result<LlmReviewResponse> {
         "Could not parse JSON from LLM response: truncated or malformed. First 500 chars: {}",
         preview
     ))
+}
+
+/// A verdict recovered from cut-off or malformed JSON may approve on feedback
+/// that never finished; an approval claims the whole review was written, so
+/// only a cleanly parsed one counts. A damaged `needs_revision` still names
+/// a defect and stays actionable. The parse error sends the loop to retry.
+fn reject_damaged_approval(parsed: LlmReviewResponse) -> Result<LlmReviewResponse> {
+    if map_status(&parsed.status) == ReviewStatus::Approved {
+        anyhow::bail!(
+            "Could not parse JSON from LLM response: an approval arrived truncated or malformed, so it is not trusted"
+        );
+    }
+    Ok(parsed)
+}
+
+/// The output limit stopped the response: even a well-formed approval may
+/// have been cut before the reviewer finished, so it is retried like a parse
+/// failure. A `needs_revision` still names a real defect.
+fn reject_length_stopped_approval(
+    parsed: LlmReviewResponse,
+    length_stop: bool,
+) -> Result<LlmReviewResponse> {
+    if length_stop && map_status(&parsed.status) == ReviewStatus::Approved {
+        anyhow::bail!(
+            "Could not parse JSON from LLM response: the approval was stopped by the output limit (finish_reason=length), so it is not trusted"
+        );
+    }
+    Ok(parsed)
 }
 
 /// Attempt to repair truncated JSON by closing open strings and braces.
@@ -1156,6 +1198,25 @@ mod tests {
         let text = format!("{}é malformed", "x".repeat(499));
         let error = parse_llm_response(&text).unwrap_err();
         assert!(error.to_string().contains("Could not parse JSON"));
+    }
+
+    #[test]
+    fn a_truncated_approval_is_not_trusted() {
+        let cut = r#"{"status": "approved", "feedback": "Checked the retry path and"#;
+        assert!(parse_llm_response(cut).is_err(), "repaired approval");
+        let mangled = r#"{"status": "approved" "feedback": "ok"#;
+        assert!(parse_llm_response(mangled).is_err(), "manually extracted approval");
+        let revision = r#"{"status": "needs_revision", "feedback": "The retry path drops"#;
+        let parsed = parse_llm_response(revision).unwrap();
+        assert_eq!(map_status(&parsed.status), ReviewStatus::NeedsRevision);
+        let clean = r#"{"status": "approved", "feedback": "All checks hold."}"#;
+        assert!(parse_llm_response(clean).is_ok());
+        let trailing = r#"{"status": "approved", "feedback": "ok"} Checked config {default}."#;
+        assert!(parse_llm_response(trailing).is_ok(), "prose after a whole verdict");
+        let approved = parse_llm_response(clean).unwrap();
+        assert!(reject_length_stopped_approval(approved, true).is_err());
+        let revision = parse_llm_response(r#"{"status":"needs_revision","feedback":"x"}"#).unwrap();
+        assert!(reject_length_stopped_approval(revision, true).is_ok());
     }
 
     #[test]
