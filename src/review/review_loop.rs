@@ -326,6 +326,11 @@ pub async fn run_loop(
                             iteration_count, status, feedback
                         ));
 
+                        if status == ReviewStatus::NeedsRevision {
+                            // Count the round before publishing the verdict:
+                            // MCP returns as soon as it reads a terminal status.
+                            sessions.increment_iteration(session_id);
+                        }
                         sessions.update_session(
                             session_id,
                             SessionUpdate {
@@ -338,12 +343,13 @@ pub async fn run_loop(
                             },
                         );
 
-                        if matches!(status, ReviewStatus::Approved | ReviewStatus::Escalated) {
-                            break;
-                        }
-
-                        // needs_revision — increment and continue
-                        sessions.increment_iteration(session_id);
+                        // Every verdict ends the run. needs_revision goes back to
+                        // the author, who fixes and re-calls (README caller
+                        // contract): MCP already returns on it, so re-reviewing
+                        // here only repeats the verdict on an unchanged tree,
+                        // races the author's edits, and holds the session's
+                        // active-review guard against the re-call.
+                        break;
                     }
                     Err(e) => {
                         warn!(session_id, error = %e, raw = %raw_text, "Failed to parse LLM review response");
@@ -378,7 +384,10 @@ pub async fn run_loop(
     }
 
     // All iterations exhausted without approval — escalate
-    if !matches!(status, ReviewStatus::Approved | ReviewStatus::Escalated) {
+    if !matches!(
+        status,
+        ReviewStatus::Approved | ReviewStatus::Escalated | ReviewStatus::NeedsRevision
+    ) {
         status = ReviewStatus::Escalated;
         escalation_reason = Some(EscalationReason::MaxIterations);
         feedback = format!(

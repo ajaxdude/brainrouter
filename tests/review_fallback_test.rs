@@ -42,6 +42,15 @@ fn approved_sse(model: &Value) -> String {
     format!("data: {chunk}\n\ndata: [DONE]\n\n")
 }
 
+fn verdict_sse(model: &Value, status: &str, feedback: &str) -> String {
+    let verdict = json!({"status": status, "feedback": feedback}).to_string();
+    let chunk = json!({
+        "id":"fb","model":model,
+        "choices":[{"index":0,"delta":{"content":verdict},"finish_reason":"stop"}]
+    });
+    format!("data: {chunk}\n\ndata: [DONE]\n\n")
+}
+
 /// Synthetic provider fleet: any path containing `/down` fails with 503;
 /// everything else returns the approved-review SSE.
 struct MockFleet {
@@ -83,6 +92,8 @@ impl MockFleet {
                                             429,
                                             r#"{"error":{"message":"You've exceeded your subscription rate limits. Upgrade, or try again later."}}"#.to_string(),
                                         )
+                                    } else if path.contains("/revise") {
+                                        (200, verdict_sse(&body["model"], "needs_revision", "add a test"))
                                     } else {
                                         (200, approved_sse(&body["model"]))
                                     };
@@ -147,6 +158,8 @@ fn fleet(url: &str) -> Arc<ProviderStore> {
         // A provider that answers every dial with 429 (rate limit), for the
         // chain-walk coverage below.
         record("limited", format!("{url}/limited/v1")),
+        // Always asks for revisions.
+        record("revise", format!("{url}/revise/v1")),
         // P5 Part C chain members: a LIVE peer (serves the fleet) and a peer
         // on a dead port (the listener was closed — connect-refused).
         record_with("peerup", format!("{url}/syn/v1"), true),
@@ -214,6 +227,11 @@ impl Dir {
     fn new() -> (Self, std::path::PathBuf) {
         let path = std::env::temp_dir().join(format!("br-fb-{}", uuid::Uuid::new_v4()));
         fs::create_dir(&path).unwrap();
+        // A repository with nothing to review: outside git the gatherer marks
+        // the evidence incomplete, which turns every approval into a parked
+        // escalation and hangs the approval-path tests.
+        let git = std::process::Command::new("git").arg("init").arg("-q").arg(&path).status();
+        assert!(git.map(|s| s.success()).unwrap_or(false), "git init");
         (Self(path.clone()), path)
     }
 }
@@ -668,3 +686,24 @@ fn chain_parses_from_yaml_and_the_old_key_is_migration_owned() {
     let _ = ModelChoice::from_selector("cloud/x").unwrap(); // selector path sanity
 }
 
+
+/// A `needs_revision` verdict goes back to the caller after one dial:
+/// re-reviewing the unchanged diff only repeats the verdict until
+/// `max_iterations` escalates it and parks the caller on a human.
+#[tokio::test]
+async fn needs_revision_returns_to_the_caller_after_one_dial() {
+    let fleet = MockFleet::start().await;
+    let (result, sessions) = run_review(
+        &fleet.url,
+        "cloud/revise/model-r",
+        config_with_chain(&[]),
+        false,
+        None,
+    )
+    .await;
+    assert_eq!(result.status, ReviewStatus::NeedsRevision, "{:?}", result.feedback);
+    assert_eq!(fleet.calls().len(), 1, "one dial, not max_iterations re-reviews");
+    let session = sessions.get_session(&result.session_id).unwrap();
+    assert_eq!(session.status, ReviewStatus::NeedsRevision);
+    assert!(session.escalation_reason.is_none());
+}

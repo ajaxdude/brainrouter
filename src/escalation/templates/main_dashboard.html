@@ -848,6 +848,7 @@ const STATUS_MAP = {
   routing:    { c: '#3ec5ff', l: 'Routing',    pulse: false },
   generating: { c: '#22d39a', l: 'Generating', pulse: true  },
   reviewing:  { c: '#f5b14a', l: 'Reviewing',  pulse: true  },
+  revision:   { c: '#f5b14a', l: 'Revision requested', pulse: false },
   reasoning:  { c: '#9d7bff', l: 'Reasoning',  pulse: true  },
   approved:   { c: '#22d39a', l: 'Done for now', pulse: false },
   escalated:  { c: '#ff6b6b', l: 'Escalated',  pulse: false },
@@ -964,7 +965,7 @@ function deriveStatus(e, sess, inf) {
   if (sess) {
     const ss = sess.status;
     if (ss === 'escalated') return 'escalated';
-    if (ss === 'needs_revision') return 'reviewing';
+    if (ss === 'needs_revision') return 'revision';
     if (ss === 'approved') return 'approved';
     // pending = review in flight (or never requested): not "approved" yet.
     if (ss === 'pending') return 'reasoning';
@@ -1230,7 +1231,7 @@ function reviewHtml(sess) {
   return `<div style="border-top:1px solid var(--border);background:var(--bg2);padding:12px 16px 14px">
     <div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap">
       <span style="font-size:10px;letter-spacing:1px;color:${accentColor};font-family:'JetBrains Mono',monospace;font-weight:600">REVIEW</span>
-      ${statusPill(isApproved ? 'approved' : st === 'needs_revision' ? 'reviewing' : st)}
+      ${statusPill(isApproved ? 'approved' : st === 'needs_revision' ? 'revision' : st)}
       <span class="br-metric">${escHtml(rawModel || 'model pending')}</span>
       <span class="br-metric">${passes} pass${passes === 1 ? '' : 'es'}</span>
       ${sess.reviewer_type ? `<span class="br-metric">${escHtml(sess.reviewer_type)} reviewer</span>` : ''}
