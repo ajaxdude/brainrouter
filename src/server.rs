@@ -2472,6 +2472,8 @@ async fn handle_chat_completion(
         let result = tokio::select! {
             // v2 L4: the in-flight row travels into `ensure_with_cancel`, so
             // a routed queue/load wait aborts when the row is cancelled.
+    let provenance = Arc::new(std::sync::OnceLock::<Provenance>::new());
+    let provenance_out = Arc::clone(&provenance);
             result = crate::router::with_request_cancel(
                 Some(cancel_row),
                 state.router.route_tagged_role(request, session_id, cwd, user_agent, &role),
@@ -2484,6 +2486,7 @@ async fn handle_chat_completion(
             }
             match resp {
                 ProviderResponse::Stream(s) => Box::pin(SniffStream::new(s, Arc::clone(&handle)))
+            let _ = provenance_out.set(Provenance::from_route(&info));
                     as crate::provider::SseStream,
             }
         });
@@ -2503,12 +2506,15 @@ async fn handle_chat_completion(
                 stream
                     .map(|chunk| chunk.map(Frame::data).map_err(|e| e)),
             );
-            let response = Response::builder()
+            let mut builder = Response::builder()
                 .status(StatusCode::OK)
                 .header("content-type", "text/event-stream")
                 .header("cache-control", "no-cache")
-                .header("connection", "keep-alive")
-                .body(stream_body.boxed_unsync())?;
+                .header("connection", "keep-alive");
+            if let Some(provenance) = provenance.get() {
+                builder = provenance.apply(builder);
+            }
+            let response = builder.body(stream_body.boxed_unsync())?;
             return Ok(response);
         }
         Ok(Ok(Err(error))) => {
@@ -2578,6 +2584,42 @@ async fn handle_chat_completion(
 const L3_FAST_FAIL_WINDOW: std::time::Duration = std::time::Duration::from_secs(15);
 
 /// Handle POST /v1/messages (Anthropic Messages API)
+/// Which backend actually served a routed request, surfaced to callers as
+/// `x-brainrouter-*` response headers. Only the fast path can carry them: a
+/// deferred (model-loading) response has already committed its headers.
+struct Provenance {
+    provider: Option<String>,
+    model: String,
+    route: String,
+}
+
+impl Provenance {
+    fn from_route(info: &crate::router::RouteInfo) -> Self {
+        Self {
+            provider: info.provider.clone().or_else(|| info.effective_provider.clone()),
+            model: info.model_key.clone(),
+            route: info.display().replace('→', "->"),
+        }
+    }
+
+    fn apply(&self, mut builder: hyper::http::response::Builder) -> hyper::http::response::Builder {
+        let pairs = [
+            ("x-brainrouter-provider", self.provider.as_deref().unwrap_or("")),
+            ("x-brainrouter-model", self.model.as_str()),
+            ("x-brainrouter-route", self.route.as_str()),
+        ];
+        for (name, value) in pairs {
+            if value.is_empty() {
+                continue;
+            }
+            if let Ok(value) = hyper::header::HeaderValue::from_str(value) {
+                builder = builder.header(name, value);
+            }
+        }
+        builder
+    }
+}
+
 ///
 /// Translates the Anthropic request to OpenAI format, routes through Bonsai,
 /// and translates the OpenAI SSE response back to Anthropic SSE events.
