@@ -143,7 +143,7 @@ Remaining residual risks from this batch:
 | 21 | `src/review/mod.rs:295` | human resolve not atomic vs running LLM run; late resolve rewrites final verdict | run-scoped transition | open |
 | 22 | `src/review/mod.rs:497` | sessions in-memory only; restart loses all sessions/pending human decisions | persist snapshots | open |
 | 23 | `src/migration.rs:1651/1717` | p6/p3 restore with --state writes ambient deployment's providers/budget/role cards | derive from resolved root | open |
-| 24 | `src/migration.rs:1725` | p2 rollback deletes role_cards.json (absence treated as signal) | p3-only | open |
+| 24 | `src/migration.rs:1725` | p2 rollback deletes role_cards.json (absence treated as signal) | p3-only | fixed in 0a96bd2 |
 | 25 | `src/migration.rs:225` | p3 treats missing optional decision_model as v1 and resets role cards/policies | durable marker | open |
 | 26 | `src/daemon.rs:1243` | shutdown doesn't drain streams/reviews; restart loses all review sessions (404) | drain + persist | open |
 | 27 | `src/daemon.rs:1256` | native engine can spawn after shutdown sweep (GPU process leak) | serialize | open |
@@ -166,14 +166,14 @@ Remaining residual risks from this batch:
 | 44 | `src/engine_native.rs:512` | probe read_to_end without total deadline/size cap on tokio worker | async client w/ deadline | open |
 | 45 | `src/engine_observer.rs:275` | config-only strixite advertised at port 0 | resolve port | open |
 | 46 | `src/engine_process.rs:140` | SIGKILL escalation on possibly recycled PID | pidfd | open |
-| 47 | `src/credentials.rs:391` | resolve_live falls back to cached copy on missing/err -> revoked LAN token still accepted (lan.rs:179) | disk store authoritative incl. not-found | open |
+| 47 | `src/credentials.rs:391` | resolve_live falls back to cached copy on missing/err -> revoked LAN token still accepted (lan.rs:179) | disk store authoritative incl. not-found | fixed in 23a52a3 |
 | 48 | `src/plugins/rpc.rs:502` | grant check and secret read see different record versions | grant-aware resolver, single snapshot | open |
 | 49 | `src/llama_swap_register.rs:139` | native registration saves ${ls}/${common} spec, reports success, may overwrite good entry | concrete validated spec | open |
 | 50 | `src/cockpit_config.rs:61` | GET /api/cockpit-config returns hf_token, ungated | secret-free DTO | fixed in e0131fb |
-| 51 | `src/lan.rs:179` | deleted LAN credential still valid (dup of credentials.rs:391) |  | open |
+| 51 | `src/lan.rs:179` | deleted LAN credential still valid (dup of credentials.rs:391) (FIXED 23a52a3) |  | open |
 | 52 | `src/lan.rs:416` | LAN allowlist checked on preview not dispatched wire model (alias) | enforce on final model | open |
 | 53 | `src/lan.rs:254` | LAN chat/messages bodies unbounded | cap + 413 | open |
-| 54 | `src/provider_budget.rs:203` | concurrent completions roll back persisted spend (older snapshot renamed last) | ordered single writer | open |
+| 54 | `src/provider_budget.rs:203` | concurrent completions roll back persisted spend (older snapshot renamed last) | ordered single writer | fixed in 08e3435 |
 | 55 | `src/plugins/mod.rs:871` | disabling one plugin SIGTERMs all recorded PIDs (incl. reused) | stop only target via owned child | open |
 | 56 | `src/plugins/rpc.rs:99` | RPC frame cap after read_until buffers whole frame (pre-auth DoS) | cap while reading | open |
 | 57 | `src/plugins/rpc.rs:170` | decision replies accepted before initialize / from any same-UID conn | bind to authenticated conn | open |
@@ -189,8 +189,8 @@ Remaining residual risks from this batch:
 | 67 | `src/benchmark_lab.rs:2455` | sandbox-controlled workdir: daemon writes captured logs following symlinks -> host file overwrite | capture to daemon-owned dir | open |
 | 68 | `src/benchmark_lab.rs:497` | queued jobs each retain resolved inputs (up to 16 MiB) -> unbounded memory | bounded queue reservation before resolving | open |
 | 69 | `src/benchmark_lab.rs:2174` | sandbox writes to host workspace unbounded until post-run 64 MiB check -> disk fill | quota during execution | open |
-| 70 | `src/escalation/templates/main_dashboard.html:2415` | llama-swap model id/port inserted as raw HTML + inline JS -> XSS from backend metadata | textContent + addEventListener | open |
-| 71 | `src/escalation/templates/session.html:144` | Continue disables buttons until POST returns, but continuation that escalates blocks waiting for the human -> deadlock in UI | re-enable on escalation / async continue | open |
+| 70 | `src/escalation/templates/main_dashboard.html:2415` | llama-swap model id/port inserted as raw HTML + inline JS -> XSS from backend metadata | textContent + addEventListener | fixed in 945912d |
+| 71 | `src/escalation/templates/session.html:144` | Continue disables buttons until POST returns, but continuation that escalates blocks waiting for the human -> deadlock in UI | re-enable on escalation / async continue | fixed in b00892e |
 | 72 | `src/tests/review_fallback_test.rs:283 + tests/routing_profiles_test.rs:410,462` | in-process ReviewService writes the live review ledger and reads ~/.omp | isolate HOME/XDG | fixed in 3296c8f/957a23b |
 | 73 | `src/tests/routing_profiles_test.rs:391` | empty .git dir is not a repo -> escalation waits forever (the known hang) | git init + deadline | fixed in 957a23b |
 | 74 | `src/tests/v2_l3_acceptance.rs:2781` | migrate restore child inherits HOME/XDG; migration.rs:1717 resolves role cards from ambient XDG -> deletes live role_cards.json (matches Dec 12 incident) | TestEnv::apply on both commands | fixed in 3a551ea |
