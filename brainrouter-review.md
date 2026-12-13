@@ -172,7 +172,7 @@ Sol reviewed 855d15c over 4 rounds. Two items were declined:
 |---|---|---|
 | `822fc8f` | `/v1/chat/completions` and `/v1/messages`, on both the primary and LAN listeners, read the request body through a 64 MiB cap and answer 413 past it. Before, they buffered without limit; a body read error now gets 400 instead of a 500. | New unit test; routing_profiles, l6 LAN, anthropic_shim and daemon_availability tests pass. A live 70 MB probe got 413, and a normal cloud chat returned 200. |
 
-## Resident-engine sync (`~/ai/stack/brainrouter-resident-sync`, live 7:10 AM; not in a git repo; backup `brainrouter-resident-sync.bak-20261213`; Sol: 5 rounds to no issues)
+## Resident-engine sync (`~/ai/stack/brainrouter-resident-sync`, live 6:50 AM; not in a git repo; backup `brainrouter-resident-sync.bak-20261213`; Sol: 5 rounds to no issues)
 
 The per-minute timer that points Brainrouter's local leg at the resident engine had two gaps for upcoming engine swaps:
 - **No ds4 candidate.** DwarfStar ds4 on :8732 was not a candidate. It now ranks after Crucible (:8791) and before the always-on halogen container (:8731), so halogen can't shadow it. A model swap on Crucible (for example to GLM, then Inkling 2 Mini) was already handled: the served id changes, so the swap block is rewritten and Brainrouter restarts.
