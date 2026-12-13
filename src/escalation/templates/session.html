@@ -75,11 +75,43 @@
 
   <script>
     const sessionId = location.pathname.split('/').pop();
+    let lastSession = null;
+    // While a Continue request is open, the session's updated_at at the click.
+    // The server holds that request until a human resolves a re-escalation,
+    // so the poll re-enables the buttons once the session has been touched
+    // (the continuation resets it to pending first) and is escalated again.
+    let continuingFrom = null;
+    // The newest Continue request; responses to older ones are stale.
+    let continueToken = 0;
+
+    // Polls can overlap; only a response newer than the last applied counts.
+    let loadsSent = 0;
+    let loadApplied = 0;
+
+    // An RFC 3339 timestamp in nanoseconds: Date.parse keeps milliseconds
+    // only, and a fast re-escalation can land in the same millisecond.
+    function stampNs(t) {
+      const m = /^(.*?)(?:\.(\d+))?(Z|[+-]\d\d:\d\d)$/.exec(t || '');
+      if (!m) return -1n;
+      const ms = Date.parse(m[1] + m[3]);
+      if (Number.isNaN(ms)) return -1n;
+      return BigInt(ms) * 1000000n + BigInt((m[2] || '').padEnd(9, '0').slice(0, 9));
+    }
 
     async function load() {
+      const seq = ++loadsSent;
       const resp = await fetch(`/review/api/sessions/${sessionId}`);
+      if (seq < loadApplied) return;
       if (!resp.ok) { document.getElementById('session-title').textContent = 'Session not found'; return; }
       const s = await resp.json();
+      if (seq < loadApplied) return;
+      loadApplied = seq;
+      lastSession = s;
+      if (continuingFrom !== null && s.status === 'escalated' && stampNs(s.updated_at) > stampNs(continuingFrom)) {
+        continuingFrom = null;
+        document.getElementById('status-msg').textContent = 'The continuation escalated again. Resolve it below.';
+        document.querySelectorAll('.btn-row button').forEach(b => b.disabled = false);
+      }
 
       document.getElementById('session-title').textContent = `Session ${s.id.substring(0,8)}… — ${s.task_id}`;
       document.getElementById('session-meta').textContent = `Created: ${s.created_at} | Updated: ${s.updated_at} | Iterations: ${s.iteration_count}`;
@@ -141,14 +173,28 @@
 
     async function continueIterating() {
       const msg = document.getElementById('status-msg');
+      // The first load is the baseline that tells a new escalation apart.
+      if (!lastSession) { msg.textContent = 'Still loading the session; try again.'; return; }
+      // Only an escalated session continues, so the baseline is that
+      // escalation and only a later one can re-enable the buttons.
+      if (lastSession.status !== 'escalated') { msg.textContent = 'Only an escalated review can continue.'; return; }
       msg.textContent = 'Requesting 4 more LLM review iterations...';
       disableButtons();
+      continuingFrom = lastSession.updated_at;
+      const token = ++continueToken;
 
       const resp = await fetch('/review/api/continue', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ sessionId, iterations: 4 })
-      });
+      }).catch(() => null);
+      if (token !== continueToken) return;
+      continuingFrom = null;
+      if (!resp) {
+        msg.textContent = 'Error: the continue request failed.';
+        document.querySelectorAll('.btn-row button').forEach(b => b.disabled = false);
+        return;
+      }
 
       if (resp.ok) {
         msg.textContent = 'Review iterations complete. Refreshing...';
