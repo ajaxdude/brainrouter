@@ -127,10 +127,7 @@ impl OpenAiProvider {
 
             let status = response.status();
             if !status.is_success() {
-                let error_body = response
-                    .text()
-                    .await
-                    .unwrap_or_else(|_| "<failed to read error body>".to_string());
+                let error_body = crate::provider::util::read_error_body(response).await;
                 // 4xx = bad request (wrong message format, invalid params) — backend is
                 // healthy. 5xx = server error — treat as backend fault to trip circuit.
                 // 429 = Too Many Requests — also treat as backend fault to trip circuit.

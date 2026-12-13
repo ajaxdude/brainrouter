@@ -24,3 +24,69 @@ pub async fn post_json_body(url: &str, body: &serde_json::Value, timeout: Durati
         .with_context(|| format!("POST {url} non-2xx"))?;
     resp.text().await.context("reading response body")
 }
+
+/// Cap on how much of an upstream error body is kept for the error message.
+const ERROR_BODY_LIMIT: usize = 16 * 1024;
+/// How long an upstream may take to finish an error body. The status is
+/// already known; a body that stalls must not hold up failover.
+const ERROR_BODY_DEADLINE: Duration = Duration::from_secs(5);
+
+/// Read at most `ERROR_BODY_LIMIT` bytes of a non-success response body
+/// within `ERROR_BODY_DEADLINE`, returning whatever arrived.
+pub async fn read_error_body(response: reqwest::Response) -> String {
+    read_error_body_with(response, ERROR_BODY_LIMIT, ERROR_BODY_DEADLINE).await
+}
+
+async fn read_error_body_with(mut response: reqwest::Response, limit: usize, deadline: Duration) -> String {
+    let mut body: Vec<u8> = Vec::new();
+    let read = async {
+        loop {
+            match response.chunk().await {
+                Ok(Some(chunk)) => {
+                    let room = limit - body.len();
+                    body.extend_from_slice(&chunk[..chunk.len().min(room)]);
+                    if body.len() >= limit {
+                        return " [error body truncated]";
+                    }
+                }
+                Ok(None) => return "",
+                Err(_) => return " [error body read failed]",
+            }
+        }
+    };
+    let note = tokio::time::timeout(deadline, read)
+        .await
+        .unwrap_or(" [error body stalled]");
+    format!("{}{}", String::from_utf8_lossy(&body), note)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn a_stalled_error_body_returns_what_arrived_by_the_deadline() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            use tokio::io::AsyncWriteExt;
+            let (mut socket, _) = listener.accept().await.unwrap();
+            let mut buf = [0u8; 4096];
+            let _ = tokio::io::AsyncReadExt::read(&mut socket, &mut buf).await;
+            socket
+                .write_all(b"HTTP/1.1 429 Too Many Requests\r\ncontent-length: 1000\r\n\r\nrate limited")
+                .await
+                .unwrap();
+            // Never finish the body.
+            tokio::time::sleep(Duration::from_secs(30)).await;
+        });
+        let response = reqwest::get(format!("http://{addr}/")).await.unwrap();
+        assert_eq!(response.status(), 429);
+        let started = std::time::Instant::now();
+        let body = read_error_body_with(response, 1024, Duration::from_millis(200)).await;
+        assert!(started.elapsed() < Duration::from_secs(5));
+        assert!(body.starts_with("rate limited"), "{body}");
+        assert!(body.ends_with("[error body stalled]"), "{body}");
+        server.abort();
+    }
+}
