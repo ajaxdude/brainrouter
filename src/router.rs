@@ -1554,29 +1554,14 @@ impl Router {
                         &resolved,
                         Some(&endpoint),
                     );
-                    let consumers = self.active_consumers.clone();
-                    if let Some(consumers) = &consumers {
-                        for key in &keys {
-                            consumers.enter(key);
-                        }
-                    }
-                    let resp = match provider.chat_completion(request).await {
-                        Ok(resp) => resp,
-                        Err(error) => {
-                            if let Some(consumers) = &consumers {
-                                for key in &keys {
-                                    consumers.leave(key);
-                                }
-                            }
-                            return Err(error.into());
-                        }
-                    };
-                    let resp = match consumers {
-                        Some(consumers) => {
-                            crate::active_consumers::wrap_held_with_active_consumer(
-                                resp, consumers, keys,
-                            )
-                        }
+                    // Held across the await: a client that disconnects
+                    // mid-prefill drops this future, and the guard leaves.
+                    let held = self.active_consumers.clone().map(|consumers| {
+                        crate::active_consumers::HeldConsumer::hold(consumers, keys)
+                    });
+                    let resp = provider.chat_completion(request).await?;
+                    let resp = match held {
+                        Some(held) => held.wrap(resp),
                         None => resp,
                     };
                     return Ok((wrap_with_timeout_stream(resp)?, "native".to_string()));

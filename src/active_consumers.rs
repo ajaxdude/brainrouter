@@ -248,6 +248,36 @@ pub fn wrap_held_with_active_consumer(
     }
 }
 
+/// A span entered before an upstream call. Dropping it (an error, or the
+/// caller's future cancelled mid-prefill) leaves the span; `wrap` hands the
+/// release to the response stream instead.
+pub struct HeldConsumer {
+    consumers: Arc<ActiveConsumers>,
+    keys: Vec<String>,
+}
+
+impl HeldConsumer {
+    pub fn hold(consumers: Arc<ActiveConsumers>, keys: Vec<String>) -> Self {
+        for key in &keys {
+            consumers.enter(key);
+        }
+        Self { consumers, keys }
+    }
+
+    pub fn wrap(mut self, resp: ProviderResponse) -> ProviderResponse {
+        let keys = std::mem::take(&mut self.keys);
+        wrap_held_with_active_consumer(resp, self.consumers.clone(), keys)
+    }
+}
+
+impl Drop for HeldConsumer {
+    fn drop(&mut self) {
+        for key in &self.keys {
+            self.consumers.leave(key);
+        }
+    }
+}
+
 struct ActiveConsumerStream {
     stream: crate::provider::SseStream,
     consumers: Arc<ActiveConsumers>,
@@ -286,6 +316,17 @@ pub fn protection_keys(model: &str, endpoint: Option<&str>) -> Vec<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_dropped_hold_leaves_its_span() {
+        let consumers = Arc::new(ActiveConsumers::new(Duration::from_millis(60)));
+        let held = HeldConsumer::hold(consumers.clone(), vec!["m".into(), "ep".into()]);
+        assert_eq!(consumers.span_remaining_ms("m"), u64::MAX, "live while held");
+        // The caller's future is cancelled before the upstream answers.
+        drop(held);
+        assert_ne!(consumers.span_remaining_ms("m"), u64::MAX, "released on drop");
+        assert_ne!(consumers.span_remaining_ms("ep"), u64::MAX);
+    }
 
     #[test]
     fn live_streams_protect_and_grace_bridges_the_gap() {
