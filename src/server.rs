@@ -5519,25 +5519,10 @@ pub async fn run_with_listeners(
         loop {
             match tcp_listener.accept().await {
                 Ok((stream, addr)) => {
-                    info!("New TCP connection from {}", addr);
+                    debug!("New TCP connection from {}", addr);
                     let local_addr = stream.local_addr().ok();
                     let io = TokioIo::new(stream);
                     let state = tcp_state.clone();
-                    // Resolve the cwd of the connecting OMP process once per
-                    // connection; all requests on this keep-alive connection
-                    // share the same process and thus the same cwd.
-                    // Synchronous on this task: the default blocking pool
-                    // saturates under full-suite load, and queueing there
-                    // burned the project-scope grace window before the
-                    // first probe ran (the scope flakes). The /proc scans
-                    // are a few reads of hot pseudo-files.
-                    // Bruce r2 nit 2: a local_addr() error skips the scan
-                    // entirely (empty cwd) — a port-0 fallback would match
-                    // LISTEN rows, the exact collision class removed.
-                    let conn_cwd = local_addr
-                        .as_ref()
-                        .and_then(|la| peer_cwd(&addr, la))
-                        .unwrap_or_default();
                     tokio::spawn(async move {
                         if let Err(e) = http1::Builder::new()
                             .serve_connection(io, service_fn(move |req| handle_request(req, state.clone(), conn_cwd.clone(), addr, None)))
@@ -5557,7 +5542,7 @@ pub async fn run_with_listeners(
         loop {
             match uds_listener.accept().await {
                 Ok((stream, _addr)) => {
-                    info!("New Unix socket connection");
+                    debug!("New Unix socket connection");
                     // The peer pid (UDS credentials). The cwd is read PER
                     // REQUEST, not cached at accept: a CLI process that
                     // chdir'd after connecting (the gate's black-box scope
@@ -5586,6 +5571,23 @@ pub async fn run_with_listeners(
                                 // process that chdir'd after connecting —
                                 // the gate's black-box scope tests — must
                                 // resolve its CURRENT project scope; cheap
+                        // Resolve the cwd of the connecting OMP process once per
+                        // connection; all requests on this keep-alive connection
+                        // share the same process and thus the same cwd.
+                        // Synchronous on this task: the default blocking pool
+                        // saturates under full-suite load, and queueing there
+                        // burned the project-scope grace window before the
+                        // first probe ran (the scope flakes). The /proc scans
+                        // are a few reads of hot pseudo-files.
+                        // Bruce r2 nit 2: a local_addr() error skips the scan
+                        // entirely (empty cwd) — a port-0 fallback would match
+                        // LISTEN rows, the exact collision class removed.
+                        // Runs on the connection's own task, so one slow scan never
+                        // holds up accepting the next client.
+                        let conn_cwd = local_addr
+                            .as_ref()
+                            .and_then(|la| peer_cwd(&addr, la))
+                            .unwrap_or_default();
                                 // readlink on a live local process).
                                 if pid_for_request > 0 {
                                     crate::peer_cwd::cwd_from_pid(pid_for_request).unwrap_or_default()

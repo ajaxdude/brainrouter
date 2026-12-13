@@ -923,7 +923,7 @@ impl Router {
             }
             // Direct cloud: skip the slot, go straight to Manifest.
             Selector::Cloud => {
-                info!("Direct cloud mode — resolving the provider registry");
+                debug!("Direct cloud mode — resolving the provider registry");
                 tracker.set(Phase::CloudWaiting, None, Some("Cloud".into()), max_tokens);
                 // v1's role-specific strict rule: a `review` cloud selector
                 // never hops to the local fallback (the failure surfaces and
