@@ -120,10 +120,7 @@ impl AnthropicProvider {
 
         let status = response.status();
         if !status.is_success() {
-            let error_body = response
-                .text()
-                .await
-                .unwrap_or_else(|_| "<failed to read error body>".to_string());
+            let error_body = crate::provider::util::read_error_body(response).await;
             let is_backend_fault = status.is_server_error()
                 || status == reqwest::StatusCode::TOO_MANY_REQUESTS;
             return Err(ProviderError {
