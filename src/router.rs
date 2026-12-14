@@ -1700,36 +1700,57 @@ impl Router {
                 .route_cloud(request, allow_local_fallback, role, cloud_model, None)
                 .await;
         }
-        let mut targets: Vec<Option<String>> = vec![cloud_model];
-        targets.extend(policy.fallback_chain.iter().filter_map(|sel| cloud_chain_member(sel)));
+        // Resolve the plan once: members dispatch exactly the provider and
+        // model resolved here (and previewed for LAN), deduplicated on it.
         let query = self.pool_query(&request, None);
         let records = self.providers.snapshot();
-        let last = targets.len() - 1;
+        let mut plan: Vec<(Option<String>, String, String)> = Vec::new();
         let mut dialed: Vec<(String, String)> = Vec::new();
+        let primary = crate::providers::resolve_cloud_target(&records, cloud_model.as_deref(), &query).ok();
+        match &primary {
+            Some(resolved) => {
+                dialed.push((resolved.provider_id.clone(), resolved.model.clone()));
+                plan.push((cloud_model, resolved.provider_id.clone(), resolved.model.clone()));
+            }
+            None => {
+                let label = cloud_model.clone().unwrap_or_else(|| "auto".to_string());
+                plan.push((cloud_model, label.clone(), label));
+            }
+        }
+        for member in policy.fallback_chain.iter().filter_map(|sel| cloud_chain_member(sel)) {
+            match crate::providers::resolve_cloud_target(&records, member.as_deref(), &query) {
+                Ok(resolved) => {
+                    let key = (resolved.provider_id.clone(), resolved.model.clone());
+                    if !dialed.contains(&key) {
+                        dialed.push(key);
+                        plan.push((
+                            Some(format!("{}/{}", resolved.provider_id, resolved.model)),
+                            resolved.provider_id,
+                            resolved.model,
+                        ));
+                    }
+                }
+                Err(error) => {
+                    let label = member.unwrap_or_else(|| "auto".to_string());
+                    warn!(member = %label, error = %error, "cloud.fallback_chain member does not resolve");
+                }
+            }
+        }
         let mut failed: Vec<FailedAttempt> = Vec::new();
         let mut hops: Vec<(String, String)> = Vec::new();
         let (mut rate_limited, mut circuit_open, mut transient) = (false, false, false);
         let mut last_label = String::new();
-        for (index, target) in targets.into_iter().enumerate() {
-            let label = target.clone().unwrap_or_else(|| "auto".to_string());
-            let mut provider = label.clone();
-            if let Ok(resolved) =
-                crate::providers::resolve_cloud_target(&records, target.as_deref(), &query)
-            {
-                let key = (resolved.provider_id, resolved.model);
-                if dialed.contains(&key) {
-                    continue;
-                }
-                provider = key.0.clone();
-                dialed.push(key);
-            }
-            last_label = label.clone();
+        let last = plan.len() - 1;
+        for (index, (target, provider, model)) in plan.into_iter().enumerate() {
+            last_label = model.clone();
             let attempt = self.route_cloud(request.clone(), false, role, target, None);
-            // A stalled hop must leave the rest of the chain time to answer.
-            let outcome = if index < last {
-                match tokio::time::timeout(CLOUD_CHAT_HOP_TIMEOUT, attempt).await {
-                    Ok(outcome) => outcome,
-                    Err(_) => Err(anyhow::Error::new(CloudReviewerUnavailable {
+            // Every cloud hop is bounded, so a stalled hop leaves the rest of
+            // the chain (and the local hop, if allowed) time to answer.
+            let outcome = match tokio::time::timeout(CLOUD_CHAT_HOP_TIMEOUT, attempt).await {
+                Ok(outcome) => outcome,
+                Err(_) => {
+                    self.health.report_failure(&provider);
+                    Err(anyhow::Error::new(CloudReviewerUnavailable {
                         provider: provider.clone(),
                         reason: format!(
                             "no response within {} s",
@@ -1738,10 +1759,8 @@ impl Router {
                         circuit_open: false,
                         transient: true,
                         rate_limited: false,
-                    })),
+                    }))
                 }
-            } else {
-                attempt.await
             };
             let (hop_provider, reason) = match outcome {
                 Ok((response, mut info)) => {
@@ -1772,7 +1791,7 @@ impl Router {
             failed.push(FailedAttempt {
                 stage: Stage::CloudPrimary,
                 provider: hop_provider.clone(),
-                model_key: label,
+                model_key: model,
                 error: reason.clone(),
                 hop: None,
             });
@@ -2638,8 +2657,8 @@ pub fn read_llama_swap_ctx(path: &std::path::Path) -> Result<HashMap<String, u64
     Ok(out)
 }
 
-/// Per-hop budget for a `cloud.fallback_chain` hop that is not the last one:
-/// response headers (and the manifest peek) must arrive within it.
+/// Per-hop budget for each cloud hop of an active `cloud:` policy: response
+/// headers (and the manifest peek) must arrive within it.
 const CLOUD_CHAT_HOP_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(120);
 
 /// The cloud target a `cloud.fallback_chain` selector names (`None` = the
