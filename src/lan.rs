@@ -309,10 +309,17 @@ async fn handle(
                         .expect("build LAN SSE response");
                     Ok(response)
                 }
-                Err(error) => Ok(into_unsync(json_response(
-                    StatusCode::BAD_GATEWAY,
-                    &json!({"error": format!("routing failed: {error}")}),
-                ))),
+                Err(error) => {
+                    if let Some(exhausted) =
+                        error.downcast_ref::<crate::router::CloudChatExhausted>()
+                    {
+                        return Ok(into_unsync(crate::server::cloud_exhausted_response(exhausted)));
+                    }
+                    Ok(into_unsync(json_response(
+                        StatusCode::BAD_GATEWAY,
+                        &json!({"error": format!("routing failed: {error}")}),
+                    )))
+                }
             }
         }
         ("POST", "/v1/messages") => {

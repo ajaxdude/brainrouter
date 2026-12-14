@@ -320,7 +320,7 @@ fn swap_busy_response(error: &anyhow::Error) -> Option<Response<Full<Bytes>>> {
 
 /// Every cloud hop failed and cloud chat may not run locally: 429 when a hop
 /// was rate limited, else 503, with `Retry-After` either way.
-fn cloud_exhausted_response(exhausted: &crate::router::CloudChatExhausted) -> Response<Full<Bytes>> {
+pub(crate) fn cloud_exhausted_response(exhausted: &crate::router::CloudChatExhausted) -> Response<Full<Bytes>> {
     let status = if exhausted.rate_limited {
         StatusCode::TOO_MANY_REQUESTS
     } else {
@@ -6116,6 +6116,19 @@ async fn handle_providers_api(
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn exhausted_cloud_chat_answers_429_or_503_with_retry_after() {
+        for (rate_limited, status) in [(true, 429), (false, 503)] {
+            let response = cloud_exhausted_response(&crate::router::CloudChatExhausted {
+                hops: vec![("synthetic".into(), "429".into())],
+                rate_limited,
+                retry_after_secs: 30,
+            });
+            assert_eq!(response.status().as_u16(), status);
+            assert_eq!(response.headers()["retry-after"], "30");
+        }
+    }
+
     use super::*;
     use serde_json::json;
 

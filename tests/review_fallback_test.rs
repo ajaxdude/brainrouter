@@ -1153,7 +1153,7 @@ async fn a_review_that_never_finishes_escalates_at_its_deadline() {
 /// `cloud:` policy. Returns the route result and every upstream dial.
 async fn cloud_chat(
     policy: Option<brainrouter::config::CloudChatConfig>,
-    chain_member: &str,
+    chain: &[&str],
 ) -> (
     anyhow::Result<(brainrouter::provider::ProviderResponse, brainrouter::router::RouteInfo)>,
     Vec<(String, String)>,
@@ -1171,7 +1171,7 @@ async fn cloud_chat(
     let cards = Arc::new(RoleCardStore::memory(Default::default()));
     let mut router = build_router(&fleet_srv.url, cards, Arc::new(HealthTracker::new()), providers);
     if let Some(mut policy) = policy {
-        policy.fallback_chain = vec![chain_member.to_string()];
+        policy.fallback_chain = chain.iter().map(|sel| sel.to_string()).collect();
         router.install_cloud_chat(policy);
     }
     let request: brainrouter::types::ChatCompletionRequest = serde_json::from_value(json!({
@@ -1189,7 +1189,7 @@ async fn cloud_chat(
 #[tokio::test]
 async fn rate_limited_cloud_chat_walks_the_cloud_chain_and_never_runs_locally() {
     let policy = brainrouter::config::CloudChatConfig { fallback_chain: Vec::new(), local_fallback: false };
-    let (result, calls) = cloud_chat(Some(policy), "cloud/deep/deepseek-v4").await;
+    let (result, calls) = cloud_chat(Some(policy), &["cloud/deep/deepseek-v4"]).await;
     let (_, info) = result.expect("the chain member serves the chat");
     assert_eq!(info.provider.as_deref(), Some("deep"));
     assert_eq!(info.model_key, "deepseek-v4");
@@ -1202,7 +1202,7 @@ async fn rate_limited_cloud_chat_walks_the_cloud_chain_and_never_runs_locally() 
 #[tokio::test]
 async fn exhausted_cloud_chat_errors_with_retry_after_instead_of_running_locally() {
     let policy = brainrouter::config::CloudChatConfig { fallback_chain: Vec::new(), local_fallback: false };
-    let (result, calls) = cloud_chat(Some(policy), "cloud/down/deepseek-v4").await;
+    let (result, calls) = cloud_chat(Some(policy), &["cloud/down/deepseek-v4"]).await;
     let error = result.err().expect("every cloud hop failed");
     let exhausted = error
         .downcast_ref::<brainrouter::router::CloudChatExhausted>()
@@ -1218,8 +1218,32 @@ async fn exhausted_cloud_chat_errors_with_retry_after_instead_of_running_locally
 
 #[tokio::test]
 async fn without_a_cloud_policy_cloud_chat_keeps_the_local_hop() {
-    let (result, calls) = cloud_chat(None, "").await;
+    let (result, calls) = cloud_chat(None, &[]).await;
     let (_, info) = result.expect("the v1 local hop serves the chat");
     assert_eq!(info.effective_provider.as_deref(), Some("llama-swap"));
     assert!(calls.iter().any(|(path, _)| path.starts_with("/local")), "{calls:?}");
+}
+
+#[tokio::test]
+async fn a_chain_member_naming_the_failed_target_is_not_dialed_again() {
+    let policy = brainrouter::config::CloudChatConfig { fallback_chain: Vec::new(), local_fallback: false };
+    let (result, calls) =
+        cloud_chat(Some(policy), &["cloud/synthetic/auto", "cloud/deep/deepseek-v4"]).await;
+    let (_, info) = result.expect("the second member serves the chat");
+    assert_eq!(info.provider.as_deref(), Some("deep"));
+    let paths: Vec<&str> = calls.iter().map(|(path, _)| path.as_str()).collect();
+    assert_eq!(paths, vec!["/limited/v1/chat/completions", "/deep/v1/chat/completions"]);
+}
+
+#[tokio::test]
+async fn with_local_fallback_on_the_local_hop_comes_only_after_the_whole_cloud_chain() {
+    let policy = brainrouter::config::CloudChatConfig { fallback_chain: Vec::new(), local_fallback: true };
+    let (result, calls) = cloud_chat(Some(policy), &["cloud/down/deepseek-v4"]).await;
+    let (_, info) = result.expect("the local hop serves the chat");
+    assert_eq!(info.effective_provider.as_deref(), Some("llama-swap"));
+    let providers: Vec<&str> = info.failed_attempts.iter().map(|f| f.provider.as_str()).collect();
+    assert_eq!(providers, vec!["synthetic", "down"]);
+    let paths: Vec<&str> = calls.iter().map(|(path, _)| path.as_str()).collect();
+    assert_eq!(paths[..2], ["/limited/v1/chat/completions", "/down/v1/chat/completions"]);
+    assert!(paths[2].starts_with("/local"), "{paths:?}");
 }

@@ -1760,6 +1760,7 @@ mod chain_policy_tests {
                 reason: "provider `manifest` circuit open".into(),
                 circuit_open: true,
                 transient: false,
+                rate_limited: false,
             },
         ))
         .context("review failed on primary backend (x)")
@@ -1777,6 +1778,7 @@ mod chain_policy_tests {
             reason: "upstream said circuit open".into(),
             circuit_open: false,
             transient: false,
+            rate_limited: false,
         });
         assert!(!may_walk_chain(&dialed));
     }

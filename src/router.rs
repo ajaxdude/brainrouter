@@ -80,6 +80,8 @@ pub struct CloudReviewerUnavailable {
     /// connection or stream, or a retryable HTTP status. The reason text is
     /// prose, so the review loop's retry decision reads this instead.
     pub transient: bool,
+    /// The provider answered HTTP 429.
+    pub rate_limited: bool,
 }
 
 impl std::fmt::Display for CloudReviewerUnavailable {
@@ -112,7 +114,7 @@ impl std::fmt::Display for CloudChatExhausted {
             let sep = if i == 0 { " " } else { "; " };
             write!(f, "{sep}`{provider}`: {reason}")?;
         }
-        Ok(())
+        write!(f, "; retry after {} s", self.retry_after_secs)
     }
 }
 
@@ -1071,7 +1073,10 @@ impl Router {
                 // One event per failed hop so the dashboard shows the chain
                 // (e.g. manifest ✗ → local ✓) instead of a single card.
                 let winner_stage = provider_to_stage(&event_provider, bonsai_decision);
-                for f in info.failed_attempts.iter().filter(|f| f.stage != winner_stage) {
+                for f in info.failed_attempts.iter().filter(|f| {
+                    f.stage != winner_stage
+                        || info.effective_provider.as_deref() != Some(f.provider.as_str())
+                }) {
                     let (toolbox_backend, compute_api) = crate::routing_events::derive_serving_identity(
                         Some(f.provider.as_str()),
                         self.served_engine(&f.model_key).as_deref(),
@@ -1677,9 +1682,10 @@ impl Router {
     }
 
     /// Proxy chat on a cloud selector: the requested cloud target, then each
-    /// `cloud.fallback_chain` member once, and the local `fallback_model` hop
-    /// only when `cloud.local_fallback` (and the caller) allow it. With no
-    /// chain and local fallback on, this is exactly [`Self::route_cloud`].
+    /// `cloud.fallback_chain` member once (deduplicated on the resolved
+    /// provider and model), and the local `fallback_model` hop only after
+    /// every cloud hop failed and `cloud.local_fallback` (and the caller)
+    /// allow it. An inactive policy is exactly [`Self::route_cloud`].
     async fn route_cloud_chat(
         &self,
         request: ChatCompletionRequest,
@@ -1689,35 +1695,55 @@ impl Router {
         use_chain: bool,
     ) -> Result<(ProviderResponse, RouteInfo)> {
         let policy = &self.cloud_chat;
-        if !use_chain || (policy.fallback_chain.is_empty() && policy.local_fallback) {
+        if !use_chain || !policy.is_active() {
             return self
                 .route_cloud(request, allow_local_fallback, role, cloud_model, None)
                 .await;
         }
-        let local_ok = allow_local_fallback && policy.local_fallback;
         let mut targets: Vec<Option<String>> = vec![cloud_model];
-        for sel in &policy.fallback_chain {
-            let member = match parse_selector(sel) {
-                Selector::Cloud => None,
-                Selector::CloudId(model) => Some(model),
-                _ => continue,
-            };
-            if !targets.contains(&member) {
-                targets.push(member);
-            }
-        }
+        targets.extend(policy.fallback_chain.iter().filter_map(|sel| cloud_chain_member(sel)));
+        let query = self.pool_query(&request, None);
+        let records = self.providers.snapshot();
         let last = targets.len() - 1;
+        let mut dialed: Vec<(String, String)> = Vec::new();
         let mut failed: Vec<FailedAttempt> = Vec::new();
         let mut hops: Vec<(String, String)> = Vec::new();
-        let mut rate_limited = false;
-        let mut circuit_open = false;
+        let (mut rate_limited, mut circuit_open, mut transient) = (false, false, false);
+        let mut last_label = String::new();
         for (index, target) in targets.into_iter().enumerate() {
-            let local_here = local_ok && index == last;
             let label = target.clone().unwrap_or_else(|| "auto".to_string());
-            match self
-                .route_cloud(request.clone(), local_here, role, target, None)
-                .await
+            let mut provider = label.clone();
+            if let Ok(resolved) =
+                crate::providers::resolve_cloud_target(&records, target.as_deref(), &query)
             {
+                let key = (resolved.provider_id, resolved.model);
+                if dialed.contains(&key) {
+                    continue;
+                }
+                provider = key.0.clone();
+                dialed.push(key);
+            }
+            last_label = label.clone();
+            let attempt = self.route_cloud(request.clone(), false, role, target, None);
+            // A stalled hop must leave the rest of the chain time to answer.
+            let outcome = if index < last {
+                match tokio::time::timeout(CLOUD_CHAT_HOP_TIMEOUT, attempt).await {
+                    Ok(outcome) => outcome,
+                    Err(_) => Err(anyhow::Error::new(CloudReviewerUnavailable {
+                        provider: provider.clone(),
+                        reason: format!(
+                            "no response within {} s",
+                            CLOUD_CHAT_HOP_TIMEOUT.as_secs()
+                        ),
+                        circuit_open: false,
+                        transient: true,
+                        rate_limited: false,
+                    })),
+                }
+            } else {
+                attempt.await
+            };
+            let (hop_provider, reason) = match outcome {
                 Ok((response, mut info)) => {
                     failed.append(&mut info.failed_attempts);
                     info.failed_attempts = failed;
@@ -1725,38 +1751,52 @@ impl Router {
                 }
                 Err(error) => match error.downcast::<CloudReviewerUnavailable>() {
                     Ok(unavailable) => {
-                        let reason = unavailable.reason.to_ascii_lowercase();
-                        rate_limited |= reason.contains("429") || reason.contains("rate limit");
+                        rate_limited |= unavailable.rate_limited;
                         circuit_open |= unavailable.circuit_open;
-                        if index < last {
-                            warn!(provider = %unavailable.provider, reason = %unavailable.reason, "cloud chat hop failed; trying the next cloud.fallback_chain member");
-                        }
-                        failed.push(FailedAttempt {
-                            stage: Stage::CloudPrimary,
-                            provider: unavailable.provider.clone(),
-                            model_key: label,
-                            error: unavailable.reason.clone(),
-                            hop: None,
-                        });
-                        hops.push((unavailable.provider, unavailable.reason));
+                        transient = unavailable.transient;
+                        (unavailable.provider, unavailable.reason)
                     }
                     // The requested target's own errors (an ambiguous explicit
-                    // selector is a 4xx) and the local leg's errors surface as is.
-                    Err(error) if index == 0 || local_here => return Err(error),
+                    // selector is a 4xx) surface as they are.
+                    Err(error) if index == 0 => return Err(error),
                     // A chain member that cannot resolve is one failed hop.
                     Err(error) => {
-                        warn!(member = %label, error = %error, "cloud.fallback_chain member unusable");
-                        hops.push((label.clone(), error.to_string()));
-                        failed.push(FailedAttempt {
-                            stage: Stage::CloudPrimary,
-                            provider: label.clone(),
-                            model_key: label,
-                            error: error.to_string(),
-                            hop: None,
-                        });
+                        transient = false;
+                        (provider, error.to_string())
                     }
                 },
+            };
+            if index < last {
+                warn!(provider = %hop_provider, reason = %reason, "cloud chat hop failed; trying the next cloud.fallback_chain member");
             }
+            failed.push(FailedAttempt {
+                stage: Stage::CloudPrimary,
+                provider: hop_provider.clone(),
+                model_key: label,
+                error: reason.clone(),
+                hop: None,
+            });
+            hops.push((hop_provider, reason));
+        }
+        if allow_local_fallback && policy.local_fallback {
+            let (provider, reason) = hops.last().cloned().unwrap_or_default();
+            let mut record = placeholder_cloud_record();
+            record.id = provider;
+            let (response, mut info) = self
+                .cloud_fallback(
+                    request,
+                    true,
+                    &record,
+                    last_label,
+                    reason,
+                    None,
+                    None,
+                    circuit_open,
+                    transient,
+                )
+                .await?;
+            info.failed_attempts = failed;
+            return Ok((response, info));
         }
         Err(anyhow::Error::new(CloudChatExhausted {
             hops,
@@ -1846,6 +1886,7 @@ impl Router {
 
         let mut primary_error: Option<String> = None;
         let mut primary_transient = false;
+        let mut primary_rate_limited = false;
         // Decided before any dial: the primary was skipped because its breaker
         // was already open, not because this request failed and opened it.
         let mut skipped_open_breaker = false;
@@ -1916,6 +1957,7 @@ impl Router {
                     }
                     primary_transient = e.status.is_none()
                         || matches!(e.status, Some(408 | 409 | 429 | 500 | 502 | 503 | 504));
+                    primary_rate_limited = e.status == Some(429);
                     primary_error = Some(e.message);
                 }
             }
@@ -1958,6 +2000,13 @@ impl Router {
             primary_transient,
         )
         .await
+        .map_err(|error| match error.downcast::<CloudReviewerUnavailable>() {
+            Ok(mut unavailable) => {
+                unavailable.rate_limited = primary_rate_limited;
+                anyhow::Error::new(unavailable)
+            }
+            Err(error) => error,
+        })
     }
 
     /// The v1 managed second step: one `fallback_model` hop, one
@@ -1987,6 +2036,7 @@ impl Router {
                     reason: error,
                     circuit_open: skipped_open_breaker,
                     transient,
+                    rate_limited: false,
                 }));
             }
             request.model = self.fallback_model.clone();
@@ -2257,14 +2307,20 @@ impl Router {
             Selector::Bare(key) => self.push_expose_candidate(&mut out, &key),
             Selector::Cloud | Selector::CloudId(_) => {
                 let query = self.pool_query(request, None);
-                if let Ok(resolved) = crate::providers::resolve_cloud_target(
-                    &self.providers.snapshot(),
-                    cloud_model.as_deref(),
-                    &query,
-                ) {
-                    self.push_expose_candidate(&mut out, &resolved.model);
+                let records = self.providers.snapshot();
+                let policy = &self.cloud_chat;
+                let mut targets = vec![cloud_model];
+                if policy.is_active() {
+                    targets.extend(policy.fallback_chain.iter().filter_map(|sel| cloud_chain_member(sel)));
                 }
-                if !review_strict {
+                for target in targets {
+                    if let Ok(resolved) =
+                        crate::providers::resolve_cloud_target(&records, target.as_deref(), &query)
+                    {
+                        self.push_expose_candidate(&mut out, &resolved.model);
+                    }
+                }
+                if !review_strict && (!policy.is_active() || policy.local_fallback) {
                     self.push_expose_candidate(&mut out, &self.fallback_model);
                 }
             }
@@ -2580,6 +2636,37 @@ pub fn read_llama_swap_ctx(path: &std::path::Path) -> Result<HashMap<String, u64
         }
     }
     Ok(out)
+}
+
+/// Per-hop budget for a `cloud.fallback_chain` hop that is not the last one:
+/// response headers (and the manifest peek) must arrive within it.
+const CLOUD_CHAT_HOP_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(120);
+
+/// The cloud target a `cloud.fallback_chain` selector names (`None` = the
+/// bare `cloud` gateway); `None` overall for a non-cloud selector.
+fn cloud_chain_member(selector: &str) -> Option<Option<String>> {
+    match parse_selector(selector) {
+        Selector::Cloud => Some(None),
+        Selector::CloudId(model) => Some(Some(model)),
+        _ => None,
+    }
+}
+
+/// A disabled record naming a failed cloud hop for `cloud_fallback`.
+fn placeholder_cloud_record() -> crate::providers::ProviderRecord {
+    crate::providers::ProviderRecord {
+        id: "cloud".to_string(),
+        kind: crate::providers::ProviderKind::Manifest,
+        base_url: String::new(),
+        credential_id: None,
+        auto: false,
+        models: Vec::new(),
+        lan_peer: false,
+        enabled: false,
+        monthly_budget_usd: None,
+        budget_mode: crate::providers::BudgetMode::Warn,
+        peer_info: None,
+    }
 }
 
 fn wrap_with_timeout_stream(resp: ProviderResponse) -> Result<ProviderResponse> {

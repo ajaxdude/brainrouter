@@ -84,10 +84,19 @@ impl Default for CloudChatConfig {
 }
 
 impl CloudChatConfig {
+    /// False for the v1 shape (no chain, local hop allowed), which routes
+    /// exactly as before this section existed.
+    pub fn is_active(&self) -> bool {
+        !(self.fallback_chain.is_empty() && self.local_fallback)
+    }
+
     pub fn validate(&self) -> Result<()> {
         for sel in &self.fallback_chain {
             let choice = crate::roles::ModelChoice::from_selector(sel)
                 .map_err(|e| anyhow::anyhow!("cloud.fallback_chain: {e}"))?;
+            choice
+                .validate()
+                .map_err(|e| anyhow::anyhow!("cloud.fallback_chain member {sel:?}: {e}"))?;
             if choice.backend() != "cloud" {
                 bail!("cloud.fallback_chain members must be cloud selectors (cloud/...), got {sel:?}");
             }
