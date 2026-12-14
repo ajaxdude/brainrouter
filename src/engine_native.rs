@@ -429,22 +429,34 @@ impl EngineAdapter for NativeLlamaCppAdapter {
                 .map(|child| child.id() == handle.pid)
                 .unwrap_or(false);
         let alive = !owned_reaped && unsafe { libc::kill(handle.pid as i32, 0) == 0 };
-        let Some((status, body)) = http_get(endpoint, "/health", Duration::from_millis(800)) else {
-            if alive {
-                // Boot window: the process is up but not accepting yet.
-                return Ok(HealthReport::loading());
+        // An engine without `/health` (it 404s) is judged by its catalog: a
+        // `/v1/models` 200 listing at least one model is ready. The 404 is
+        // remembered for this engine instance (endpoint + pid, so a
+        // replacement on the same port is asked afresh) and re-checked once
+        // the window expires, instead of asking `/health` on every poll.
+        let instance = format!("{}#pid{}", endpoint.trim_end_matches('/'), handle.pid);
+        let mut health_missing = !crate::endpoint_support::claim_probe(&instance, "/health");
+        if !health_missing {
+            let Some((status, _)) = http_get(endpoint, "/health", Duration::from_millis(800)) else {
+                if alive {
+                    // Boot window: the process is up but not accepting yet.
+                    return Ok(HealthReport::loading());
+                }
+                anyhow::bail!("engine pid {} is not running", handle.pid);
+            };
+            crate::endpoint_support::note_status(&instance, "/health", status);
+            if status == 404 {
+                health_missing = true;
+            } else if status != 200 {
+                if alive {
+                    return Ok(HealthReport::loading());
+                }
+                anyhow::bail!("engine pid {} is not running", handle.pid);
             }
-            anyhow::bail!("engine pid {} is not running", handle.pid);
-        };
-        if status != 200 {
-            if alive {
-                return Ok(HealthReport::loading());
-            }
-            anyhow::bail!("engine pid {} is not running", handle.pid);
         }
-        let _ = body;
+        let models = http_get(endpoint, "/v1/models", Duration::from_millis(800));
         let mut stems = std::collections::BTreeSet::new();
-        if let Some((status, body)) = http_get(endpoint, "/v1/models", Duration::from_millis(800)) {
+        if let Some((status, body)) = models {
             if status == 200 {
                 if let Ok(json) = serde_json::from_str::<serde_json::Value>(&body) {
                     if let Some(data) = json.get("data").and_then(|d| d.as_array()) {
@@ -456,6 +468,12 @@ impl EngineAdapter for NativeLlamaCppAdapter {
                     }
                 }
             }
+        }
+        if health_missing && stems.is_empty() {
+            if alive {
+                return Ok(HealthReport::loading());
+            }
+            anyhow::bail!("engine pid {} is not running", handle.pid);
         }
         Ok(HealthReport { ready: true, stems })
     }
@@ -510,14 +528,41 @@ pub fn http_get(base: &str, path: &str, timeout: Duration) -> Option<(u16, Strin
     .ok()?;
     let mut raw = Vec::new();
     let _ = stream.read_to_end(&mut raw);
-    let text = String::from_utf8_lossy(&raw);
-    let status_line = text.lines().next()?;
+    let split = raw.windows(4).position(|w| w == b"\r\n\r\n");
+    let (head, body) = match split {
+        Some(at) => (&raw[..at], &raw[at + 4..]),
+        None => (&raw[..], &[][..]),
+    };
+    let head = String::from_utf8_lossy(head);
+    let status_line = head.lines().next()?;
     let status = status_line.split_whitespace().nth(1)?.parse().ok()?;
-    let body = text
-        .split_once("\r\n\r\n")
-        .map(|(_, body)| body.to_string())
-        .unwrap_or_default();
-    Some((status, body))
+    let chunked = head.lines().any(|line| {
+        line.split_once(':').is_some_and(|(name, value)| {
+            name.trim().eq_ignore_ascii_case("transfer-encoding")
+                && value.to_ascii_lowercase().contains("chunked")
+        })
+    });
+    let body = if chunked { dechunk(body) } else { body.to_vec() };
+    Some((status, String::from_utf8_lossy(&body).into_owned()))
+}
+
+/// Decode an HTTP/1.1 chunked body on raw bytes (chunk sizes are byte counts
+/// and may split a UTF-8 character). Best effort: stops at the last complete
+/// chunk.
+fn dechunk(mut body: &[u8]) -> Vec<u8> {
+    let mut out = Vec::new();
+    while let Some(line_end) = body.windows(2).position(|w| w == b"\r\n") {
+        let size_line = String::from_utf8_lossy(&body[..line_end]);
+        let size = size_line.split(';').next().unwrap_or("").trim();
+        let Ok(size) = usize::from_str_radix(size, 16) else { break };
+        let rest = &body[line_end + 2..];
+        if size == 0 || rest.len() < size {
+            break;
+        }
+        out.extend_from_slice(&rest[..size]);
+        body = rest[size..].strip_prefix(b"\r\n").unwrap_or(&rest[size..]);
+    }
+    out
 }
 
 /// Convenience for tests/tools: is `program` runnable on this host?
@@ -613,6 +658,125 @@ mod tests {
         let _ = child.kill();
         let _ = child.wait();
         assert!(found, "the child pid must appear in /proc/<self>/children");
+    }
+
+    /// A fake engine: `/health` 404 (Crucible's answer), `/v1/models` 200.
+    /// Returns its endpoint and the paths it was asked for.
+    fn engine_without_health() -> (String, std::sync::Arc<std::sync::Mutex<Vec<String>>>) {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let endpoint = format!("http://127.0.0.1:{}", listener.local_addr().unwrap().port());
+        let seen = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let log = std::sync::Arc::clone(&seen);
+        std::thread::spawn(move || {
+            for stream in listener.incoming() {
+                let Ok(mut stream) = stream else { break };
+                let mut head = Vec::new();
+                let mut buf = [0u8; 1024];
+                while !head.windows(4).any(|w| w == b"\r\n\r\n") {
+                    match stream.read(&mut buf) {
+                        Ok(0) | Err(_) => break,
+                        Ok(n) => head.extend_from_slice(&buf[..n]),
+                    }
+                }
+                let head = String::from_utf8_lossy(&head).to_string();
+                let path = head.split_whitespace().nth(1).unwrap_or("").to_string();
+                log.lock().unwrap().push(path.clone());
+                let (status, body) = if path == "/v1/models" {
+                    ("200 OK", r#"{"data":[{"id":"glm"}]}"#)
+                } else {
+                    ("404 Not Found", r#"{"error":"not_found"}"#)
+                };
+                let response = format!(
+                    "HTTP/1.1 {status}\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                let _ = stream.write_all(response.as_bytes());
+            }
+        });
+        (endpoint, seen)
+    }
+
+    #[test]
+    fn a_live_engine_without_health_is_ready_and_health_is_not_asked_again() {
+        let (endpoint, seen) = engine_without_health();
+        let adapter = NativeLlamaCppAdapter::new();
+        let handle = EngineHandle {
+            pid: std::process::id(),
+            endpoint: endpoint.clone(),
+            started_at: 0,
+            scope_name: None,
+        };
+        for _ in 0..3 {
+            let report = adapter.health(&endpoint, &handle).unwrap();
+            assert!(report.ready, "a working /v1/models means ready, not loading");
+            assert!(report.stems.contains("glm"));
+        }
+        let paths = seen.lock().unwrap().clone();
+        assert_eq!(paths.iter().filter(|p| *p == "/health").count(), 1, "{paths:?}");
+    }
+
+    #[test]
+    fn a_replacement_engine_on_the_same_port_is_asked_for_health_afresh() {
+        let (endpoint, seen) = engine_without_health();
+        let adapter = NativeLlamaCppAdapter::new();
+        let mut first = EngineHandle { pid: std::process::id(), endpoint: endpoint.clone(), started_at: 0, scope_name: None };
+        assert!(adapter.health(&endpoint, &first).unwrap().ready);
+        let mut replacement = std::process::Command::new("sleep").arg("30").spawn().unwrap();
+        first.pid = replacement.id();
+        assert!(adapter.health(&endpoint, &first).unwrap().ready);
+        let _ = replacement.kill();
+        let _ = replacement.wait();
+        let paths = seen.lock().unwrap().clone();
+        assert_eq!(paths.iter().filter(|p| *p == "/health").count(), 2, "{paths:?}");
+    }
+
+    #[test]
+    fn an_engine_without_health_and_an_empty_catalog_is_still_loading() {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let endpoint = format!("http://127.0.0.1:{}", listener.local_addr().unwrap().port());
+        std::thread::spawn(move || {
+            for stream in listener.incoming() {
+                let Ok(mut stream) = stream else { break };
+                let mut buf = [0u8; 1024];
+                let _ = stream.read(&mut buf);
+                let text = String::from_utf8_lossy(&buf).to_string();
+                let response = if text.starts_with("GET /v1/models") {
+                    "HTTP/1.1 200 OK\r\ncontent-length: 11\r\nconnection: close\r\n\r\n{\"data\":[]}"
+                } else {
+                    "HTTP/1.1 404 Not Found\r\ncontent-length: 0\r\nconnection: close\r\n\r\n"
+                };
+                let _ = stream.write_all(response.as_bytes());
+            }
+        });
+        let adapter = NativeLlamaCppAdapter::new();
+        let handle = EngineHandle { pid: std::process::id(), endpoint: endpoint.clone(), started_at: 0, scope_name: None };
+        assert!(!adapter.health(&endpoint, &handle).unwrap().ready);
+    }
+
+    #[test]
+    fn a_live_engine_whose_catalog_fails_is_still_loading() {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let endpoint = format!("http://127.0.0.1:{}", listener.local_addr().unwrap().port());
+        std::thread::spawn(move || {
+            for stream in listener.incoming() {
+                let Ok(mut stream) = stream else { break };
+                let mut buf = [0u8; 1024];
+                let _ = stream.read(&mut buf);
+                let _ = stream.write_all(b"HTTP/1.1 404 Not Found\r\ncontent-length: 0\r\nconnection: close\r\n\r\n");
+            }
+        });
+        let adapter = NativeLlamaCppAdapter::new();
+        let handle = EngineHandle { pid: std::process::id(), endpoint: endpoint.clone(), started_at: 0, scope_name: None };
+        assert!(!adapter.health(&endpoint, &handle).unwrap().ready);
+    }
+
+    #[test]
+    fn a_chunked_body_is_decoded() {
+        assert_eq!(dechunk(b"5\r\n{\"a\":\r\n3;x=1\r\n12}\r\n0\r\n\r\n"), b"{\"a\":12}");
+        assert_eq!(dechunk(b"ff\r\nshort"), b"");
+        // A chunk boundary inside a UTF-8 character (\u{e9} = c3 a9).
+        let split = [b"1\r\n\xc3\r\n1\r\n\xa9\r\n0\r\n\r\n".as_slice()].concat();
+        assert_eq!(String::from_utf8(dechunk(&split)).unwrap(), "\u{e9}");
     }
 
     #[test]

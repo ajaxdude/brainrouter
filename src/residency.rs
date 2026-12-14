@@ -225,16 +225,27 @@ pub async fn poll_shim(
         observed_at: chrono::Utc::now().to_rfc3339(),
         ..ResidencyView::default()
     };
+    if !crate::endpoint_support::claim_running_probe(llama_swap_url) {
+        view.shim_error = Some("llama-swap /running: not served (HTTP 404); rechecked every 60 s".into());
+        return view;
+    }
     match client
         .get(format!("{}/running", llama_swap_url.trim_end_matches('/')))
         .timeout(std::time::Duration::from_secs(3))
         .send()
         .await
     {
-        Ok(response) => match response.json::<serde_json::Value>().await {
+        Ok(response) if response.status() == reqwest::StatusCode::NOT_FOUND => {
+            crate::endpoint_support::note_running_status(llama_swap_url, 404);
+            view.shim_error = Some("llama-swap /running: not served (HTTP 404); rechecked every 60 s".into());
+        }
+        Ok(response) => {
+            crate::endpoint_support::note_running_status(llama_swap_url, response.status().as_u16());
+            match response.json::<serde_json::Value>().await {
             Ok(json) => view.residents = observe_shim(&json, catalog),
             Err(e) => view.shim_error = Some(format!("llama-swap /running decode: {e}")),
-        },
+            }
+        }
         Err(e) => view.shim_error = Some(format!("llama-swap /running: {e}")),
     }
     view

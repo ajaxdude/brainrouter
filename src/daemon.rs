@@ -39,15 +39,17 @@ struct SlotProgress {
 /// Poll llama-swap /running for the active llama-server proxy, then its /slots
 /// array for prompt-prefill and generation progress.
 async fn fetch_slots(client: &reqwest::Client, ls_url: &str) -> Option<SlotProgress> {
-    let running = client
-        .get(format!("{}/running", ls_url))
+    if !endpoint_support::claim_running_probe(ls_url) {
+        return None;
+    }
+    let response = client
+        .get(format!("{}/running", endpoint_support::management_base(ls_url)))
         .timeout(std::time::Duration::from_secs(3))
         .send()
         .await
-        .ok()?
-        .json::<serde_json::Value>()
-        .await
         .ok()?;
+    endpoint_support::note_running_status(ls_url, response.status().as_u16());
+    let running = response.json::<serde_json::Value>().await.ok()?;
     let active_model = running["running"][0]["model"]
         .as_str()
         .unwrap_or("")
@@ -1422,6 +1424,60 @@ mod slot_progress_tests {
         assert!(fetch_slots(&client, &endpoint).await.is_none());
         assert!(fetch_slots(&client, &endpoint).await.is_none());
         assert_eq!(slot_requests.load(Ordering::SeqCst), 1);
+
+        server.abort();
+    }
+
+    /// Crucible has no llama-swap management API: its `/running` 404s. The
+    /// 1 Hz slot poller asked it every second (a journal line per 404 on the
+    /// engine); it now asks once and skips it for the recheck window.
+    #[tokio::test]
+    async fn slot_polling_skips_a_running_endpoint_that_404s() {
+        use bytes::Bytes;
+        use http_body_util::Full;
+        use hyper::body::Incoming;
+        use hyper::server::conn::http1;
+        use hyper::service::service_fn;
+        use hyper::{Request, Response, StatusCode};
+        use hyper_util::rt::TokioIo;
+        use std::convert::Infallible;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use tokio::net::TcpListener;
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let endpoint = format!("http://{}", listener.local_addr().unwrap());
+        let running_requests = std::sync::Arc::new(AtomicUsize::new(0));
+        let server_requests = running_requests.clone();
+        let server = tokio::spawn(async move {
+            loop {
+                let (stream, _) = listener.accept().await.unwrap();
+                let running_requests = server_requests.clone();
+                tokio::spawn(async move {
+                    let service = service_fn(move |request: Request<Incoming>| {
+                        if request.uri().path() == "/running" {
+                            running_requests.fetch_add(1, Ordering::SeqCst);
+                        }
+                        async move {
+                            Ok::<_, Infallible>(
+                                Response::builder()
+                                    .status(StatusCode::NOT_FOUND)
+                                    .body(Full::new(Bytes::from("{}")))
+                                    .unwrap(),
+                            )
+                        }
+                    });
+                    let _ = http1::Builder::new()
+                        .serve_connection(TokioIo::new(stream), service)
+                        .await;
+                });
+            }
+        });
+        let client = reqwest::Client::builder().no_proxy().build().unwrap();
+
+        for _ in 0..5 {
+            assert!(fetch_slots(&client, &endpoint).await.is_none());
+        }
+        assert_eq!(running_requests.load(Ordering::SeqCst), 1);
 
         server.abort();
     }

@@ -3137,11 +3137,15 @@ async fn service_health(
                 return !status.models.iter().any(|m| m.state == "failed");
             }
             let shim = llama_swap_url.trim_end_matches('/');
+            if !crate::endpoint_support::claim_running_probe(shim) {
+                return catalog_health(shim, timeout).await == "healthy";
+            }
             match VERSION_CLIENT
                 .get(format!("{shim}/running"))
                 .timeout(timeout)
                 .send()
                 .await
+                .inspect(|r| crate::endpoint_support::note_running_status(shim, r.status().as_u16()))
             {
                 Ok(r) if r.status().is_success() => true,
                 // Reachable but without llama-swap's management API (a plain
@@ -3189,8 +3193,17 @@ async fn service_health(
                 };
             }
             let shim = llama_swap_url.trim_end_matches('/');
+            if !crate::endpoint_support::claim_running_probe(shim) {
+                return catalog_health(shim, timeout).await;
+            }
             let running_url = format!("{shim}/running");
-            let resp = match VERSION_CLIENT.get(&running_url).timeout(timeout).send().await {
+            let resp = match VERSION_CLIENT
+                .get(&running_url)
+                .timeout(timeout)
+                .send()
+                .await
+                .inspect(|r| crate::endpoint_support::note_running_status(shim, r.status().as_u16()))
+            {
                 Ok(r) if r.status().is_success() => r,
                 // No management API (non-llama-swap upstream): the tri-state
                 // collapses to healthy/unhealthy, since "no model resident" is
@@ -3264,8 +3277,12 @@ async fn service_health(
 
 /// Poll llama-swap /running for the active model's name, display name, state, and proxy URL.
 async fn poll_llama_swap_running(llama_swap_url: &str) -> Option<(String, String, String, String)> {
-    let url = format!("{}/running", llama_swap_url);
+    if !crate::endpoint_support::claim_running_probe(llama_swap_url) {
+        return None;
+    }
+    let url = format!("{}/running", crate::endpoint_support::management_base(llama_swap_url));
     let resp = VERSION_CLIENT.get(&url).timeout(std::time::Duration::from_secs(2)).send().await.ok()?;
+    crate::endpoint_support::note_running_status(llama_swap_url, resp.status().as_u16());
     let data: serde_json::Value = resp.json().await.ok()?;
     let entry = data.get("running")?.as_array()?.first()?;
     let name = entry.get("model")?.as_str()?.to_string();
@@ -3299,8 +3316,12 @@ async fn poll_llama_server_health(proxy_url: &str) -> Option<f32> {
 /// which only counts tokens in the *current chunk*, so the dashboard
 /// progress bar saw sawtooth jumps instead of steady progress.
 async fn poll_llama_swap_slot(llama_swap_url: &str) -> Option<(bool, u64, u64)> {
-    let running_url = format!("{}/running", llama_swap_url);
+    if !crate::endpoint_support::claim_running_probe(llama_swap_url) {
+        return None;
+    }
+    let running_url = format!("{}/running", crate::endpoint_support::management_base(llama_swap_url));
     let resp = VERSION_CLIENT.get(&running_url).timeout(std::time::Duration::from_secs(2)).send().await.ok()?;
+    crate::endpoint_support::note_running_status(llama_swap_url, resp.status().as_u16());
     let data: serde_json::Value = resp.json().await.ok()?;
     let entry = data.get("running")?.as_array()?.first()?;
     let proxy = entry.get("proxy")?.as_str()?.to_string();

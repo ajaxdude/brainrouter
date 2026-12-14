@@ -415,6 +415,16 @@ async fn fetch_json(client: &reqwest::Client, url: &str) -> Result<Value, String
     response_json(response).await
 }
 
+/// llama-swap `/running`, skipped for a minute after it 404s.
+async fn fetch_running(client: &reqwest::Client, base: &str, url: &str) -> Result<Value, String> {
+    if !endpoint_support::claim_running_probe(base) {
+        return Err("Backend does not serve /running".into());
+    }
+    let response = client.get(url).send().await.map_err(|error| error.to_string())?;
+    endpoint_support::note_running_status(base, response.status().as_u16());
+    response_json(response).await
+}
+
 async fn fetch_props(client: &reqwest::Client, endpoint: &str) -> Result<Value, String> {
     let endpoint = endpoint.trim_end_matches('/');
     if endpoint_support::is_unsupported(endpoint, "/props") {
@@ -551,10 +561,10 @@ fn poll_backend_native(
 
 async fn poll_backend(client: &reqwest::Client, url: &str) -> BackendSnapshot {
     let catalog_url = format!("{url}/v1/models");
-    let running_url = format!("{url}/running");
+    let running_url = format!("{}/running", endpoint_support::management_base(url));
     let (catalog, running) = tokio::join!(
         fetch_json(client, &catalog_url),
-        fetch_json(client, &running_url)
+        fetch_running(client, url, &running_url)
     );
     let mut snapshot = BackendSnapshot {
         sampled_at: Some(Utc::now()),
