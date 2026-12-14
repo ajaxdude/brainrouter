@@ -318,6 +318,31 @@ fn swap_busy_response(error: &anyhow::Error) -> Option<Response<Full<Bytes>>> {
     ))
 }
 
+/// Every cloud hop failed and cloud chat may not run locally: 429 when a hop
+/// was rate limited, else 503, with `Retry-After` either way.
+fn cloud_exhausted_response(exhausted: &crate::router::CloudChatExhausted) -> Response<Full<Bytes>> {
+    let status = if exhausted.rate_limited {
+        StatusCode::TOO_MANY_REQUESTS
+    } else {
+        StatusCode::SERVICE_UNAVAILABLE
+    };
+    let mut response = json_response(
+        status,
+        &serde_json::json!({
+            "error": {
+                "message": exhausted.to_string(),
+                "type": if exhausted.rate_limited { "rate_limit_error" } else { "service_unavailable" },
+                "code": "cloud_chain_exhausted",
+            }
+        }),
+    );
+    response.headers_mut().insert(
+        hyper::header::RETRY_AFTER,
+        hyper::header::HeaderValue::from(exhausted.retry_after_secs),
+    );
+    response
+}
+
 /// v2 L4 import source path: the daemon's configured llama-swap config, or an
 /// explicit `path` confined to the caller's HOME (never an arbitrary read).
 fn engines_import_path(
@@ -2568,6 +2593,9 @@ async fn handle_chat_completion(
             }
             if let Some(response) = swap_busy_response(&error) {
                 return Ok(into_unsync(response));
+            }
+            if let Some(exhausted) = error.downcast_ref::<crate::router::CloudChatExhausted>() {
+                return Ok(into_unsync(cloud_exhausted_response(exhausted)));
             }
             // v2 L6 rule (c): a multi-match/no-provider selector resolution is
             // an explicit client error (naming the providers), not a backend

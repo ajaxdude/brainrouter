@@ -45,6 +45,55 @@ pub struct BrainrouterConfig {
     /// migration writes the block with the documented defaults.
     #[serde(default)]
     pub strixite: StrixiteConfig,
+    /// Proxy chat on the `cloud` selectors: the cloud failover chain, and
+    /// whether a cloud chat that fails on every cloud hop may still run on
+    /// the local `fallback_model`. Absent block = the v1 single cloud hop
+    /// followed by the local hop.
+    #[serde(default)]
+    pub cloud: CloudChatConfig,
+}
+
+/// `cloud:` section — failover for proxy chat that names a cloud selector
+/// (`cloud`, `cloud/<provider>/<model>`). Review-loop calls keep their own
+/// `review.fallback_chain` / `review.allow_local_fallback` and ignore this.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct CloudChatConfig {
+    /// Cloud selectors tried in order, one attempt each, after the requested
+    /// cloud target fails (rate limit, spent credits, open breaker, outage).
+    #[serde(default)]
+    pub fallback_chain: Vec<String>,
+    /// Let a cloud chat that failed on every cloud hop run on the local
+    /// `fallback_model`. Off: the caller gets 429/503 with `Retry-After`
+    /// instead, so cloud traffic never lands on the local engine.
+    #[serde(default = "default_cloud_local_fallback")]
+    pub local_fallback: bool,
+}
+
+fn default_cloud_local_fallback() -> bool {
+    true
+}
+
+impl Default for CloudChatConfig {
+    fn default() -> Self {
+        CloudChatConfig {
+            fallback_chain: Vec::new(),
+            local_fallback: default_cloud_local_fallback(),
+        }
+    }
+}
+
+impl CloudChatConfig {
+    pub fn validate(&self) -> Result<()> {
+        for sel in &self.fallback_chain {
+            let choice = crate::roles::ModelChoice::from_selector(sel)
+                .map_err(|e| anyhow::anyhow!("cloud.fallback_chain: {e}"))?;
+            if choice.backend() != "cloud" {
+                bail!("cloud.fallback_chain members must be cloud selectors (cloud/...), got {sel:?}");
+            }
+        }
+        Ok(())
+    }
 }
 
 /// P5 Part B `strixite:` section. Every scalar is `Option`: unset means
@@ -896,6 +945,8 @@ pub fn validate(config: &mut BrainrouterConfig, path: &Path) -> Result<()> {
             }
         }
     }
+
+    config.cloud.validate()?;
 
     // Validate manifest.base_url. Post-`v2.0-p6` the YAML block is removed
     // (the provider record owns the URL), so only a present value is checked;

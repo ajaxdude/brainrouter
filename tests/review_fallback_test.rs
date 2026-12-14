@@ -223,6 +223,15 @@ fn router_with(
     cards: Arc<RoleCardStore>,
     health: Arc<HealthTracker>,
 ) -> Arc<Router> {
+    Arc::new(build_router(fleet_url, cards, health, fleet(fleet_url)))
+}
+
+fn build_router(
+    fleet_url: &str,
+    cards: Arc<RoleCardStore>,
+    health: Arc<HealthTracker>,
+    providers: Arc<ProviderStore>,
+) -> Router {
     let classifier = Arc::new(Classifier::new(
         format!("{fleet_url}/classifier"),
         "default-local".into(),
@@ -243,10 +252,10 @@ fn router_with(
         classifier,
         None,
     ));
-    Arc::new(Router::new(RouterArgs {
+    Router::new(RouterArgs {
         slot,
         cards,
-        providers: fleet(fleet_url),
+        providers,
         credentials: Arc::new(brainrouter::credentials::CredentialStore::in_memory()),
         budget: Arc::new(brainrouter::provider_budget::ProviderBudget::in_memory()),
         llama_swap: Arc::new(brainrouter::provider::openai::OpenAiProvider::new(
@@ -269,7 +278,7 @@ fn router_with(
         prompt_rewrite: Arc::new(AtomicBool::new(false)),
         llama_swap_config_path: None,
         serving_identities: None,
-    }))
+    })
 }
 
 struct Dir(std::path::PathBuf);
@@ -1136,4 +1145,81 @@ async fn a_review_that_never_finishes_escalates_at_its_deadline() {
     assert_eq!(session.escalation_reason, Some(brainrouter::session::EscalationReason::LlmError));
     assert!(session.llm_feedback.as_deref().unwrap_or_default().contains("deadline"), "{session:?}");
     assert!(started.elapsed().as_secs() < 10);
+}
+
+
+/// Proxy chat on the bare `cloud` selector, served by a rate-limited
+/// Synthetic-style gateway (a `manifest`-kind auto provider), with the given
+/// `cloud:` policy. Returns the route result and every upstream dial.
+async fn cloud_chat(
+    policy: Option<brainrouter::config::CloudChatConfig>,
+    chain_member: &str,
+) -> (
+    anyhow::Result<(brainrouter::provider::ProviderResponse, brainrouter::router::RouteInfo)>,
+    Vec<(String, String)>,
+) {
+    isolate_user_state();
+    let fleet_srv = MockFleet::start().await;
+    let mut gateway = record("synthetic", format!("{}/limited/v1", fleet_srv.url));
+    gateway.kind = ProviderKind::Manifest;
+    gateway.auto = true;
+    let providers = Arc::new(ProviderStore::in_memory_with(vec![
+        gateway,
+        record("deep", format!("{}/deep/v1", fleet_srv.url)),
+        record("down", format!("{}/down/v1", fleet_srv.url)),
+    ]));
+    let cards = Arc::new(RoleCardStore::memory(Default::default()));
+    let mut router = build_router(&fleet_srv.url, cards, Arc::new(HealthTracker::new()), providers);
+    if let Some(mut policy) = policy {
+        policy.fallback_chain = vec![chain_member.to_string()];
+        router.install_cloud_chat(policy);
+    }
+    let request: brainrouter::types::ChatCompletionRequest = serde_json::from_value(json!({
+        "model": "cloud",
+        "stream": true,
+        "messages": [{"role": "user", "content": "hi"}]
+    }))
+    .unwrap();
+    let result = router
+        .route_tagged_role(request, None, String::new(), "test".into(), "main")
+        .await;
+    (result, fleet_srv.calls())
+}
+
+#[tokio::test]
+async fn rate_limited_cloud_chat_walks_the_cloud_chain_and_never_runs_locally() {
+    let policy = brainrouter::config::CloudChatConfig { fallback_chain: Vec::new(), local_fallback: false };
+    let (result, calls) = cloud_chat(Some(policy), "cloud/deep/deepseek-v4").await;
+    let (_, info) = result.expect("the chain member serves the chat");
+    assert_eq!(info.provider.as_deref(), Some("deep"));
+    assert_eq!(info.model_key, "deepseek-v4");
+    assert_eq!(info.failed_attempts.len(), 1, "the rate-limited hop is recorded");
+    assert_eq!(info.failed_attempts[0].provider, "synthetic");
+    let paths: Vec<&str> = calls.iter().map(|(path, _)| path.as_str()).collect();
+    assert_eq!(paths, vec!["/limited/v1/chat/completions", "/deep/v1/chat/completions"]);
+}
+
+#[tokio::test]
+async fn exhausted_cloud_chat_errors_with_retry_after_instead_of_running_locally() {
+    let policy = brainrouter::config::CloudChatConfig { fallback_chain: Vec::new(), local_fallback: false };
+    let (result, calls) = cloud_chat(Some(policy), "cloud/down/deepseek-v4").await;
+    let error = result.err().expect("every cloud hop failed");
+    let exhausted = error
+        .downcast_ref::<brainrouter::router::CloudChatExhausted>()
+        .expect("typed exhaustion error");
+    assert!(exhausted.rate_limited, "the gateway hop was a 429");
+    assert!(exhausted.retry_after_secs > 0);
+    assert_eq!(exhausted.hops.len(), 2);
+    assert!(
+        calls.iter().all(|(path, _)| !path.starts_with("/local")),
+        "cloud chat must never dial the local engine: {calls:?}"
+    );
+}
+
+#[tokio::test]
+async fn without_a_cloud_policy_cloud_chat_keeps_the_local_hop() {
+    let (result, calls) = cloud_chat(None, "").await;
+    let (_, info) = result.expect("the v1 local hop serves the chat");
+    assert_eq!(info.effective_provider.as_deref(), Some("llama-swap"));
+    assert!(calls.iter().any(|(path, _)| path.starts_with("/local")), "{calls:?}");
 }

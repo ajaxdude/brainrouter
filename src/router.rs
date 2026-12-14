@@ -94,6 +94,30 @@ impl std::fmt::Display for CloudReviewerUnavailable {
 
 impl std::error::Error for CloudReviewerUnavailable {}
 
+/// Proxy cloud chat failed on the requested target and every
+/// `cloud.fallback_chain` member, and `cloud.local_fallback` is off. The
+/// proxy answers 429 (a hop was rate limited) or 503 with `Retry-After`.
+#[derive(Debug)]
+pub struct CloudChatExhausted {
+    /// `(provider, reason)` per failed hop, in walk order.
+    pub hops: Vec<(String, String)>,
+    pub rate_limited: bool,
+    pub retry_after_secs: u64,
+}
+
+impl std::fmt::Display for CloudChatExhausted {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "every cloud route failed (local fallback is off for cloud chat):")?;
+        for (i, (provider, reason)) in self.hops.iter().enumerate() {
+            let sep = if i == 0 { " " } else { "; " };
+            write!(f, "{sep}`{provider}`: {reason}")?;
+        }
+        Ok(())
+    }
+}
+
+impl std::error::Error for CloudChatExhausted {}
+
 #[derive(Debug, Clone, Serialize)]
 pub struct SlotEvent {
     pub decision: DecisionEvent,
@@ -200,6 +224,9 @@ struct Resolution {
     /// calls carry the strictness in `allow_local_fallback` (v1 H3) and must
     /// not be double-strict.
     proxy_review_strict: bool,
+    /// Proxy traffic: a cloud selector walks `cloud.fallback_chain` and obeys
+    /// `cloud.local_fallback`. Review-loop calls carry their own chain.
+    cloud_chat_chain: bool,
 }
 
 /// v2 L6: one outbound adapter (wire family + resolved credential).
@@ -377,6 +404,8 @@ pub struct Router {
     /// never create proxy in-flight rows, so the router enters/leaves the
     /// span around its own response stream.
     active_consumers: Option<Arc<crate::active_consumers::ActiveConsumers>>,
+    /// `cloud:` failover policy for proxy chat on cloud selectors.
+    cloud_chat: crate::config::CloudChatConfig,
 }
 
 pub struct RouterArgs {
@@ -438,7 +467,13 @@ impl Router {
             native_providers: Mutex::new(HashMap::new()),
             swap_mode: crate::config::SwapMode::Shim,
             active_consumers: None,
+            cloud_chat: crate::config::CloudChatConfig::default(),
         }
+    }
+
+    /// Install the `cloud:` failover policy for proxy chat.
+    pub fn install_cloud_chat(&mut self, cloud_chat: crate::config::CloudChatConfig) {
+        self.cloud_chat = cloud_chat;
     }
 
     /// v2 L4: install the swap supervisor. Without it every local route is
@@ -825,6 +860,7 @@ impl Router {
             project,
             via_subs,
             proxy_review_strict: role == Role::Review,
+            cloud_chat_chain: true,
         };
         self.route_resolved(request, session_id, cwd, user_agent, resolution, true, true, None).await
     }
@@ -868,6 +904,7 @@ impl Router {
             project: None,
             via_subs: false,
             proxy_review_strict: false,
+            cloud_chat_chain: false,
         };
         // The reviewer's managed hop honors the caller's strictness flag
         // (v1: `route_with_choice(..., allow_local_fallback=false)`).
@@ -936,12 +973,12 @@ impl Router {
                     "cloud-direct",
                     "cloud",
                     None,
-                    self.route_cloud(
+                    self.route_cloud_chat(
                         request,
                         allow_local_fallback && !resolution.proxy_review_strict,
                         role_str,
                         None,
-                        None,
+                        resolution.cloud_chat_chain,
                     )
                     .await,
                 )
@@ -953,12 +990,12 @@ impl Router {
                     "cloud-direct",
                     "cloud",
                     None,
-                    self.route_cloud(
+                    self.route_cloud_chat(
                         request,
                         allow_local_fallback && !resolution.proxy_review_strict,
                         role_str,
                         Some(model),
-                        None,
+                        resolution.cloud_chat_chain,
                     )
                     .await,
                 )
@@ -1637,6 +1674,96 @@ impl Router {
             None => return (None, None),
         };
         (Some("ready".to_string()), Some(source.to_string()))
+    }
+
+    /// Proxy chat on a cloud selector: the requested cloud target, then each
+    /// `cloud.fallback_chain` member once, and the local `fallback_model` hop
+    /// only when `cloud.local_fallback` (and the caller) allow it. With no
+    /// chain and local fallback on, this is exactly [`Self::route_cloud`].
+    async fn route_cloud_chat(
+        &self,
+        request: ChatCompletionRequest,
+        allow_local_fallback: bool,
+        role: &str,
+        cloud_model: Option<String>,
+        use_chain: bool,
+    ) -> Result<(ProviderResponse, RouteInfo)> {
+        let policy = &self.cloud_chat;
+        if !use_chain || (policy.fallback_chain.is_empty() && policy.local_fallback) {
+            return self
+                .route_cloud(request, allow_local_fallback, role, cloud_model, None)
+                .await;
+        }
+        let local_ok = allow_local_fallback && policy.local_fallback;
+        let mut targets: Vec<Option<String>> = vec![cloud_model];
+        for sel in &policy.fallback_chain {
+            let member = match parse_selector(sel) {
+                Selector::Cloud => None,
+                Selector::CloudId(model) => Some(model),
+                _ => continue,
+            };
+            if !targets.contains(&member) {
+                targets.push(member);
+            }
+        }
+        let last = targets.len() - 1;
+        let mut failed: Vec<FailedAttempt> = Vec::new();
+        let mut hops: Vec<(String, String)> = Vec::new();
+        let mut rate_limited = false;
+        let mut circuit_open = false;
+        for (index, target) in targets.into_iter().enumerate() {
+            let local_here = local_ok && index == last;
+            let label = target.clone().unwrap_or_else(|| "auto".to_string());
+            match self
+                .route_cloud(request.clone(), local_here, role, target, None)
+                .await
+            {
+                Ok((response, mut info)) => {
+                    failed.append(&mut info.failed_attempts);
+                    info.failed_attempts = failed;
+                    return Ok((response, info));
+                }
+                Err(error) => match error.downcast::<CloudReviewerUnavailable>() {
+                    Ok(unavailable) => {
+                        let reason = unavailable.reason.to_ascii_lowercase();
+                        rate_limited |= reason.contains("429") || reason.contains("rate limit");
+                        circuit_open |= unavailable.circuit_open;
+                        if index < last {
+                            warn!(provider = %unavailable.provider, reason = %unavailable.reason, "cloud chat hop failed; trying the next cloud.fallback_chain member");
+                        }
+                        failed.push(FailedAttempt {
+                            stage: Stage::CloudPrimary,
+                            provider: unavailable.provider.clone(),
+                            model_key: label,
+                            error: unavailable.reason.clone(),
+                            hop: None,
+                        });
+                        hops.push((unavailable.provider, unavailable.reason));
+                    }
+                    // The requested target's own errors (an ambiguous explicit
+                    // selector is a 4xx) and the local leg's errors surface as is.
+                    Err(error) if index == 0 || local_here => return Err(error),
+                    // A chain member that cannot resolve is one failed hop.
+                    Err(error) => {
+                        warn!(member = %label, error = %error, "cloud.fallback_chain member unusable");
+                        hops.push((label.clone(), error.to_string()));
+                        failed.push(FailedAttempt {
+                            stage: Stage::CloudPrimary,
+                            provider: label.clone(),
+                            model_key: label,
+                            error: error.to_string(),
+                            hop: None,
+                        });
+                    }
+                },
+            }
+        }
+        Err(anyhow::Error::new(CloudChatExhausted {
+            hops,
+            rate_limited,
+            // An open breaker stays open for its 60 s cooldown.
+            retry_after_secs: if circuit_open { 60 } else { 30 },
+        }))
     }
 
     /// v2 L6 cloud path: resolve the provider registry, try the cloud target

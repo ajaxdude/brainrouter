@@ -1004,6 +1004,7 @@ pub async fn run(args: ServeArgs) -> Result<()> {
     router_builder.install_swap(Arc::clone(&swap_scheduler));
     router_builder.install_swap_mode(config.swap.mode);
     router_builder.install_active_consumers(Arc::clone(&active_consumers));
+    router_builder.install_cloud_chat(config.cloud.clone());
     let router = Arc::new(router_builder);
 
     // Session manager (in-memory; ephemeral per process lifetime)
