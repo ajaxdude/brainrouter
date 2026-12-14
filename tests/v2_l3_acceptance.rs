@@ -364,6 +364,8 @@ fn l3_config_yaml(
         "bonsai": { "enabled": false, "fork_path": "/nonexistent/ray-l3-no-bonsai" },
         "review": {},
         "decision_model": decision_model,
+        // v1 parity: cloud chat keeps its managed local hop (off by default).
+        "cloud": { "local_fallback": true },
     }))
     .unwrap()
 }

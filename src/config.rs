@@ -47,8 +47,9 @@ pub struct BrainrouterConfig {
     pub strixite: StrixiteConfig,
     /// Proxy chat on the `cloud` selectors: the cloud failover chain, and
     /// whether a cloud chat that fails on every cloud hop may still run on
-    /// the local `fallback_model`. Absent block = the v1 single cloud hop
-    /// followed by the local hop.
+    /// the local `fallback_model`. Absent block = the requested cloud target
+    /// only, and no local hop: cloud chat runs locally only when
+    /// `cloud.local_fallback: true` says so.
     #[serde(default)]
     pub cloud: CloudChatConfig,
 }
@@ -64,14 +65,14 @@ pub struct CloudChatConfig {
     #[serde(default)]
     pub fallback_chain: Vec<String>,
     /// Let a cloud chat that failed on every cloud hop run on the local
-    /// `fallback_model`. Off: the caller gets 429/503 with `Retry-After`
-    /// instead, so cloud traffic never lands on the local engine.
+    /// `fallback_model`. Off (the default): the caller gets 429/503 with
+    /// `Retry-After` instead, so cloud traffic never lands on the local engine.
     #[serde(default = "default_cloud_local_fallback")]
     pub local_fallback: bool,
 }
 
 fn default_cloud_local_fallback() -> bool {
-    true
+    false
 }
 
 impl Default for CloudChatConfig {
@@ -84,8 +85,8 @@ impl Default for CloudChatConfig {
 }
 
 impl CloudChatConfig {
-    /// False for the v1 shape (no chain, local hop allowed), which routes
-    /// exactly as before this section existed.
+    /// False only for the v1 shape (no chain, `local_fallback: true`), which
+    /// routes exactly as before this section existed.
     pub fn is_active(&self) -> bool {
         !(self.fallback_chain.is_empty() && self.local_fallback)
     }

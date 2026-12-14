@@ -34,6 +34,7 @@ const ERROR_BODY_DEADLINE: Duration = Duration::from_secs(5);
 /// Read at most `ERROR_BODY_LIMIT` bytes of a non-success response body
 /// within `ERROR_BODY_DEADLINE`, returning whatever arrived.
 pub async fn read_error_body(response: reqwest::Response) -> String {
+    crate::router::note_hop_status(response.status().as_u16());
     read_error_body_with(response, ERROR_BODY_LIMIT, ERROR_BODY_DEADLINE).await
 }
 

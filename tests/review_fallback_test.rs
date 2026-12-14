@@ -132,6 +132,10 @@ impl MockFleet {
                                         } else {
                                             (200, runaway_thinking_sse(&body["model"]))
                                         }
+                                    } else if path.contains("/hang") {
+                                        // Never sends headers within any cloud budget.
+                                        tokio::time::sleep(std::time::Duration::from_secs(600)).await;
+                                        (200, approved_sse(&body["model"]))
                                     } else if path.contains("/slow") {
                                         tokio::time::sleep(std::time::Duration::from_millis(500)).await;
                                         (200, approved_sse(&body["model"]))
@@ -1158,15 +1162,30 @@ async fn cloud_chat(
     anyhow::Result<(brainrouter::provider::ProviderResponse, brainrouter::router::RouteInfo)>,
     Vec<(String, String)>,
 ) {
+    cloud_chat_via(None, policy, chain).await
+}
+
+/// [`cloud_chat`] with the `synthetic` Manifest gateway at `gateway_base`
+/// (default: the fleet's rate-limited `/limited/v1`).
+async fn cloud_chat_via(
+    gateway_base: Option<String>,
+    policy: Option<brainrouter::config::CloudChatConfig>,
+    chain: &[&str],
+) -> (
+    anyhow::Result<(brainrouter::provider::ProviderResponse, brainrouter::router::RouteInfo)>,
+    Vec<(String, String)>,
+) {
     isolate_user_state();
     let fleet_srv = MockFleet::start().await;
-    let mut gateway = record("synthetic", format!("{}/limited/v1", fleet_srv.url));
+    let gateway_base = gateway_base.unwrap_or_else(|| format!("{}/limited/v1", fleet_srv.url));
+    let mut gateway = record("synthetic", gateway_base);
     gateway.kind = ProviderKind::Manifest;
     gateway.auto = true;
     let providers = Arc::new(ProviderStore::in_memory_with(vec![
         gateway,
         record("deep", format!("{}/deep/v1", fleet_srv.url)),
         record("down", format!("{}/down/v1", fleet_srv.url)),
+        record("hang", format!("{}/hang/v1", fleet_srv.url)),
     ]));
     let cards = Arc::new(RoleCardStore::memory(Default::default()));
     let mut router = build_router(&fleet_srv.url, cards, Arc::new(HealthTracker::new()), providers);
@@ -1217,11 +1236,137 @@ async fn exhausted_cloud_chat_errors_with_retry_after_instead_of_running_locally
 }
 
 #[tokio::test]
-async fn without_a_cloud_policy_cloud_chat_keeps_the_local_hop() {
+async fn without_a_cloud_policy_cloud_chat_never_runs_locally() {
     let (result, calls) = cloud_chat(None, &[]).await;
-    let (_, info) = result.expect("the v1 local hop serves the chat");
-    assert_eq!(info.effective_provider.as_deref(), Some("llama-swap"));
-    assert!(calls.iter().any(|(path, _)| path.starts_with("/local")), "{calls:?}");
+    let error = match result {
+        Ok(_) => panic!("a rate-limited cloud chat must not be served locally"),
+        Err(error) => error,
+    };
+    let exhausted = error
+        .downcast_ref::<brainrouter::router::CloudChatExhausted>()
+        .expect("the caller gets the exhausted-cloud error");
+    assert!(exhausted.rate_limited);
+    assert!(!calls.iter().any(|(path, _)| path.starts_with("/local")), "{calls:?}");
+}
+
+/// Read one HTTP/1.1 request (head, then its Content-Length body); false if
+/// the peer closed first.
+async fn read_raw_request(socket: &mut tokio::net::TcpStream) -> bool {
+    use tokio::io::AsyncReadExt;
+    let mut request = Vec::new();
+    let mut buf = [0u8; 8192];
+    loop {
+        let n = socket.read(&mut buf).await.unwrap_or(0);
+        if n == 0 { return false; }
+        request.extend_from_slice(&buf[..n]);
+        if let Some(end) = request.windows(4).position(|w| w == b"\r\n\r\n") {
+            let head = String::from_utf8_lossy(&request[..end]).to_ascii_lowercase();
+            let length = head
+                .lines()
+                .find_map(|l| l.strip_prefix("content-length:").map(|v| v.trim().parse::<usize>().unwrap_or(0)))
+                .unwrap_or(0);
+            while request.len() < end + 4 + length {
+                let n = socket.read(&mut buf).await.unwrap_or(0);
+                if n == 0 { return false; }
+                request.extend_from_slice(&buf[..n]);
+            }
+            return true;
+        }
+    }
+}
+
+/// A Manifest gateway that answers 429 at once and never finishes the error
+/// body; returns its `/v1` base URL.
+async fn stalled_429_gateway() -> String {
+    use tokio::io::AsyncWriteExt;
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("http://{}/v1", listener.local_addr().unwrap());
+    tokio::spawn(async move {
+        while let Ok((mut socket, _)) = listener.accept().await {
+            tokio::spawn(async move {
+                if !read_raw_request(&mut socket).await { return; }
+                let head = "HTTP/1.1 429 Too Many Requests\r\ncontent-type: application/json\r\ncontent-length: 100\r\n\r\n";
+                let _ = socket.write_all(head.as_bytes()).await;
+                let _ = socket.flush().await;
+                tokio::time::sleep(std::time::Duration::from_secs(600)).await;
+            });
+        }
+    });
+    url
+}
+
+/// A Manifest gateway that sends 200 headers at once and its first SSE frame
+/// only after `delay`; returns its `/v1` base URL.
+async fn late_first_frame_gateway(delay: std::time::Duration) -> String {
+    use tokio::io::AsyncWriteExt;
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("http://{}/v1", listener.local_addr().unwrap());
+    tokio::spawn(async move {
+        while let Ok((mut socket, _)) = listener.accept().await {
+            tokio::spawn(async move {
+                if !read_raw_request(&mut socket).await { return; }
+                let head = "HTTP/1.1 200 OK\r\ncontent-type: text/event-stream\r\ntransfer-encoding: chunked\r\n\r\n";
+                if socket.write_all(head.as_bytes()).await.is_err() { return; }
+                let _ = socket.flush().await;
+                tokio::time::sleep(delay).await;
+                let body = approved_sse(&json!("late-model"));
+                let chunk = format!("{:x}\r\n{}\r\n0\r\n\r\n", body.len(), body);
+                let _ = socket.write_all(chunk.as_bytes()).await;
+                let _ = socket.flush().await;
+            });
+        }
+    });
+    url
+}
+
+#[tokio::test]
+async fn an_answered_manifest_hop_keeps_its_slow_first_frame_past_the_budget_share() {
+    let gateway = late_first_frame_gateway(std::time::Duration::from_secs(7)).await;
+    let policy = brainrouter::config::CloudChatConfig { fallback_chain: Vec::new(), local_fallback: false };
+    let (result, calls) = cloud_chat_via(Some(gateway), Some(policy), &["cloud/deep/deepseek-v4"]).await;
+    let (_, info) = result.expect("the healthy primary serves the chat");
+    assert_eq!(info.provider.as_deref(), Some("synthetic"));
+    assert!(info.failed_attempts.is_empty(), "the primary is not recorded as failed");
+    assert!(calls.is_empty(), "the chain member is not dialed: {calls:?}");
+}
+
+#[tokio::test]
+async fn a_429_cut_off_mid_error_body_still_counts_as_rate_limited() {
+    // Three hops: the primary's 4 s share ends inside the 5 s error-body read.
+    let gateway = stalled_429_gateway().await;
+    let policy = brainrouter::config::CloudChatConfig { fallback_chain: Vec::new(), local_fallback: false };
+    let (result, _) =
+        cloud_chat_via(Some(gateway), Some(policy), &["cloud/down/deepseek-v4", "cloud/hang/deepseek-v4"]).await;
+    let error = match result {
+        Ok(_) => panic!("no hop can serve the chat"),
+        Err(error) => error,
+    };
+    let exhausted = error
+        .downcast_ref::<brainrouter::router::CloudChatExhausted>()
+        .expect("the caller gets the exhausted-cloud error");
+    assert!(exhausted.rate_limited, "{exhausted}");
+}
+
+#[tokio::test]
+async fn a_stalled_cloud_hop_exhausts_inside_the_no_local_budget() {
+    let policy = brainrouter::config::CloudChatConfig { fallback_chain: Vec::new(), local_fallback: false };
+    let started = std::time::Instant::now();
+    let (result, calls) = cloud_chat(Some(policy), &["cloud/hang/deepseek-v4"]).await;
+    let elapsed = started.elapsed();
+    let error = match result {
+        Ok(_) => panic!("a hung chain member must not serve the chat"),
+        Err(error) => error,
+    };
+    let exhausted = error
+        .downcast_ref::<brainrouter::router::CloudChatExhausted>()
+        .expect("the caller gets the exhausted-cloud error");
+    assert!(exhausted.rate_limited, "the primary was rate limited");
+    assert_eq!(exhausted.hops.len(), 2);
+    assert!(
+        elapsed <= brainrouter::router::CLOUD_CHAT_NO_LOCAL_BUDGET + std::time::Duration::from_secs(1),
+        "the walk took {elapsed:?}"
+    );
+    assert!(!calls.iter().any(|(path, _)| path.starts_with("/local")), "{calls:?}");
 }
 
 #[tokio::test]

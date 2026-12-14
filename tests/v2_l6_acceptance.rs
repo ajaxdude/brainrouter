@@ -1648,6 +1648,8 @@ fn base_config(
         },
         "review": {},
         "decision_model": {"enabled": false, "kind": "heuristic"},
+        // v1 parity: cloud chat keeps its managed local hop (off by default).
+        "cloud": {"local_fallback": true},
     });
     if let Value::Object(map) = extra {
         for (k, v) in map {

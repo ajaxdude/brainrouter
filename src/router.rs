@@ -326,6 +326,59 @@ fn current_request_cancel() -> Option<Arc<crate::inflight::InflightHandle>> {
     REQUEST_CANCEL.try_with(|h| h.clone()).ok().flatten()
 }
 
+/// What a proxied request resolved to, as far as its response headers care.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RouteSignal {
+    /// Not resolved yet.
+    Pending,
+    /// A cloud walk with no local hop after it, ending by this deadline:
+    /// the handler holds headers until then, so exhaustion is a real status.
+    CloudWalk(tokio::time::Instant),
+    /// Anything else (local, auto, a cloud route that may still go local).
+    Other,
+}
+
+tokio::task_local! {
+    /// Set by the HTTP handlers; see [`RouteSignal`].
+    static ROUTE_SIGNAL: tokio::sync::watch::Sender<RouteSignal>;
+}
+
+/// Run `f` with a [`RouteSignal`] publisher.
+pub async fn with_route_signal<F: std::future::Future>(
+    tx: tokio::sync::watch::Sender<RouteSignal>,
+    f: F,
+) -> F::Output {
+    ROUTE_SIGNAL.scope(tx, f).await
+}
+
+fn publish_route_signal(signal: RouteSignal) {
+    let _ = ROUTE_SIGNAL.try_with(|tx| tx.send_replace(signal));
+}
+
+/// What one cloud-chat hop has heard from its upstream so far.
+#[derive(Default)]
+struct HopState {
+    /// A success response's headers arrived (only the first frame is pending).
+    headers: std::sync::atomic::AtomicBool,
+    /// A non-success status arrived (its error body may still be in flight).
+    status: std::sync::atomic::AtomicU16,
+}
+
+tokio::task_local! {
+    /// Scoped to one cloud-chat hop; see [`HopState`].
+    static HOP_STATE: Arc<HopState>;
+}
+
+fn note_hop_headers() {
+    let _ = HOP_STATE.try_with(|hop| hop.headers.store(true, std::sync::atomic::Ordering::SeqCst));
+}
+
+/// Called by the provider adapters on a non-success status, before they read
+/// its error body, so a hop cut mid-read still knows it was rate limited.
+pub(crate) fn note_hop_status(status: u16) {
+    let _ = HOP_STATE.try_with(|hop| hop.status.store(status, std::sync::atomic::Ordering::SeqCst));
+}
+
 /// Provider label for events: the residency source, not a generic "native".
 fn resident_provider_name(source: crate::residency::ResidentSource) -> &'static str {
     use crate::residency::ResidentSource;
@@ -856,6 +909,9 @@ impl Router {
                 compiled
             }
         };
+        if !matches!(target, Selector::Cloud | Selector::CloudId(_)) {
+            publish_route_signal(RouteSignal::Other);
+        }
         let resolution = Resolution {
             role,
             target,
@@ -1695,7 +1751,10 @@ impl Router {
         use_chain: bool,
     ) -> Result<(ProviderResponse, RouteInfo)> {
         let policy = &self.cloud_chat;
-        if !use_chain || !policy.is_active() {
+        // The v1 shortcut (single hop, then local) only when a local hop is
+        // actually allowed: a strict caller walks the no-local path instead.
+        if !use_chain || (!policy.is_active() && allow_local_fallback) {
+            publish_route_signal(RouteSignal::Other);
             return self
                 .route_cloud(request, allow_local_fallback, role, cloud_model, None)
                 .await;
@@ -1740,26 +1799,88 @@ impl Router {
         let (mut rate_limited, mut circuit_open, mut transient) = (false, false, false);
         let mut last_label = String::new();
         let last = plan.len() - 1;
+        let local_hop = allow_local_fallback && policy.local_fallback;
+        // No local hop: the whole walk shares one header budget, split over
+        // the hops still to dial, so exhaustion is a real status code.
+        let deadline = (!local_hop).then(|| tokio::time::Instant::now() + CLOUD_CHAT_NO_LOCAL_BUDGET);
+        publish_route_signal(match deadline {
+            Some(deadline) => RouteSignal::CloudWalk(deadline),
+            None => RouteSignal::Other,
+        });
+        // Set once an answered hop ran on past its share of the budget.
+        let mut overran = false;
         for (index, (target, pinned, provider, model)) in plan.into_iter().enumerate() {
             last_label = model.clone();
-            let attempt =
-                self.route_cloud_target(request.clone(), false, role, target, None, pinned);
+            let now = tokio::time::Instant::now();
+            let hop_budget = match deadline {
+                // An overrun that also spent the deadline already sent the
+                // handler down its deferred path: later hops get the full
+                // hop timeout instead of not being dialed.
+                Some(deadline) if overran && deadline <= now => CLOUD_CHAT_HOP_TIMEOUT,
+                Some(deadline) => {
+                    let left = deadline.saturating_duration_since(now);
+                    CLOUD_CHAT_HOP_TIMEOUT.min(left / (last - index + 1) as u32)
+                }
+                None => CLOUD_CHAT_HOP_TIMEOUT,
+            };
+            let hop = Arc::new(HopState::default());
+            let attempt = HOP_STATE.scope(
+                Arc::clone(&hop),
+                self.route_cloud_target(request.clone(), false, role, target, None, pinned),
+            );
+            tokio::pin!(attempt);
+            let timed_out = |budget: std::time::Duration| {
+                let status = hop.status.load(std::sync::atomic::Ordering::SeqCst);
+                anyhow::Error::new(CloudReviewerUnavailable {
+                    provider: provider.clone(),
+                    reason: if status != 0 {
+                        format!("HTTP {status}; its error body did not arrive within {:.1} s", budget.as_secs_f64())
+                    } else {
+                        format!("no response within {:.1} s", budget.as_secs_f64())
+                    },
+                    circuit_open: false,
+                    transient: true,
+                    rate_limited: status == 429,
+                })
+            };
             // Every cloud hop is bounded, so a stalled hop leaves the rest of
             // the chain (and the local hop, if allowed) time to answer.
-            let outcome = match tokio::time::timeout(CLOUD_CHAT_HOP_TIMEOUT, attempt).await {
-                Ok(outcome) => outcome,
-                Err(_) => {
-                    self.health.report_failure(&provider);
-                    Err(anyhow::Error::new(CloudReviewerUnavailable {
-                        provider: provider.clone(),
-                        reason: format!(
-                            "no response within {} s",
-                            CLOUD_CHAT_HOP_TIMEOUT.as_secs()
-                        ),
-                        circuit_open: false,
-                        transient: true,
-                        rate_limited: false,
-                    }))
+            let outcome = if hop_budget.is_zero() {
+                Err(anyhow::Error::new(CloudReviewerUnavailable {
+                    provider: provider.clone(),
+                    reason: "not dialed: the cloud header budget is spent".to_string(),
+                    circuit_open: false,
+                    transient: true,
+                    rate_limited: false,
+                }))
+            } else {
+                match tokio::time::timeout(hop_budget, &mut attempt).await {
+                    Ok(outcome) => outcome,
+                    // The upstream already answered and only its first frame
+                    // (the Manifest peek, bounded on its own) is pending: a
+                    // healthy slow start is not cut. Later hops keep the
+                    // walk's deadline while it has time left.
+                    Err(_) if hop.headers.load(std::sync::atomic::Ordering::SeqCst) => {
+                        overran = true;
+                        let rest = CLOUD_CHAT_HOP_TIMEOUT.saturating_sub(hop_budget);
+                        match tokio::time::timeout(rest, &mut attempt).await {
+                            Ok(outcome) => outcome,
+                            Err(_) => {
+                                self.health.report_failure(&provider);
+                                Err(timed_out(CLOUD_CHAT_HOP_TIMEOUT))
+                            }
+                        }
+                    }
+                    Err(_) => {
+                        // A full-length stall or a confirmed 429/5xx is the
+                        // provider's fault; a cut of a silent hop by this
+                        // request's shared budget leaves its breaker alone.
+                        let status = hop.status.load(std::sync::atomic::Ordering::SeqCst);
+                        if hop_budget == CLOUD_CHAT_HOP_TIMEOUT || status == 429 || status >= 500 {
+                            self.health.report_failure(&provider);
+                        }
+                        Err(timed_out(hop_budget))
+                    }
                 }
             };
             let (hop_provider, reason) = match outcome {
@@ -1797,7 +1918,7 @@ impl Router {
             });
             hops.push((hop_provider, reason));
         }
-        if allow_local_fallback && policy.local_fallback {
+        if local_hop {
             let (provider, reason) = hops.last().cloned().unwrap_or_default();
             let mut record = placeholder_cloud_record();
             record.id = provider;
@@ -1953,6 +2074,7 @@ impl Router {
             {
                 Ok(ProviderResponse::Stream(stream)) => match record.kind {
                     crate::providers::ProviderKind::Manifest => {
+                        note_hop_headers();
                         match peek_manifest_model(stream).await {
                             ManifestPeek::Accepted { stream, model } => {
                                 if let Some(model) = model {
@@ -2676,6 +2798,13 @@ pub fn read_llama_swap_ctx(path: &std::path::Path) -> Result<HashMap<String, u64
 /// Per-hop budget for each cloud hop of an active `cloud:` policy: response
 /// headers (and the manifest peek) must arrive within it.
 const CLOUD_CHAT_HOP_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(120);
+
+/// Whole-walk header budget for a cloud chat with no local hop after it. The
+/// HTTP handlers hold response headers until the walk ends, so this bounds
+/// how long a caller waits for headers; an exhausted walk answers as a real
+/// 429/503 with `Retry-After`. Cloud headers come back in about 1 s
+/// (DeepInfra, 30K-word prompt).
+pub const CLOUD_CHAT_NO_LOCAL_BUDGET: std::time::Duration = std::time::Duration::from_secs(12);
 
 /// The cloud target a `cloud.fallback_chain` selector names (`None` = the
 /// bare `cloud` gateway); `None` overall for a non-cloud selector.

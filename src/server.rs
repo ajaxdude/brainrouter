@@ -343,6 +343,20 @@ pub(crate) fn cloud_exhausted_response(exhausted: &crate::router::CloudChatExhau
     response
 }
 
+/// [`cloud_exhausted_response`] in the Anthropic Messages error shape.
+pub(crate) fn anthropic_cloud_exhausted_response(
+    exhausted: &crate::router::CloudChatExhausted,
+) -> Response<Full<Bytes>> {
+    let mut response = cloud_exhausted_response(exhausted);
+    let kind = if exhausted.rate_limited { "rate_limit_error" } else { "overloaded_error" };
+    let body = serde_json::json!({
+        "type": "error",
+        "error": { "type": kind, "message": exhausted.to_string() },
+    });
+    *response.body_mut() = Full::new(Bytes::from(body.to_string()));
+    response
+}
+
 /// v2 L4 import source path: the daemon's configured llama-swap config, or an
 /// explicit `path` confined to the caller's HOME (never an arbitrary read).
 fn engines_import_path(
@@ -2527,6 +2541,7 @@ async fn handle_chat_completion(
         handle.set_catalog_id(catalog_id);
     }
     let (tx, rx) = tokio::sync::oneshot::channel();
+    let (walk_tx, walk_rx) = tokio::sync::watch::channel(crate::router::RouteSignal::Pending);
     let provenance = Arc::new(std::sync::OnceLock::<Provenance>::new());
     let provenance_out = Arc::clone(&provenance);
     let routing_task = tokio::spawn(async move {
@@ -2534,10 +2549,10 @@ async fn handle_chat_completion(
         let result = tokio::select! {
             // v2 L4: the in-flight row travels into `ensure_with_cancel`, so
             // a routed queue/load wait aborts when the row is cancelled.
-            result = crate::router::with_request_cancel(
+            result = crate::router::with_route_signal(walk_tx, crate::router::with_request_cancel(
                 Some(cancel_row),
                 state.router.route_tagged_role(request, session_id, cwd, user_agent, &role),
-            ) => result,
+            )) => result,
             _ = handle.cancelled() => Err(anyhow::anyhow!("Request cancelled")),
         };
         let stream_result = result.map(|(resp, info)| {
@@ -2559,8 +2574,10 @@ async fn handle_chat_completion(
     // Slower resolutions (model loading — minutes) keep v1's deferred
     // headers: the stream commits 200 and the error arrives in-body, exactly
     // as before, so harness first-event timeouts never fire during a load.
-    let mut rx = Box::pin(rx);
-    match tokio::time::timeout(L3_FAST_FAIL_WINDOW, rx.as_mut()).await {
+    // A no-local cloud walk still running at the window's end is waited out
+    // (bounded by its own budget), so its exhaustion is a real 429/503.
+    let mut rx = rx;
+    match await_routing(&mut rx, &walk_rx).await {
         Ok(Ok(Ok(stream))) => {
             let stream_body = StreamBody::new(
                 stream
@@ -2591,11 +2608,12 @@ async fn handle_chat_completion(
                     },
                 )));
             }
-            if let Some(response) = swap_busy_response(&error) {
-                return Ok(into_unsync(response));
-            }
+            // Typed first: a hop's error text may mention the swap queue.
             if let Some(exhausted) = error.downcast_ref::<crate::router::CloudChatExhausted>() {
                 return Ok(into_unsync(cloud_exhausted_response(exhausted)));
+            }
+            if let Some(response) = swap_busy_response(&error) {
+                return Ok(into_unsync(response));
             }
             // v2 L6 rule (c): a multi-match/no-provider selector resolution is
             // an explicit client error (naming the providers), not a backend
@@ -2681,6 +2699,61 @@ impl Provenance {
 /// v2 L3: how long the proxy waits for the routing headline (connect /
 /// response-headline failure) before committing streamed 200 headers.
 const L3_FAST_FAIL_WINDOW: std::time::Duration = std::time::Duration::from_secs(15);
+/// Slack past a no-local cloud walk's deadline for the error to reach the handler.
+const CLOUD_WALK_GRACE: std::time::Duration = std::time::Duration::from_secs(2);
+
+type RoutingWait<T> =
+    Result<Result<T, tokio::sync::oneshot::error::RecvError>, tokio::time::error::Elapsed>;
+
+/// Chat completions: wait for the routing result for the fast-fail window,
+/// extended to the end of a no-local cloud walk still running at its close.
+async fn await_routing<T>(
+    rx: &mut tokio::sync::oneshot::Receiver<T>,
+    signal: &tokio::sync::watch::Receiver<crate::router::RouteSignal>,
+) -> RoutingWait<T> {
+    match tokio::time::timeout(L3_FAST_FAIL_WINDOW, &mut *rx).await {
+        Err(elapsed) => {
+            let current = *signal.borrow();
+            match current {
+                crate::router::RouteSignal::CloudWalk(deadline) => {
+                    tokio::time::timeout_at(deadline + CLOUD_WALK_GRACE, &mut *rx).await
+                }
+                _ => Err(elapsed),
+            }
+        }
+        done => done,
+    }
+}
+
+/// Messages: commit headers as soon as the route is known not to be a
+/// no-local cloud walk (`None`: defer, as before); wait out such a walk.
+async fn await_cloud_walk<T>(
+    rx: &mut tokio::sync::oneshot::Receiver<T>,
+    signal: &mut tokio::sync::watch::Receiver<crate::router::RouteSignal>,
+) -> Option<RoutingWait<T>> {
+    let window = tokio::time::sleep(L3_FAST_FAIL_WINDOW);
+    tokio::pin!(window);
+    loop {
+        let current = *signal.borrow_and_update();
+        match current {
+            crate::router::RouteSignal::Other => return None,
+            crate::router::RouteSignal::CloudWalk(deadline) => {
+                return Some(tokio::time::timeout_at(deadline + CLOUD_WALK_GRACE, &mut *rx).await)
+            }
+            crate::router::RouteSignal::Pending => {}
+        }
+        tokio::select! {
+            result = &mut *rx => return Some(Ok(result)),
+            changed = signal.changed() => {
+                if changed.is_err() {
+                    // The routing task ended; its result is (or never will be) in `rx`.
+                    return Some(Ok((&mut *rx).await));
+                }
+            }
+            _ = &mut window => return None,
+        }
+    }
+}
 
 /// Handle POST /v1/messages (Anthropic Messages API)
 ///
@@ -2738,13 +2811,14 @@ pub(crate) async fn anthropic_messages_from_bytes(
         handle.set_catalog_id(catalog_id);
     }
     let (tx, rx) = tokio::sync::oneshot::channel();
+    let (walk_tx, mut walk_rx) = tokio::sync::watch::channel(crate::router::RouteSignal::Pending);
     let routing_task = tokio::spawn(async move {
         let cancel_row = Arc::clone(&handle);
         let result = tokio::select! {
-            result = crate::router::with_request_cancel(
+            result = crate::router::with_route_signal(walk_tx, crate::router::with_request_cancel(
                 Some(cancel_row),
                 state.router.route_tagged_role(oai_request, session_id, cwd, user_agent, &role),
-            ) => result,
+            )) => result,
             _ = handle.cancelled() => Err(anyhow::anyhow!("Request cancelled")),
         };
         let stream_result = result.map(|(resp, info)| {
@@ -2758,6 +2832,31 @@ pub(crate) async fn anthropic_messages_from_bytes(
         });
         let _ = tx.send(stream_result);
     });
+
+    // Headers wait only while the route resolves and, for a no-local cloud
+    // walk, until it ends, so an exhausted walk answers 429/503 with
+    // `Retry-After` before any 200. Every other route commits its headers as
+    // soon as it is known, and streams exactly as before.
+    let mut rx = rx;
+    let rx = match await_cloud_walk(&mut rx, &mut walk_rx).await {
+        None => rx,
+        Some(outcome) => match outcome {
+        Ok(Ok(Err(error))) if error.downcast_ref::<crate::router::CloudChatExhausted>().is_some() => {
+            let exhausted = error
+                .downcast_ref::<crate::router::CloudChatExhausted>()
+                .expect("matched above");
+            return Ok(into_unsync(anthropic_cloud_exhausted_response(exhausted)));
+        }
+        Ok(outcome) => {
+            let (ready_tx, ready_rx) = tokio::sync::oneshot::channel();
+            if let Ok(result) = outcome {
+                let _ = ready_tx.send(result);
+            }
+            ready_rx
+        }
+        Err(_elapsed) => rx,
+        },
+    };
 
     let deferred = DeferredStream::new(
         rx,
@@ -6127,6 +6226,77 @@ mod tests {
             assert_eq!(response.status().as_u16(), status);
             assert_eq!(response.headers()["retry-after"], "30");
         }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn headers_wait_out_a_no_local_cloud_walk_but_not_other_routes() {
+        let started = tokio::time::Instant::now();
+        // A no-local walk that began at 10 s runs until 22 s and answers at 20 s.
+        use crate::router::RouteSignal;
+        let (tx, mut rx) = tokio::sync::oneshot::channel::<u8>();
+        let (walk_tx, walk_rx) = tokio::sync::watch::channel(RouteSignal::Pending);
+        tokio::spawn(async move {
+            tokio::time::sleep(std::time::Duration::from_secs(10)).await;
+            walk_tx.send_replace(RouteSignal::CloudWalk(
+                tokio::time::Instant::now() + crate::router::CLOUD_CHAT_NO_LOCAL_BUDGET,
+            ));
+            tokio::time::sleep(std::time::Duration::from_secs(10)).await;
+            let _ = tx.send(7);
+        });
+        assert_eq!(await_routing(&mut rx, &walk_rx).await.unwrap().unwrap(), 7);
+        assert_eq!(started.elapsed(), std::time::Duration::from_secs(20));
+
+        // Any other slow route defers at the window, as before.
+        let (_tx, mut rx) = tokio::sync::oneshot::channel::<u8>();
+        let (_walk_tx, walk_rx) = tokio::sync::watch::channel(RouteSignal::Pending);
+        let started = tokio::time::Instant::now();
+        assert!(await_routing(&mut rx, &walk_rx).await.is_err());
+        assert_eq!(started.elapsed(), L3_FAST_FAIL_WINDOW);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn messages_headers_wait_only_for_a_no_local_cloud_walk() {
+        use crate::router::RouteSignal;
+        // A route known to be something else commits headers at once.
+        let (_tx, mut rx) = tokio::sync::oneshot::channel::<u8>();
+        let (walk_tx, mut walk_rx) = tokio::sync::watch::channel(RouteSignal::Pending);
+        let started = tokio::time::Instant::now();
+        tokio::spawn(async move {
+            tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+            walk_tx.send_replace(RouteSignal::Other);
+            std::future::pending::<()>().await;
+        });
+        assert!(await_cloud_walk(&mut rx, &mut walk_rx).await.is_none());
+        assert_eq!(started.elapsed(), std::time::Duration::from_millis(5));
+
+        // A no-local cloud walk is waited out until it answers.
+        let (tx, mut rx) = tokio::sync::oneshot::channel::<u8>();
+        let (walk_tx, mut walk_rx) = tokio::sync::watch::channel(RouteSignal::Pending);
+        tokio::spawn(async move {
+            walk_tx.send_replace(RouteSignal::CloudWalk(
+                tokio::time::Instant::now() + crate::router::CLOUD_CHAT_NO_LOCAL_BUDGET,
+            ));
+            tokio::time::sleep(std::time::Duration::from_secs(11)).await;
+            let _ = tx.send(9);
+            std::future::pending::<()>().await;
+        });
+        let outcome = await_cloud_walk(&mut rx, &mut walk_rx).await.expect("waited");
+        assert_eq!(outcome.unwrap().unwrap(), 9);
+    }
+
+    #[tokio::test]
+    async fn exhausted_cloud_chat_on_messages_answers_anthropic_error_with_retry_after() {
+        let response = anthropic_cloud_exhausted_response(&crate::router::CloudChatExhausted {
+            hops: vec![("synthetic".into(), "429".into())],
+            rate_limited: true,
+            retry_after_secs: 60,
+        });
+        assert_eq!(response.status().as_u16(), 429);
+        assert_eq!(response.headers()["retry-after"], "60");
+        let body = http_body_util::BodyExt::collect(response.into_body()).await.unwrap().to_bytes();
+        let body: serde_json::Value = serde_json::from_slice(&body).unwrap();
+        assert_eq!(body["type"], "error");
+        assert_eq!(body["error"]["type"], "rate_limit_error");
     }
 
     use super::*;
