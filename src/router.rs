@@ -1700,21 +1700,23 @@ impl Router {
                 .route_cloud(request, allow_local_fallback, role, cloud_model, None)
                 .await;
         }
-        // Resolve the plan once: members dispatch exactly the provider and
-        // model resolved here (and previewed for LAN), deduplicated on it.
+        // Resolve the plan once: members dispatch exactly the target resolved
+        // here (never re-resolved), deduplicated on provider and model.
         let query = self.pool_query(&request, None);
         let records = self.providers.snapshot();
-        let mut plan: Vec<(Option<String>, String, String)> = Vec::new();
+        // (selector, pinned target, provider id, model) per hop.
+        type Hop = (Option<String>, Option<crate::providers::CloudTarget>, String, String);
+        let mut plan: Vec<Hop> = Vec::new();
         let mut dialed: Vec<(String, String)> = Vec::new();
         let primary = crate::providers::resolve_cloud_target(&records, cloud_model.as_deref(), &query).ok();
         match &primary {
             Some(resolved) => {
                 dialed.push((resolved.provider_id.clone(), resolved.model.clone()));
-                plan.push((cloud_model, resolved.provider_id.clone(), resolved.model.clone()));
+                plan.push((cloud_model, None, resolved.provider_id.clone(), resolved.model.clone()));
             }
             None => {
                 let label = cloud_model.clone().unwrap_or_else(|| "auto".to_string());
-                plan.push((cloud_model, label.clone(), label));
+                plan.push((cloud_model, None, label.clone(), label));
             }
         }
         for member in policy.fallback_chain.iter().filter_map(|sel| cloud_chain_member(sel)) {
@@ -1723,11 +1725,8 @@ impl Router {
                     let key = (resolved.provider_id.clone(), resolved.model.clone());
                     if !dialed.contains(&key) {
                         dialed.push(key);
-                        plan.push((
-                            Some(format!("{}/{}", resolved.provider_id, resolved.model)),
-                            resolved.provider_id,
-                            resolved.model,
-                        ));
+                        let (provider, model) = (resolved.provider_id.clone(), resolved.model.clone());
+                        plan.push((None, Some(resolved), provider, model));
                     }
                 }
                 Err(error) => {
@@ -1741,9 +1740,10 @@ impl Router {
         let (mut rate_limited, mut circuit_open, mut transient) = (false, false, false);
         let mut last_label = String::new();
         let last = plan.len() - 1;
-        for (index, (target, provider, model)) in plan.into_iter().enumerate() {
+        for (index, (target, pinned, provider, model)) in plan.into_iter().enumerate() {
             last_label = model.clone();
-            let attempt = self.route_cloud(request.clone(), false, role, target, None);
+            let attempt =
+                self.route_cloud_target(request.clone(), false, role, target, None, pinned);
             // Every cloud hop is bounded, so a stalled hop leaves the rest of
             // the chain (and the local hop, if allowed) time to answer.
             let outcome = match tokio::time::timeout(CLOUD_CHAT_HOP_TIMEOUT, attempt).await {
@@ -1836,13 +1836,29 @@ impl Router {
         cloud_model: Option<String>,
         tier: Option<&str>,
     ) -> Result<(ProviderResponse, RouteInfo)> {
+        self.route_cloud_target(request, allow_local_fallback, role, cloud_model, tier, None)
+            .await
+    }
+
+    /// [`Self::route_cloud`] with an optional target resolved in advance (a
+    /// `cloud.fallback_chain` hop): it is dispatched as is, never re-resolved,
+    /// and fails if its provider is no longer enabled.
+    async fn route_cloud_target(
+        &self,
+        request: ChatCompletionRequest,
+        allow_local_fallback: bool,
+        role: &str,
+        cloud_model: Option<String>,
+        tier: Option<&str>,
+        pinned: Option<crate::providers::CloudTarget>,
+    ) -> Result<(ProviderResponse, RouteInfo)> {
         let query = self.pool_query(&request, tier);
         let records = self.providers.snapshot();
-        let resolved = match crate::providers::resolve_cloud_target(
-            &records,
-            cloud_model.as_deref(),
-            &query,
-        ) {
+        let resolution = match pinned {
+            Some(target) => Ok(target),
+            None => crate::providers::resolve_cloud_target(&records, cloud_model.as_deref(), &query),
+        };
+        let resolved = match resolution {
             Ok(resolved) => resolved,
             Err(error) => {
                 // v1 parity: no usable cloud target is a MANAGED PRIMARY
