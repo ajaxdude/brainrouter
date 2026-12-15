@@ -79,6 +79,28 @@ class Gateway(unittest.TestCase):
         self.assertIn('"model": "small-model"', body)
         self.assertIn("--alias small-model", self.starts()[0])
 
+    def test_status_explains_a_low_memory_refusal_without_starting(self):
+        meminfo(self.meminfo, 10)
+        status, _, body = self.request("GET", "/status")
+        st = json.loads(body)
+        self.assertEqual(status, 200)
+        self.assertTrue(st["state"].startswith("refusing: CPU review engine not started: MemAvailable 10.0 GiB"), st["state"])
+        self.assertIsNone(st["would_start"])
+        self.assertEqual([(m["alias"], m["need_gib"], m["fits"]) for m in st["models"]],
+                         [("big-model", 29.0, False), ("small-model", 11.0, False)])
+        meminfo(self.meminfo, 30)
+        st = json.loads(self.request("GET", "/status")[2])
+        self.assertEqual(st["would_start"], "big-model"); self.assertTrue(st["state"].startswith("ready: "), st["state"])
+        open(self.block, "w").write("GPU window until 10:40 PM")
+        st = json.loads(self.request("GET", "/status")[2])
+        self.assertEqual(st["blocked"], "GPU window until 10:40 PM"); self.assertIsNone(st["would_start"])
+        self.assertTrue(st["state"].startswith("blocked: "), st["state"])
+        self.assertEqual(self.starts(), [])
+        os.remove(self.block)
+        self.assertEqual(self.chat()[1], "big-model")
+        st = json.loads(self.request("GET", "/status")[2])
+        self.assertEqual(st["serving"], "big-model"); self.assertIsNone(st["would_start"], "a request reuses the engine")
+
     def test_block_file_refuses(self):
         open(self.block, "w").write("GPU window until 6:20 PM")
         status, _, body = self.chat()
