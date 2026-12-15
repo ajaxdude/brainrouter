@@ -19,7 +19,7 @@ use brainrouter::{
     session::{ReviewStatus, SessionManager},
 };
 use bytes::Bytes;
-use http_body_util::{BodyExt, Full};
+use http_body_util::{combinators::BoxBody, BodyExt, Full, StreamBody};
 use hyper::{body::Incoming, server::conn::http1, service::service_fn, Request, Response};
 use hyper_util::rt::TokioIo;
 use serde_json::{json, Value};
@@ -66,6 +66,55 @@ fn runaway_thinking_sse(model: &Value) -> String {
     out + &verdict_sse(model, "needs_revision", "reached only after runaway thinking")
 }
 
+/// A provider whose connections are reset: before any response (`mid` false)
+/// or after the first chunk of a started answer (`mid` true). A plain thread
+/// so the listener outlives every test's runtime; started once per process.
+fn reset_server(mid: bool) -> String {
+    static URLS: std::sync::OnceLock<(String, String)> = std::sync::OnceLock::new();
+    let (pre, mid_url) = URLS.get_or_init(|| {
+        let start = |mid: bool| {
+            let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+            let url = format!("http://{}", listener.local_addr().unwrap());
+            std::thread::spawn(move || {
+                for stream in listener.incoming() {
+                    let Ok(mut stream) = stream else { continue };
+                    std::thread::spawn(move || {
+                        use std::io::Write;
+                        // Let the request arrive unread: closing a socket with
+                        // unread input sends RST, not FIN.
+                        std::thread::sleep(std::time::Duration::from_millis(50));
+                        if mid {
+                            let chunk = "data: {\"choices\":[{\"index\":0,\"delta\":{\"content\":\"{\\\"status\\\":\\\"appro\"},\"finish_reason\":null}]}\n\n";
+                            let _ = write!(
+                                stream,
+                                "HTTP/1.1 200 OK\r\ncontent-type: text/event-stream\r\ntransfer-encoding: chunked\r\n\r\n{:x}\r\n{chunk}\r\n",
+                                chunk.len()
+                            );
+                            let _ = stream.flush();
+                            std::thread::sleep(std::time::Duration::from_millis(100));
+                        }
+                        drop(stream);
+                    });
+                }
+            });
+            format!("{url}/v1")
+        };
+        (start(false), start(true))
+    });
+    if mid { mid_url.clone() } else { pre.clone() }
+}
+
+thread_local! {
+    /// The local engine path for routers built on this test's thread
+    /// (`tokio::test` runs on one thread): `local` answers, `down` is 503.
+    static LOCAL_BASE: std::cell::RefCell<Option<String>> = const { std::cell::RefCell::new(None) };
+}
+
+/// Point routers built on this thread at `base` as their local engine.
+fn set_local_base(base: Option<String>) {
+    LOCAL_BASE.with(|cell| *cell.borrow_mut() = base);
+}
+
 /// Only `a_spent_primary_then_a_blip_on_the_member_is_retried` dials `/flaky`.
 static FLAKY_FAILED: AtomicBool = AtomicBool::new(false);
 
@@ -95,14 +144,65 @@ impl MockFleet {
                                 let captured = Arc::clone(&captured);
                                 async move {
                                     let path = request.uri().path().to_string();
+                                    // Keep the stream open after `text`, sending nothing more.
+                                    let mut hold_open = false;
+                                    // Sent 300 ms after `text`, once the router has
+                                    // committed to the stream on its first output.
+                                    let mut later: Option<String> = None;
                                     let bytes = request.collect().await.unwrap().to_bytes();
                                     let body: Value = serde_json::from_slice(&bytes).unwrap_or(Value::Null);
                                     captured.lock().unwrap().push((
                                         path.clone(),
                                         body["model"].as_str().unwrap_or_default().to_string(),
                                     ));
+                                    let started = |model: &Value| {
+                                        let chunk = json!({
+                                            "id":"fb","model":model,
+                                            "choices":[{"index":0,"delta":{"content":"{\"status\":\"appro"},"finish_reason":null}]
+                                        });
+                                        format!("data: {chunk}\n\n")
+                                    };
+                                    let error_body = |message: &str, kind: &str| {
+                                        json!({"error":{"message":message,"type":kind}}).to_string()
+                                    };
                                     let (status, text) = if path.contains("/down") {
                                         (503, "{}".to_string())
+                                    } else if path.contains("/http401") {
+                                        (401, error_body("Invalid API key provided", "invalid_api_key"))
+                                    } else if path.contains("/http403") {
+                                        (403, error_body("API key expired or revoked", "permission_error"))
+                                    } else if path.contains("/http402") {
+                                        (402, error_body("Insufficient credit balance for this request", "billing_error"))
+                                    } else if path.contains("/http500") {
+                                        (500, error_body("internal server error", "server_error"))
+                                    } else if path.contains("/loading") {
+                                        (503, error_body("Loading model", "unavailable_error"))
+                                    } else if path.contains("/oom") {
+                                        (500, error_body("failed to allocate KV cache: out of memory", "server_error"))
+                                    } else if path.contains("/midauth") {
+                                        let frame = error_body("API key expired", "authentication_error");
+                                        later = Some(format!("data: {frame}\n\n"));
+                                        (200, started(&body["model"]))
+                                    } else if path.contains("/midcredit") {
+                                        let frame = error_body("Insufficient credit: add funds to continue", "billing_error");
+                                        later = Some(format!("data: {frame}\n\n"));
+                                        (200, started(&body["model"]))
+                                    } else if path.contains("/midevent") {
+                                        // An account error named only by its SSE event.
+                                        later = Some("event: error\ndata: {\"message\":\"Insufficient credit\"}\n\n".to_string());
+                                        (200, started(&body["model"]))
+                                    } else if path.contains("/mid5xx") {
+                                        let frame = error_body("upstream overloaded (500)", "server_error");
+                                        later = Some(format!("data: {frame}\n\n"));
+                                        (200, started(&body["model"]))
+                                    } else if path.contains("/midstall") {
+                                        // Starts answering, then goes silent for good.
+                                        hold_open = true;
+                                        (200, started(&body["model"]))
+                                    } else if path.contains("/stall") {
+                                        // Headers, then not a single byte.
+                                        hold_open = true;
+                                        (200, String::new())
                                     } else if path.contains("/limited") {
                                         // A spent subscription window: the shape
                                         // Synthetic answers a rate-limited review with.
@@ -136,6 +236,41 @@ impl MockFleet {
                                         // Never sends headers within any cloud budget.
                                         tokio::time::sleep(std::time::Duration::from_secs(600)).await;
                                         (200, approved_sse(&body["model"]))
+                                    } else if path.contains("/midquota") {
+                                        // Starts answering, then the account runs out:
+                                        // the quota error arrives as a later frame on the 200.
+                                        let quota = json!({"error":{"message":"You exceeded your current quota, please check your plan and billing details.","type":"insufficient_quota","code":429}});
+                                        // `data:` without the optional space is valid SSE.
+                                        later = Some(format!("data:{quota}\n\n"));
+                                        (200, started(&body["model"]))
+                                    } else if path.contains("/eventerr") {
+                                        // A complete approval, then a rate-limit error
+                                        // named only by its SSE event, then [DONE].
+                                        (200, format!(
+                                            "{}event: error\ndata: {}\n\ndata: [DONE]\n\n",
+                                            approved_sse(&body["model"]).replace("data: [DONE]\n\n", ""),
+                                            json!({"type":"rate_limit_error","message":"Too many requests"})
+                                        ))
+                                    } else if path.contains("/cutmid") {
+                                        // A whole approval, then the connection just ends:
+                                        // no finish reason, no [DONE].
+                                        let chunk = json!({
+                                            "id":"fb","model":body["model"],
+                                            "choices":[{"index":0,"delta":{"content":"{\"status\":\"approved\",\"feedback\":\"cut\"}"},"finish_reason":null}]
+                                        });
+                                        (200, format!("data: {chunk}\n\n"))
+                                    } else if path.contains("/frame429") {
+                                        // A rate-limit error frame before any output.
+                                        let limited = json!({"error":{"message":"Rate limit reached (429): too many requests"}});
+                                        (200, format!(": ping\n\ndata: {limited}\n\n"))
+                                    } else if path.contains("/heartbeats") {
+                                        // Keep-alives only, then the stream closes.
+                                        (200, ": ping\n\n: ping\n\n".to_string())
+                                    } else if path.contains("/bare") {
+                                        // A role frame and [DONE]: nothing generated.
+                                        (200, "data: {\"choices\":[{\"delta\":{\"role\":\"assistant\"}}]}\n\ndata: [DONE]\n\n".to_string())
+                                    } else if path.contains("/empty") {
+                                        (200, String::new())
                                     } else if path.contains("/slow") {
                                         tokio::time::sleep(std::time::Duration::from_millis(500)).await;
                                         (200, approved_sse(&body["model"]))
@@ -144,13 +279,33 @@ impl MockFleet {
                                     } else {
                                         (200, approved_sse(&body["model"]))
                                     };
+                                    let body: BoxBody<Bytes, Infallible> = if let Some(later) = later {
+                                        let first = futures_util::stream::iter([Ok::<_, Infallible>(hyper::body::Frame::data(Bytes::from(text)))]);
+                                        let rest = futures_util::stream::once(async move {
+                                            tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+                                            Ok::<_, Infallible>(hyper::body::Frame::data(Bytes::from(later)))
+                                        });
+                                        StreamBody::new(futures_util::StreamExt::chain(first, rest)).boxed()
+                                    } else if hold_open {
+                                        let first = (!text.is_empty())
+                                            .then(|| Ok::<_, Infallible>(hyper::body::Frame::data(Bytes::from(text))));
+                                        StreamBody::new(
+                                            futures_util::StreamExt::chain(futures_util::stream::iter(first), futures_util::stream::pending()),
+                                        )
+                                        .boxed()
+                                    } else {
+                                        Full::new(Bytes::from(text)).boxed()
+                                    };
                                     Ok::<_, Infallible>(
-                                        Response::builder().status(status)
-                                            .body(Full::new(Bytes::from(text))).unwrap(),
+                                        Response::builder().status(status).body(body).unwrap(),
                                     )
                                 }
                             });
-                            http1::Builder::new().serve_connection(TokioIo::new(stream), service).await.unwrap();
+                            // The router drops a connection it abandons (a
+                            // failed-over hop): that is not a fixture failure.
+                            if let Err(error) = http1::Builder::new().serve_connection(TokioIo::new(stream), service).await {
+                                assert!(error.is_incomplete_message() || error.is_canceled(), "{error}");
+                            }
                         });
                     }
                     Some(result) = connections.join_next() => { result.unwrap(); }
@@ -198,10 +353,33 @@ fn record_with(id: &str, url: String, lan_peer: bool) -> ProviderRecord {
 }
 
 fn fleet(url: &str) -> Arc<ProviderStore> {
-    Arc::new(ProviderStore::in_memory_with(vec![
+    Arc::new(ProviderStore::in_memory_with(fleet_records(url)))
+}
+
+fn fleet_records(url: &str) -> Vec<ProviderRecord> {
+    vec![
         record("syn", format!("{url}/syn/v1")),
         record("down", format!("{url}/down/v1")),
         record("deep", format!("{url}/deep/v1")),
+        record("midquota", format!("{url}/midquota/v1")),
+        record("frame429", format!("{url}/frame429/v1")),
+        record("heartbeats", format!("{url}/heartbeats/v1")),
+        record("empty", format!("{url}/empty/v1")),
+        record("cutmid", format!("{url}/cutmid/v1")),
+        record("eventerr", format!("{url}/eventerr/v1")),
+        record("http401", format!("{url}/http401/v1")),
+        record("http403", format!("{url}/http403/v1")),
+        record("http402", format!("{url}/http402/v1")),
+        record("http500", format!("{url}/http500/v1")),
+        record("midauth", format!("{url}/midauth/v1")),
+        record("midcredit", format!("{url}/midcredit/v1")),
+        record("mid5xx", format!("{url}/mid5xx/v1")),
+        record("midevent", format!("{url}/midevent/v1")),
+        record("stall", format!("{url}/stall/v1")),
+        record("midstall", format!("{url}/midstall/v1")),
+        record("hang", format!("{url}/hang/v1")),
+        record("reset", reset_server(false)),
+        record("midreset", reset_server(true)),
         // A provider that answers every dial with 429 (rate limit), for the
         // chain-walk coverage below.
         record("limited", format!("{url}/limited/v1")),
@@ -219,7 +397,7 @@ fn fleet(url: &str) -> Arc<ProviderStore> {
         // on a dead port (the listener was closed — connect-refused).
         record_with("peerup", format!("{url}/syn/v1"), true),
         record_with("peerdead", "http://127.0.0.1:9/v1".into(), true),
-    ]))
+    ]
 }
 
 fn router_with(
@@ -264,7 +442,9 @@ fn build_router(
         budget: Arc::new(brainrouter::provider_budget::ProviderBudget::in_memory()),
         llama_swap: Arc::new(brainrouter::provider::openai::OpenAiProvider::new(
             "llama-swap".into(),
-            format!("{fleet_url}/local/v1"),
+            LOCAL_BASE
+                .with(|cell| cell.borrow().clone())
+                .unwrap_or_else(|| format!("{fleet_url}/local/v1")),
             None,
         )),
         fallback_model: "default-local".into(),
@@ -317,6 +497,10 @@ fn isolate_user_state() {
     ONCE.call_once(|| {
         let root =
             std::env::temp_dir().join(format!("brainrouter-test-home-{}", std::process::id()));
+        // Stall deadlines in milliseconds so the stall classes run fast.
+        std::env::set_var("BRAINROUTER_FIRST_OUTPUT_GRACE_MS", "1500");
+        std::env::set_var("BRAINROUTER_REVIEW_FIRST_OUTPUT_MS", "1500");
+        std::env::set_var("BRAINROUTER_REVIEW_IDLE_MS", "1500");
         for (var, sub) in [
             ("HOME", "home"),
             ("XDG_CONFIG_HOME", "config"),
@@ -883,12 +1067,10 @@ async fn runaway_reasoning_on_the_last_attempt_is_not_cut() {
     assert_eq!(fleet.calls().len(), 1);
 }
 
-/// A backend fault on the primary is not a licence to change vendor: only a
-/// spent balance or an open breaker walks the chain (`may_walk_chain`). The
-/// run retries the primary and escalates rather than answering from another
-/// vendor's model.
+/// An unavailable primary (503) is an outage: the review walks the chain and
+/// completes on the next model, which the session records.
 #[tokio::test]
-async fn dead_primary_escalates_without_walking_the_chain() {
+async fn dead_primary_walks_the_chain_and_completes() {
     isolate_user_state();
     let fleet = MockFleet::start().await;
     let (result, sessions) = run_review(
@@ -899,18 +1081,90 @@ async fn dead_primary_escalates_without_walking_the_chain() {
         None,
     )
     .await;
-    let session = sessions.get_session(&result.session_id).unwrap();
+    assert_eq!(result.status, ReviewStatus::Approved, "{:?}", result.feedback);
     assert_eq!(
-        session.escalation_reason.map(|r| format!("{r:?}")).as_deref(),
-        Some("LlmError"),
-        "{:?}",
-        session.llm_feedback
+        fleet.calls(),
+        [
+            ("/down/v1/chat/completions".to_string(), "dead-reviewer".to_string()),
+            ("/deep/v1/chat/completions".to_string(), "model-b".to_string()),
+        ]
     );
+    let provenance = sessions.get_session(&result.session_id).unwrap().review_model.unwrap();
+    assert!(provenance.contains("fell back to cloud/deep/model-b"), "{provenance}");
+}
+
+/// The headline failover case: the reviewer runs out of quota in the middle
+/// of its answer. The review still completes on the next model, promptly,
+/// and the session names the model that actually served it.
+#[tokio::test]
+async fn quota_exhausted_mid_stream_completes_on_the_next_model() {
+    isolate_user_state();
+    let fleet = MockFleet::start().await;
+    let started = std::time::Instant::now();
+    let (result, sessions) = run_review(
+        &fleet.url,
+        "cloud/midquota/primary-reviewer",
+        config_with_chain(&["cloud/deep/model-b"]),
+        false,
+        None,
+    )
+    .await;
+    assert!(started.elapsed() < std::time::Duration::from_secs(10), "no stall: {:?}", started.elapsed());
+    assert_eq!(result.status, ReviewStatus::Approved, "{:?}", result.feedback);
+    assert_eq!(
+        fleet.calls(),
+        [
+            ("/midquota/v1/chat/completions".to_string(), "primary-reviewer".to_string()),
+            ("/deep/v1/chat/completions".to_string(), "model-b".to_string()),
+        ],
+        "the exhausted primary is not redialed"
+    );
+    let provenance = sessions.get_session(&result.session_id).unwrap().review_model.unwrap();
     assert!(
-        fleet.calls().iter().all(|(path, _)| path.starts_with("/down/")),
-        "a 503 must not dial the chain: {:?}",
-        fleet.calls()
+        provenance.contains("fell back to cloud/deep/model-b"),
+        "the served model is recorded: {provenance}"
     );
+}
+
+/// A reviewer that ran out of quota is not redialed by the review's retry:
+/// with nothing to fall back to, the review ends at once instead of paying
+/// for the same refusal again.
+#[tokio::test]
+async fn an_exhausted_reviewer_is_not_redialed_on_retry() {
+    isolate_user_state();
+    let fleet = MockFleet::start().await;
+    let config = ReviewConfig { max_iterations: 3, ..config_with_chain(&[]) };
+    let (_result, _) = run_review(&fleet.url, "cloud/midquota/only-reviewer", config, true, None).await;
+    assert_eq!(fleet.calls().len(), 1, "{:?}", fleet.calls());
+}
+
+/// A 200 whose first real frame is a rate-limit error, a stream that only
+/// ever sends keep-alives or nothing, or one cut off before it finished, is an
+/// unavailable reviewer too.
+#[tokio::test]
+async fn unusable_first_streams_fail_over_to_the_next_model() {
+    isolate_user_state();
+    for primary in ["frame429", "heartbeats", "empty", "cutmid", "eventerr"] {
+        let fleet = MockFleet::start().await;
+        let started = std::time::Instant::now();
+        let (result, sessions) = run_review(
+            &fleet.url,
+            &format!("cloud/{primary}/model-a"),
+            config_with_chain(&["cloud/deep/model-b"]),
+            false,
+            None,
+        )
+        .await;
+        assert!(started.elapsed() < std::time::Duration::from_secs(10), "{primary}: {:?}", started.elapsed());
+        assert_eq!(result.status, ReviewStatus::Approved, "{primary}: {:?}", result.feedback);
+        assert_eq!(
+            fleet.calls().last().cloned(),
+            Some(("/deep/v1/chat/completions".to_string(), "model-b".to_string())),
+            "{primary}"
+        );
+        let provenance = sessions.get_session(&result.session_id).unwrap().review_model.unwrap();
+        assert!(provenance.contains("fell back to cloud/deep/model-b"), "{primary}: {provenance}");
+    }
 }
 
 /// A 503 from the cloud reviewer is transient: the run retries the primary
@@ -973,6 +1227,7 @@ async fn a_length_stopped_approval_in_the_last_frame_is_not_trusted() {
 
 /// The primary's spent balance licenses the walk but says nothing about the
 /// member: a 503 there is a blip, and the run retries instead of escalating.
+/// The retry skips the primary it already knows is out of quota.
 #[tokio::test]
 async fn a_spent_primary_then_a_blip_on_the_member_is_retried() {
     isolate_user_state();
@@ -987,7 +1242,7 @@ async fn a_spent_primary_then_a_blip_on_the_member_is_retried() {
     .await;
     assert_eq!(result.status, ReviewStatus::Approved, "{:?}", result.feedback);
     let models: Vec<String> = fleet.calls().into_iter().map(|(_, m)| m).collect();
-    assert_eq!(models, ["spent-reviewer", "model-f", "spent-reviewer", "model-f"]);
+    assert_eq!(models, ["spent-reviewer", "model-f", "model-f"]);
 }
 
 /// The local leg after a spent chain passes local admission: a resident
@@ -1391,4 +1646,396 @@ async fn with_local_fallback_on_the_local_hop_comes_only_after_the_whole_cloud_c
     let paths: Vec<&str> = calls.iter().map(|(path, _)| path.as_str()).collect();
     assert_eq!(paths[..2], ["/limited/v1/chat/completions", "/down/v1/chat/completions"]);
     assert!(paths[2].starts_with("/local"), "{paths:?}");
+}
+
+
+// ---------------------------------------------------------------------------
+// Seamless failover: one case per error class, before the first token and
+// mid-stream. Each must complete on the next model and record who served it.
+// ---------------------------------------------------------------------------
+
+/// (error class, primary provider path, where it fails)
+const ERROR_CLASSES: [(&str, &str, &str); 17] = [
+    ("quota", "limited", "before first token (429)"),
+    ("quota", "frame429", "before first token (error frame)"),
+    ("quota", "midquota", "mid-stream (quota frame)"),
+    ("auth", "http401", "before first token (401)"),
+    ("auth", "http403", "before first token (403 expired/revoked key)"),
+    ("auth", "midauth", "mid-stream (auth error frame)"),
+    ("credit", "http402", "before first token (402)"),
+    ("credit", "midcredit", "mid-stream (insufficient credit frame)"),
+    ("5xx", "http500", "before first token (500)"),
+    ("5xx", "down", "before first token (503)"),
+    ("5xx", "mid5xx", "mid-stream (5xx error frame)"),
+    ("timeout", "hang", "before first token (no headers)"),
+    ("stall", "stall", "before first token (headers, no bytes)"),
+    ("stall", "midstall", "mid-stream (output, then silence)"),
+    ("reset", "reset", "before first token (connection reset)"),
+    ("reset", "midreset", "mid-stream (connection reset)"),
+    ("reset", "cutmid", "mid-stream (stream ends without [DONE])"),
+];
+
+#[tokio::test]
+async fn every_error_class_fails_over_before_and_mid_stream() {
+    isolate_user_state();
+    let mut failures = Vec::new();
+    for (class, primary, when) in ERROR_CLASSES {
+        let fleet = MockFleet::start().await;
+        let started = std::time::Instant::now();
+        let (result, sessions) = run_review(
+            &fleet.url,
+            &format!("cloud/{primary}/model-a"),
+            config_with_chain(&["cloud/deep/model-b"]),
+            true,
+            None,
+        )
+        .await;
+        let elapsed = started.elapsed();
+        let provenance = sessions
+            .get_session(&result.session_id)
+            .and_then(|s| s.review_model)
+            .unwrap_or_default();
+        let ok = result.status == ReviewStatus::Approved
+            && provenance.contains("fell back to cloud/deep/model-b")
+            && elapsed < std::time::Duration::from_secs(15);
+        eprintln!(
+            "{} {class:<8} {when:<48} served={provenance} in {:.1}s",
+            if ok { "PASS" } else { "FAIL" },
+            elapsed.as_secs_f64()
+        );
+        if !ok {
+            failures.push(format!("{class}/{primary}: {:?} {provenance} {elapsed:?} {:?}", result.status, result.feedback));
+        }
+    }
+    assert!(failures.is_empty(), "{failures:#?}");
+}
+
+/// Failover chains: every failing model hands the review to the next one
+/// until a model answers.
+#[tokio::test]
+async fn failover_chains_through_every_failing_model() {
+    isolate_user_state();
+    let fleet = MockFleet::start().await;
+    let started = std::time::Instant::now();
+    let (result, sessions) = run_review(
+        &fleet.url,
+        "cloud/http401/model-a",
+        config_with_chain(&[
+            "cloud/http402/model-b",
+            "cloud/midcredit/model-c",
+            "cloud/stall/model-d",
+            "cloud/reset/model-e",
+            "cloud/deep/model-f",
+        ]),
+        true,
+        None,
+    )
+    .await;
+    assert_eq!(result.status, ReviewStatus::Approved, "{:?}", result.feedback);
+    assert!(started.elapsed() < std::time::Duration::from_secs(20), "{:?}", started.elapsed());
+    let provenance = sessions.get_session(&result.session_id).unwrap().review_model.unwrap();
+    assert!(
+        provenance.contains(
+            "fell back to cloud/http402/model-b, then cloud/midcredit/model-c, then cloud/stall/model-d, then cloud/reset/model-e, then cloud/deep/model-f"
+        ),
+        "{provenance}"
+    );
+}
+
+/// A local reviewer that is down, still loading, out of memory, or refusing
+/// connections hands the review to the cloud chain.
+#[tokio::test]
+async fn a_failing_local_reviewer_fails_over_to_the_cloud() {
+    isolate_user_state();
+    for (what, path) in [("down", "down"), ("loading", "loading"), ("out of memory", "oom"), ("refused", "")] {
+        let fleet = MockFleet::start().await;
+        set_local_base(Some(if path.is_empty() {
+            "http://127.0.0.1:9/v1".to_string()
+        } else {
+            format!("{}/{path}/v1", fleet.url)
+        }));
+        let (result, sessions) = run_review(
+            &fleet.url,
+            "local",
+            config_with_chain(&["cloud/deep/model-b"]),
+            true,
+            None,
+        )
+        .await;
+        set_local_base(None);
+        assert_eq!(result.status, ReviewStatus::Approved, "{what}: {:?}", result.feedback);
+        let provenance = sessions.get_session(&result.session_id).unwrap().review_model.unwrap();
+        assert!(provenance.contains("fell back to cloud/deep/model-b"), "{what}: {provenance}");
+    }
+}
+
+/// When every cloud reviewer fails, the local engine takes the review.
+#[tokio::test]
+async fn a_spent_cloud_chain_completes_on_local_inference() {
+    isolate_user_state();
+    let fleet = MockFleet::start().await;
+    let config = ReviewConfig {
+        allow_local_fallback: true,
+        ..config_with_chain(&["cloud/midcredit/model-b", "cloud/http403/model-c"])
+    };
+    let (result, sessions) = run_review(&fleet.url, "cloud/http402/model-a", config, true, None).await;
+    assert_eq!(result.status, ReviewStatus::Approved, "{:?}", result.feedback);
+    let provenance = sessions.get_session(&result.session_id).unwrap().review_model.unwrap();
+    assert!(provenance.contains("then local)") && provenance.contains("llama-swap (default-local)"), "{provenance}");
+    assert!(fleet.calls().iter().any(|(path, _)| path.starts_with("/local/")), "{:?}", fleet.calls());
+}
+
+/// With every target exhausted the review ends promptly with a clear error
+/// naming each failure, never a hang.
+#[tokio::test]
+async fn every_target_exhausted_fails_fast_with_a_clear_error() {
+    isolate_user_state();
+    let fleet = MockFleet::start().await;
+    set_local_base(Some(format!("{}/down/v1", fleet.url)));
+    let config = ReviewConfig {
+        allow_local_fallback: true,
+        ..config_with_chain(&["cloud/http402/model-b", "cloud/stall/model-c"])
+    };
+    let started = std::time::Instant::now();
+    let (result, sessions) = run_review(&fleet.url, "cloud/http401/model-a", config, true, None).await;
+    set_local_base(None);
+    assert!(started.elapsed() < std::time::Duration::from_secs(30), "{:?}", started.elapsed());
+    let session = sessions.get_session(&result.session_id).unwrap();
+    assert_eq!(session.escalation_reason.map(|r| format!("{r:?}")).as_deref(), Some("LlmError"));
+    let history = session.llm_feedback.unwrap_or_default();
+    for hop in ["cloud/http402/model-b", "cloud/stall/model-c", "local"] {
+        assert!(history.contains(hop), "the error names {hop}: {history}");
+    }
+}
+
+/// Build a router for proxy-chat failover tests: cloud chat chain `chain`,
+/// local engine at `local_base`, cloud-to-local per `local_fallback`.
+fn proxy_router(
+    mock: &MockFleet,
+    local_base: String,
+    chain: &[&str],
+    local_fallback: bool,
+    health: Arc<HealthTracker>,
+) -> Router {
+    set_local_base(Some(local_base));
+    let mut router = build_router(&mock.url, Arc::new(RoleCardStore::memory(Default::default())), health, fleet(&mock.url));
+    set_local_base(None);
+    router.install_cloud_chat(brainrouter::config::CloudChatConfig {
+        fallback_chain: chain.iter().map(|sel| sel.to_string()).collect(),
+        local_fallback,
+    });
+    router
+}
+
+async fn proxy_chat(
+    router: &Router,
+    model: &str,
+) -> anyhow::Result<(brainrouter::provider::ProviderResponse, brainrouter::router::RouteInfo)> {
+    let request: brainrouter::types::ChatCompletionRequest = serde_json::from_value(json!({
+        "model": model,
+        "stream": true,
+        "messages": [{"role": "user", "content": "hi"}]
+    }))
+    .unwrap();
+    router.route_tagged_role(request, None, String::new(), "test".into(), "main").await
+}
+
+/// Local inference as the primary: its own failures before output (down,
+/// loading, out of memory, refused) fail over to the cloud chain, and the
+/// route names the cloud model that served.
+#[tokio::test]
+async fn a_failing_local_chat_fails_over_to_the_cloud() {
+    isolate_user_state();
+    for (what, path) in [
+        ("down", "down"),
+        ("loading", "loading"),
+        ("out of memory", "oom"),
+        ("refused", ""),
+        ("error frame after headers", "frame429"),
+        ("closed before output", "empty"),
+    ] {
+        let fleet = MockFleet::start().await;
+        let base = if path.is_empty() { "http://127.0.0.1:9/v1".to_string() } else { format!("{}/{path}/v1", fleet.url) };
+        let router = proxy_router(&fleet, base, &["cloud/deep/model-b"], false, Arc::new(HealthTracker::new()));
+        let (_, info) = proxy_chat(&router, "local").await.unwrap_or_else(|e| panic!("{what}: {e:#}"));
+        assert_eq!(info.model_key, "model-b", "{what}");
+        assert_eq!(info.effective_provider.as_deref(), Some("deep"), "{what}");
+        assert_eq!(info.failed_attempts[0].provider, "llama-swap", "{what}");
+    }
+}
+
+/// Cloud chat whose whole chain fails runs on local inference when
+/// `cloud.local_fallback` allows it; with local down too, it fails fast.
+#[tokio::test]
+async fn a_spent_cloud_chat_runs_locally_and_fails_fast_when_nothing_is_left() {
+    isolate_user_state();
+    let fleet = MockFleet::start().await;
+    let router = proxy_router(
+        &fleet,
+        format!("{}/local/v1", fleet.url),
+        &["cloud/http401/model-b", "cloud/http403/model-c"],
+        true,
+        Arc::new(HealthTracker::new()),
+    );
+    let (_, info) = proxy_chat(&router, "cloud/http402/model-a").await.expect("local serves");
+    assert_eq!(info.effective_provider.as_deref(), Some("llama-swap"));
+    assert_eq!(info.model_key, "default-local");
+
+    let router = proxy_router(
+        &fleet,
+        format!("{}/down/v1", fleet.url),
+        &["cloud/http401/model-b", "cloud/stall/model-c"],
+        true,
+        Arc::new(HealthTracker::new()),
+    );
+    let started = std::time::Instant::now();
+    let error = proxy_chat(&router, "cloud/http402/model-a").await.err().expect("nothing left");
+    assert!(started.elapsed() < std::time::Duration::from_secs(20), "{:?}", started.elapsed());
+    assert!(!format!("{error:#}").is_empty());
+}
+
+/// A provider that answered "no credit" or "bad key" is cooled down: the next
+/// request skips it instead of paying for the same refusal.
+#[tokio::test]
+async fn an_account_fault_cools_the_provider_down() {
+    isolate_user_state();
+    for (provider, model) in [("http402", "cloud/http402/model-a"), ("http401", "cloud/http401/model-a")] {
+        let fleet = MockFleet::start().await;
+        let health = Arc::new(HealthTracker::new());
+        let router = proxy_router(&fleet, format!("{}/down/v1", fleet.url), &["cloud/deep/model-b"], false, Arc::clone(&health));
+        for _ in 0..2 {
+            let (_, info) = proxy_chat(&router, model).await.expect("the chain serves");
+            assert_eq!(info.model_key, "model-b");
+        }
+        assert_eq!(health.state(provider), "open", "{provider}");
+        let dials = fleet.calls().iter().filter(|(path, _)| path.contains(provider)).count();
+        assert_eq!(dials, 1, "{provider} is dialed once, then skipped: {:?}", fleet.calls());
+    }
+}
+
+/// A configured stand-in that no longer resolves does not block the healthy
+/// one after it.
+#[tokio::test]
+async fn an_unresolvable_first_stand_in_does_not_block_the_next() {
+    isolate_user_state();
+    let fleet = MockFleet::start().await;
+    let router = proxy_router(
+        &fleet,
+        format!("{}/down/v1", fleet.url),
+        &["cloud/nosuchprovider/model-x", "cloud/deep/model-b"],
+        false,
+        Arc::new(HealthTracker::new()),
+    );
+    let (_, info) = proxy_chat(&router, "local").await.expect("the second stand-in serves");
+    assert_eq!(info.model_key, "model-b");
+}
+
+/// A chat that already streamed output is not replayed when the account
+/// runs out mid-answer, but the provider is cooled down for the next request.
+#[tokio::test]
+async fn a_mid_stream_account_fault_in_chat_cools_the_provider_down() {
+    isolate_user_state();
+    for provider in ["midcredit", "midevent"] {
+        let fleet = MockFleet::start().await;
+        let health = Arc::new(HealthTracker::new());
+        let router = proxy_router(&fleet, format!("{}/down/v1", fleet.url), &["cloud/deep/model-b"], false, Arc::clone(&health));
+        let model = format!("cloud/{provider}/model-a");
+        let (response, info) = proxy_chat(&router, &model).await.expect("committed on output");
+        assert_eq!(info.effective_provider.as_deref(), Some(provider));
+        let brainrouter::provider::ProviderResponse::Stream(mut stream) = response;
+        while let Some(_chunk) = futures_util::StreamExt::next(&mut stream).await {}
+        drop(stream);
+        assert_eq!(health.state(provider), "open", "{provider}");
+        let (_, info) = proxy_chat(&router, &model).await.expect("the chain serves");
+        assert_eq!(info.model_key, "model-b", "{provider}");
+    }
+}
+
+/// An auto-routed chat that lands on a failing local engine reaches the
+/// cloud chain too.
+#[tokio::test]
+async fn an_auto_routed_local_failure_fails_over_to_the_cloud() {
+    isolate_user_state();
+    let fleet = MockFleet::start().await;
+    let router = proxy_router(&fleet, format!("{}/down/v1", fleet.url), &["cloud/deep/model-b"], false, Arc::new(HealthTracker::new()));
+    let (_, info) = proxy_chat(&router, "auto").await.expect("the cloud stand-in serves");
+    assert_eq!(info.model_key, "model-b");
+    assert_eq!(info.failed_attempts[0].provider, "llama-swap", "local was tried first: {:?}", info.failed_attempts.iter().map(|f| &f.provider).collect::<Vec<_>>());
+}
+
+/// The last target, a local engine that answers 200 and closes without
+/// output, is exhaustion: an error, not an empty success.
+#[tokio::test]
+async fn an_empty_terminal_local_hop_is_an_error() {
+    isolate_user_state();
+    let fleet = MockFleet::start().await;
+    let router = proxy_router(&fleet, format!("{}/empty/v1", fleet.url), &["cloud/http401/model-b"], true, Arc::new(HealthTracker::new()));
+    let error = proxy_chat(&router, "cloud/http402/model-a").await.err().expect("every target failed");
+    assert!(format!("{error:#}").contains("every target failed"), "{error:#}");
+}
+
+/// A local-only (privacy) policy never sends a failing local request to a
+/// cloud stand-in: the local error surfaces instead.
+#[tokio::test]
+async fn a_local_only_policy_never_fails_over_to_the_cloud() {
+    isolate_user_state();
+    let mock = MockFleet::start().await;
+    let cards = Arc::new(RoleCardStore::memory(Default::default()));
+    cards
+        .set_policy(GLOBAL_SCOPE, brainrouter::roles::Privacy::LocalOnly, brainrouter::roles::Quality::Balanced)
+        .unwrap();
+    set_local_base(Some(format!("{}/down/v1", mock.url)));
+    let mut router = build_router(&mock.url, cards, Arc::new(HealthTracker::new()), fleet(&mock.url));
+    set_local_base(None);
+    router.install_cloud_chat(brainrouter::config::CloudChatConfig {
+        fallback_chain: vec!["cloud/deep/model-b".into()],
+        local_fallback: false,
+    });
+    for model in ["local", "known-local"] {
+        assert!(proxy_chat(&router, model).await.is_err(), "{model}");
+    }
+    assert!(
+        !mock.calls().iter().any(|(path, _)| path.starts_with("/deep/")),
+        "no cloud dial: {:?}",
+        mock.calls()
+    );
+}
+
+/// With no stand-in, a local engine that answers 200 and closes without
+/// output is an error, not an empty success.
+#[tokio::test]
+async fn an_empty_local_stream_without_a_stand_in_is_an_error() {
+    isolate_user_state();
+    let fleet = MockFleet::start().await;
+    let router = proxy_router(&fleet, format!("{}/empty/v1", fleet.url), &[], false, Arc::new(HealthTracker::new()));
+    let (response, _) = proxy_chat(&router, "local").await.expect("routed");
+    let brainrouter::provider::ProviderResponse::Stream(mut stream) = response;
+    let mut body = Vec::new();
+    while let Some(item) = futures_util::StreamExt::next(&mut stream).await {
+        body.extend_from_slice(&item.expect("the body ends cleanly"));
+    }
+    let body = String::from_utf8_lossy(&body);
+    assert!(body.contains(r#""message":"local engine produced no output""#), "{body}");
+    // A healthy local engine still serves.
+    let router = proxy_router(&fleet, format!("{}/local/v1", fleet.url), &[], false, Arc::new(HealthTracker::new()));
+    let (_, info) = proxy_chat(&router, "local").await.expect("local serves");
+    assert_eq!(info.model_key, "default-local");
+}
+
+/// Without a stand-in, a local stream of only a role frame and `[DONE]`
+/// ends with an error in place of `[DONE]`.
+#[tokio::test]
+async fn a_done_without_output_is_replaced_by_an_error() {
+    isolate_user_state();
+    let fleet = MockFleet::start().await;
+    let router = proxy_router(&fleet, format!("{}/bare/v1", fleet.url), &[], false, Arc::new(HealthTracker::new()));
+    let (response, _) = proxy_chat(&router, "local").await.expect("routed");
+    let brainrouter::provider::ProviderResponse::Stream(mut stream) = response;
+    let mut body = Vec::new();
+    while let Some(item) = futures_util::StreamExt::next(&mut stream).await {
+        body.extend_from_slice(&item.expect("the body ends cleanly"));
+    }
+    let body = String::from_utf8_lossy(&body);
+    assert!(body.contains("local engine produced no output"), "{body}");
+    assert!(!body.contains("[DONE]"), "the error replaces [DONE]: {body}");
 }

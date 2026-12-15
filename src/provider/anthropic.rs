@@ -302,9 +302,7 @@ impl AnthropicToOpenAiStream {
             .and_then(Value::as_str)
             .unwrap_or(event);
         match kind {
-            "message_start" => self.start_frame(),
-            "content_block_start" => {
-                self.start_frame();
+            "message_start" => {
                 if let Some(model) = value
                     .get("message")
                     .and_then(|m| m.get("model"))
@@ -312,7 +310,9 @@ impl AnthropicToOpenAiStream {
                 {
                     self.model = model.to_string();
                 }
+                self.start_frame();
             }
+            "content_block_start" => self.start_frame(),
             "content_block_delta" => {
                 self.start_frame();
                 let Some(delta) = value.get("delta") else {
@@ -366,14 +366,19 @@ impl AnthropicToOpenAiStream {
                 self.done = true;
             }
             "error" => {
-                let message = value
+                // Keep the upstream error object (its `type`, e.g.
+                // `rate_limit_error`, carries the failover classification).
+                let mut error = value
                     .get("error")
-                    .and_then(|e| e.get("message"))
-                    .and_then(Value::as_str)
-                    .unwrap_or("anthropic stream error");
+                    .filter(|e| e.is_object())
+                    .cloned()
+                    .unwrap_or_else(|| json!({"type": "provider_error"}));
+                if error.get("message").and_then(Value::as_str).is_none() {
+                    error["message"] = json!("anthropic stream error");
+                }
                 self.pending.push_back(Bytes::from(format!(
                     "data: {}\n\n",
-                    json!({"error": {"message": message, "type": "provider_error"}})
+                    json!({ "error": error })
                 )));
             }
             _ => {}

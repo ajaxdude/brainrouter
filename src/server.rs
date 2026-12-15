@@ -2789,7 +2789,6 @@ pub(crate) async fn anthropic_messages_from_bytes(
     role: String,
 ) -> Result<Response<UnsyncBoxBody<Bytes, anyhow::Error>>, anyhow::Error> {
     let anthropic_req: AnthropicMessagesRequest = serde_json::from_slice(&body_bytes)?;
-    let model = anthropic_req.model.clone();
     let mut oai_request = anthropic_to_openai(anthropic_req);
     // FR-D: inject before the in-flight fingerprint (same rationale as OpenAI).
     maybe_inject_pr_guidelines(
@@ -2826,8 +2825,10 @@ pub(crate) async fn anthropic_messages_from_bytes(
                 handle.set_model(info.model_key.clone());
             }
             match resp {
-                ProviderResponse::Stream(s) => Box::pin(SniffStream::new(s, Arc::clone(&handle)))
-                    as crate::provider::SseStream,
+                ProviderResponse::Stream(s) => Box::pin(AnthropicSseAdapter::new(
+                    Box::pin(SniffStream::new(s, Arc::clone(&handle))),
+                    info.model_key,
+                )) as crate::provider::SseStream,
             }
         });
         let _ = tx.send(stream_result);
@@ -2865,8 +2866,7 @@ pub(crate) async fn anthropic_messages_from_bytes(
         DEFERRED_STREAM_TIMEOUT,
         StreamFormat::Anthropic,
     );
-    let adapted = AnthropicSseAdapter::new(Box::pin(deferred), model);
-    let safe_stream = SafeStream::new(adapted, StreamFormat::Anthropic);
+    let safe_stream = SafeStream::new(deferred, StreamFormat::Anthropic);
     let stream_body = StreamBody::new(safe_stream.map(|chunk| chunk.map(Frame::data)));
     let response = Response::builder()
         .status(StatusCode::OK)

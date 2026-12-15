@@ -1006,9 +1006,25 @@ impl Router {
         let tracker = &self.inference_tracker;
         let max_tokens = request.max_tokens;
         // (bonsai_decision, routing_class, slot record, result)
+        // A review walks its own `review.fallback_chain`; only other traffic
+        // gets the cloud chat chain as a local stand-in, and never a
+        // local-only (privacy) project.
+        // The in-process review collector reads (and polices) its own
+        // stream; a proxied request tagged `review` does not.
+        let own_reader = matches!(resolution.role, Role::Review) && !resolution.proxy_review_strict;
+        let local_to_cloud = match &resolution.target {
+            Selector::Auto if !(resolution.via_subs && self.subs_model.is_some()) => false,
+            // Cheap here; the project's privacy is resolved only if the
+            // local attempt fails (it can take a while, never before a dial).
+            Selector::Local | Selector::Bare(_) | Selector::Subs | Selector::Auto => {
+                self.stand_in_possible(resolution.role)
+            }
+            _ => false,
+        };
         let (bonsai_decision, routing_class, slot, result) = match resolution.target {
             // Managed local token: route to the local/fallback model, rewrite prompt.
             Selector::Local => {
+                let original = request.clone();
                 info!("Direct local mode — rewriting system prompt");
                 tracker.set(Phase::LocalWaiting, Some(self.fallback_model.clone()), Some("llama-swap".into()), max_tokens);
                 // Reviewer calls (design H9/FR-B) pass apply_local_rewrite=false so
@@ -1018,7 +1034,10 @@ impl Router {
                     request.messages = self.maybe_rewrite_local(request.messages);
                 }
                 request.model = self.fallback_model.clone();
-                ("local-direct", "local", None, self.route_local(request, true).await)
+                        let result = self
+                    .local_with_stand_in(start, local_to_cloud, (resolution.role, resolution.project.as_deref(), &cwd), own_reader, original, role_str, self.route_local(request, true))
+                    .await;
+                ("local-direct", "local", None, result)
             }
             // Direct cloud: skip the slot, go straight to Manifest.
             Selector::Cloud => {
@@ -1037,6 +1056,8 @@ impl Router {
                         role_str,
                         None,
                         resolution.cloud_chat_chain,
+                        None,
+                        None,
                     )
                     .await,
                 )
@@ -1054,6 +1075,8 @@ impl Router {
                         role_str,
                         Some(model),
                         resolution.cloud_chat_chain,
+                        None,
+                        None,
                     )
                     .await,
                 )
@@ -1064,8 +1087,12 @@ impl Router {
                 let subs = self.subs_model.clone().unwrap_or_else(|| self.fallback_model.clone());
                 info!(model = %subs, "Subs pool routing — direct to llama-swap");
                 tracker.set(Phase::LocalWaiting, Some(subs.clone()), Some("llama-swap".into()), max_tokens);
+                let original = request.clone();
                 request.model = subs;
-                ("local-subs", "local · subs", None, self.route_local(request, false).await)
+                let result = self
+                    .local_with_stand_in(start, local_to_cloud, (resolution.role, resolution.project.as_deref(), &cwd), own_reader, original, role_str, self.route_local(request, false))
+                    .await;
+                ("local-subs", "local · subs", None, result)
             }
             // The `auto` path: the decision slot, then pool + chain.
             Selector::Auto => {
@@ -1076,16 +1103,15 @@ impl Router {
                     let subs = self.subs_model.clone().unwrap();
                     info!(model = %subs, "Subs pool routing — direct to llama-swap");
                     tracker.set(Phase::LocalWaiting, Some(subs.clone()), Some("llama-swap".into()), max_tokens);
+                    let original = request.clone();
                     request.model = subs;
-                    (
-                        "local-subs",
-                        "local · subs",
-                        None,
-                        self.route_local(request, false).await,
-                    )
+                    let result = self
+                        .local_with_stand_in(start, local_to_cloud, (resolution.role, resolution.project.as_deref(), &cwd), own_reader, original, role_str, self.route_local(request, false))
+                        .await;
+                    ("local-subs", "local · subs", None, result)
                 } else {
                     let (tag, class, slot, result) =
-                        self.route_slot(request, tracker, max_tokens, &resolution, allow_local_fallback).await;
+                        self.route_slot(request, tracker, max_tokens, &resolution, allow_local_fallback, start, &cwd).await;
                     (tag, class, slot, result)
                 }
             }
@@ -1098,8 +1124,12 @@ impl Router {
                     info!(model = %key, "Named model — routing to local backend (llama-swap unless a running Server-Mode server serves this exact model)");
                 }
                 tracker.set(Phase::LocalWaiting, Some(key.clone()), Some("llama-swap".into()), max_tokens);
+                let original = request.clone();
                 request.model = key;
-                ("local-specific", "local · selected model", None, self.route_local(request, false).await)
+                let result = self
+                    .local_with_stand_in(start, local_to_cloud, (resolution.role, resolution.project.as_deref(), &cwd), own_reader, original, role_str, self.route_local(request, false))
+                    .await;
+                ("local-specific", "local · selected model", None, result)
             }
         };
 
@@ -1286,6 +1316,8 @@ impl Router {
         max_tokens: Option<u32>,
         resolution: &Resolution,
         allow_local_fallback: bool,
+        started: Instant,
+        cwd: &str,
     ) -> (
         &'static str,
         &'static str,
@@ -1324,25 +1356,19 @@ impl Router {
                 tracker.set(Phase::CloudWaiting, None, Some("Cloud".into()), max_tokens);
                 // Managed auto path keeps the PRD cloud→local fallback
                 // guarantee (the review-role strictness is card-scoped, not
-                // slot-scoped). Chain widening is NOT applied: the managed
-                // shape stays the v1 two-step (primary → fallback_model).
+                // slot-scoped). With a cloud chat chain configured, a failed
+                // pick walks it before the managed local fallback.
                 let _ = allow_local_fallback;
                 let tier = decision.tier.as_str().to_string();
                 (
                     "cloud",
                     routing_cloud,
                     Some(slot_event),
-                    self.route_cloud(
-                        request,
-                        true,
-                        resolution.role.as_str(),
-                        None,
-                        Some(tier.as_str()),
-                    )
-                    .await,
+                    self.slot_cloud(started, request, resolution.role, tier.as_str()).await,
                 )
             }
             SlotRoute::Local => {
+                let original = request.clone();
                 request.messages = self.maybe_rewrite_local(request.messages);
                 self.inject_nudge_budget(&mut request, decision.tier);
                 let fast = matches!(decision.tier, crate::decision::Tier::Fast);
@@ -1357,7 +1383,22 @@ impl Router {
                     Some("llama-swap".into()),
                     max_tokens,
                 );
-                let result = self.route_chain(request, candidates).await;
+                let stand_in = policy.privacy != crate::roles::Privacy::LocalOnly
+                    && self.stand_in_possible(resolution.role);
+                // The full deadline: the cloud reserve is enforced outside, by
+                // `local_with_stand_in`, and only once privacy permits a walk.
+                let local_until = tokio::time::Instant::from_std(started) + TTFT_TIMEOUT;
+                let result = self
+                    .local_with_stand_in(
+                        started,
+                        stand_in,
+                        (resolution.role, resolution.project.as_deref(), cwd),
+                        matches!(resolution.role, Role::Review) && !resolution.proxy_review_strict,
+                        original,
+                        resolution.role.as_str(),
+                        self.route_chain(request, candidates, local_until),
+                    )
+                    .await;
                 (tag, class, Some(slot_event), result)
             }
         }
@@ -1523,6 +1564,7 @@ impl Router {
         &self,
         mut request: ChatCompletionRequest,
         candidates: Vec<String>,
+        until: tokio::time::Instant,
     ) -> Result<(ProviderResponse, RouteInfo)> {
         let candidates = if candidates.is_empty() {
             vec![self.fallback_model.clone()]
@@ -1534,14 +1576,42 @@ impl Router {
         for (index, key) in candidates.iter().enumerate() {
             let stage = if index == 0 { Stage::LocalPrimary } else { Stage::LocalFallback };
             request.model = key.clone();
-            match self.try_local_once(request.clone(), stage).await {
-                Ok((resp, provider)) => {
+            // Each candidate gets an equal share of the time left (the last
+            // gets the rest), for its headers and its first output together.
+            let left = candidates.len() - index;
+            let now = tokio::time::Instant::now();
+            let share = now + until.saturating_duration_since(now) / left as u32;
+            let last = left == 1;
+            let attempt = tokio::time::timeout_at(share, async {
+                match self.try_local_once(request.clone(), stage).await {
+                    // With candidates left, one that errors or ends before
+                    // its first output hands over to the next.
+                    Ok((ProviderResponse::Stream(stream), provider)) if !last => {
+                        let wait = share.saturating_duration_since(tokio::time::Instant::now());
+                        match peek_cloud_stream(stream, false, wait).await {
+                            ManifestPeek::Accepted { stream, model } => {
+                                Ok((ProviderResponse::Stream(stream), provider, model))
+                            }
+                            ManifestPeek::PseudoError(message) => Err(anyhow!(
+                                "local engine sent an error before output: {}",
+                                message.unwrap_or_else(|| "unknown".to_string())
+                            )),
+                            ManifestPeek::Failed(error) => Err(error),
+                        }
+                    }
+                    other => other.map(|(response, provider)| (response, provider, None)),
+                }
+            })
+            .await
+            .unwrap_or_else(|_| Err(anyhow!("local model `{key}` sent no output within its share of the deadline")));
+            match attempt {
+                Ok((resp, provider, served)) => {
                     return Ok((
                         resp,
                         RouteInfo {
                             bonsai_decision: "local",
                             effective_provider: Some(provider),
-                            model_key: key.clone(),
+                            model_key: served.unwrap_or_else(|| key.clone()),
                             failed_attempts: failed,
                             provider: None,
                             hop: None,
@@ -1749,6 +1819,13 @@ impl Router {
         role: &str,
         cloud_model: Option<String>,
         use_chain: bool,
+        // A caller's absolute deadline for the whole walk (a stand-in walk
+        // after a failed primary): split over every target left, the local
+        // fallback included.
+        walk_until: Option<tokio::time::Instant>,
+        // A target that already failed this request (provider, model): never
+        // redialed by the walk.
+        exclude: Option<(String, String)>,
     ) -> Result<(ProviderResponse, RouteInfo)> {
         let policy = &self.cloud_chat;
         // The v1 shortcut (single hop, then local) only when a local hop is
@@ -1766,9 +1843,12 @@ impl Router {
         // (selector, pinned target, provider id, model) per hop.
         type Hop = (Option<String>, Option<crate::providers::CloudTarget>, String, String);
         let mut plan: Vec<Hop> = Vec::new();
-        let mut dialed: Vec<(String, String)> = Vec::new();
+        let mut dialed: Vec<(String, String)> = exclude.into_iter().collect();
         let primary = crate::providers::resolve_cloud_target(&records, cloud_model.as_deref(), &query).ok();
         match &primary {
+            Some(resolved) if dialed.contains(&(resolved.provider_id.clone(), resolved.model.clone())) => {
+                warn!(provider = %resolved.provider_id, model = %resolved.model, "skipping a target that already failed this request");
+            }
             Some(resolved) => {
                 dialed.push((resolved.provider_id.clone(), resolved.model.clone()));
                 plan.push((cloud_model, None, resolved.provider_id.clone(), resolved.model.clone()));
@@ -1794,6 +1874,9 @@ impl Router {
                 }
             }
         }
+        if plan.is_empty() {
+            return Err(anyhow!("no cloud target is left: every one already failed this request"));
+        }
         let mut failed: Vec<FailedAttempt> = Vec::new();
         let mut hops: Vec<(String, String)> = Vec::new();
         let (mut rate_limited, mut circuit_open, mut transient) = (false, false, false);
@@ -1802,11 +1885,14 @@ impl Router {
         let local_hop = allow_local_fallback && policy.local_fallback;
         // No local hop: the whole walk shares one header budget, split over
         // the hops still to dial, so exhaustion is a real status code.
-        let deadline = (!local_hop).then(|| tokio::time::Instant::now() + CLOUD_CHAT_NO_LOCAL_BUDGET);
-        publish_route_signal(match deadline {
+        let own_deadline = (!local_hop).then(|| tokio::time::Instant::now() + CLOUD_CHAT_NO_LOCAL_BUDGET);
+        publish_route_signal(match own_deadline {
             Some(deadline) => RouteSignal::CloudWalk(deadline),
             None => RouteSignal::Other,
         });
+        // A caller's walk deadline replaces the standalone header budget:
+        // its hops are held to their shares through first output instead.
+        let deadline = walk_until.or(own_deadline);
         // Set once an answered hop ran on past its share of the budget.
         let mut overran = false;
         for (index, (target, pinned, provider, model)) in plan.into_iter().enumerate() {
@@ -1819,7 +1905,8 @@ impl Router {
                 Some(deadline) if overran && deadline <= now => CLOUD_CHAT_HOP_TIMEOUT,
                 Some(deadline) => {
                     let left = deadline.saturating_duration_since(now);
-                    CLOUD_CHAT_HOP_TIMEOUT.min(left / (last - index + 1) as u32)
+                    let targets = last - index + 1 + usize::from(local_hop);
+                    CLOUD_CHAT_HOP_TIMEOUT.min(left / targets as u32)
                 }
                 None => CLOUD_CHAT_HOP_TIMEOUT,
             };
@@ -1860,7 +1947,9 @@ impl Router {
                     // (the Manifest peek, bounded on its own) is pending: a
                     // healthy slow start is not cut. Later hops keep the
                     // walk's deadline while it has time left.
-                    Err(_) if hop.headers.load(std::sync::atomic::Ordering::SeqCst) => {
+                    // Not under a caller's walk deadline: there every hop
+                    // keeps to its share, so later targets keep theirs.
+                    Err(_) if walk_until.is_none() && hop.headers.load(std::sync::atomic::Ordering::SeqCst) => {
                         overran = true;
                         let rest = CLOUD_CHAT_HOP_TIMEOUT.saturating_sub(hop_budget);
                         match tokio::time::timeout(rest, &mut attempt).await {
@@ -1876,7 +1965,10 @@ impl Router {
                         // provider's fault; a cut of a silent hop by this
                         // request's shared budget leaves its breaker alone.
                         let status = hop.status.load(std::sync::atomic::Ordering::SeqCst);
-                        if hop_budget == CLOUD_CHAT_HOP_TIMEOUT || status == 429 || status >= 500 {
+                        if matches!(status, 401 | 402) {
+                            // The refusal arrived; only its body is slow.
+                            self.health.trip(&provider, crate::health::ACCOUNT_FAULT_COOLDOWN);
+                        } else if hop_budget == CLOUD_CHAT_HOP_TIMEOUT || status == 429 || status >= 500 {
                             self.health.report_failure(&provider);
                         }
                         Err(timed_out(hop_budget))
@@ -2068,48 +2160,100 @@ impl Router {
         let mut model_key = requested_cloud_model.clone();
         let mut accepted: Option<crate::provider::SseStream> = None;
         if primary_error.is_none() {
-            match self
-                .dispatch_provider(&record, &request, role, &resolved.model)
-                .await
-            {
-                Ok(ProviderResponse::Stream(stream)) => match record.kind {
-                    crate::providers::ProviderKind::Manifest => {
-                        note_hop_headers();
-                        match peek_manifest_model(stream).await {
-                            ManifestPeek::Accepted { stream, model } => {
-                                if let Some(model) = model {
-                                    model_key = model;
-                                }
-                                // Breaker success is reported when the stream
-                                // completes (BudgetCaptureStream): a 200 that
-                                // then stalls or drops is not a success.
-                                accepted = Some(stream);
+            let is_manifest = record.kind == crate::providers::ProviderKind::Manifest;
+            // A LAN peer runs a local model whose load or prefill can take
+            // minutes; a cloud provider answers and streams within seconds.
+            let first_output = if is_manifest || record.lan_peer {
+                TTFT_TIMEOUT
+            } else {
+                cloud_first_output_grace()
+            };
+            let dispatched = tokio::time::timeout(
+                first_output,
+                ACCOUNT_SCOPE.scope(
+                    (Arc::clone(&self.health), record.id.clone()),
+                    self.dispatch_provider(&record, &request, role, &resolved.model),
+                ),
+            )
+            .await
+            .unwrap_or_else(|_| {
+                Err(crate::provider::ProviderError {
+                    message: format!(
+                        "provider `{}` sent no response headers within {}s",
+                        record.id,
+                        first_output.as_secs()
+                    ),
+                    is_backend_fault: true,
+                    status: None,
+                })
+            });
+            match dispatched {
+                Ok(ProviderResponse::Stream(stream)) => {
+                    // Every provider's stream is peeked before the route
+                    // commits: an error frame (quota, rate limit) or a stream
+                    // that dies before output falls back instead of reaching
+                    // the caller.
+                    note_hop_headers();
+                    match peek_cloud_stream(stream, is_manifest, first_output).await {
+                        ManifestPeek::Accepted { stream, model } => {
+                            if let Some(model) = model {
+                                model_key = model;
                             }
-                            ManifestPeek::PseudoError => {
-                                // Reachable but cannot fulfill (credits/auth):
-                                // fall back WITHOUT a breaker failure report.
-                                warn!(
-                                    provider = %record.id,
-                                    "Manifest returned pseudo-success (model=manifest) — falling back without a breaker failure"
-                                );
-                                primary_error =
-                                    Some("manifest pseudo-success sentinel".to_string());
+                            // Breaker success is reported when the stream
+                            // completes (BudgetCaptureStream): a 200 that
+                            // then stalls or drops is not a success.
+                            accepted = Some(stream);
+                        }
+                        ManifestPeek::PseudoError(None) => {
+                            // Manifest's bare `model: manifest` sentinel:
+                            // reachable but cannot fulfill. Fall back WITHOUT
+                            // a breaker failure report.
+                            warn!(
+                                provider = %record.id,
+                                "Manifest returned pseudo-success (model=manifest) — falling back without a breaker failure"
+                            );
+                            // Manifest signals spent credits this way: say so,
+                            // so a review walks its chain instead of escalating.
+                            // No cool-down: v1 parity (l6 corpus) keeps the
+                            // breaker healthy for this reachable-but-unable
+                            // answer; a review's exhausted set skips it.
+                            primary_error = Some(
+                                "manifest pseudo-success sentinel (credits exhausted or auth refused)"
+                                    .to_string(),
+                            );
+                        }
+                        ManifestPeek::PseudoError(Some(message)) => {
+                            // An explicit error frame (quota, rate limit) on a
+                            // 200: the details travel with the failure so the
+                            // caller can classify it. No breaker report.
+                            warn!(
+                                provider = %record.id,
+                                error = %message,
+                                "Provider answered with an error frame before output — falling back"
+                            );
+                            primary_rate_limited = is_rate_limit_text(&message);
+                            primary_transient = true;
+                            if crate::health::is_account_fault(None, &message) {
+                                warn!(provider = %record.id, "account fault (credit/quota/credential) — cooling the provider down");
+                                self.health.trip(&record.id, crate::health::ACCOUNT_FAULT_COOLDOWN);
                             }
-                            ManifestPeek::Failed(error) => {
-                                warn!(provider = %record.id, error = %error, "Manifest stream failed before metadata, falling back");
-                                self.health.report_failure(&record.id);
-                                primary_error = Some(error.to_string());
-                                primary_transient = true;
-                            }
+                            primary_error =
+                                Some(format!("provider sent an error frame before output: {message}"));
+                        }
+                        ManifestPeek::Failed(error) => {
+                            warn!(provider = %record.id, error = %error, "Provider stream failed before output, falling back");
+                            self.health.report_failure(&record.id);
+                            primary_error = Some(error.to_string());
+                            primary_transient = true;
                         }
                     }
-                    _ => {
-                        accepted = Some(stream);
-                    }
-                },
+                }
                 Err(e) => {
                     warn!(provider = %record.id, error = %e, "Provider failed, falling back");
-                    if e.is_backend_fault {
+                    if crate::health::is_account_fault(e.status, &e.message) {
+                        warn!(provider = %record.id, status = ?e.status, "account fault (credit/quota/credential) — cooling the provider down");
+                        self.health.trip(&record.id, crate::health::ACCOUNT_FAULT_COOLDOWN);
+                    } else if e.is_backend_fault {
                         self.health.report_failure(&record.id);
                     }
                     primary_transient = e.status.is_none()
@@ -2198,14 +2342,41 @@ impl Router {
             }
             request.model = self.fallback_model.clone();
             let model_key = self.fallback_model.clone();
-            let (resp, _) = self
+            let (resp, local_provider) = self
                 .try_local_once(request, Stage::CloudFallback)
-                .await?;
+                .await
+                .map_err(|local| {
+                    // Context, not a new error: a typed local failure (a
+                    // context shortfall's 400) stays downcastable.
+                    local.context(format!("every target failed: cloud ({error}); then the local fallback"))
+                })?;
+            // The last target: an empty or broken local stream is exhaustion,
+            // not an empty success.
+            let ProviderResponse::Stream(stream) = resp;
+            let mut model_key = model_key;
+            let resp = match peek_cloud_stream(stream, false, TTFT_TIMEOUT).await {
+                ManifestPeek::Accepted { stream, model } => {
+                    // The model the engine says served, over the alias asked.
+                    if let Some(model) = model {
+                        model_key = model;
+                    }
+                    ProviderResponse::Stream(stream)
+                }
+                ManifestPeek::PseudoError(message) => {
+                    return Err(anyhow!(
+                        "every target failed: cloud ({error}); local fallback sent an error before output ({})",
+                        message.unwrap_or_else(|| "unknown".to_string())
+                    ))
+                }
+                ManifestPeek::Failed(local) => {
+                    return Err(anyhow!("every target failed: cloud ({error}); local fallback ({local:#})"))
+                }
+            };
             Ok((
                 resp,
                 RouteInfo {
                     bonsai_decision: "cloud",
-                    effective_provider: Some("llama-swap".to_string()),
+                    effective_provider: Some(local_provider),
                     model_key,
                     failed_attempts: vec![FailedAttempt {
                         stage: Stage::CloudPrimary,
@@ -2452,6 +2623,18 @@ impl Router {
             Selector::CloudId(model) => Some(model.clone()),
             _ => None,
         };
+        // Cloud stand-ins a failing local (or auto-cloud) primary may reach.
+        let stand_ins = matches!(target, Selector::Local | Selector::Bare(_) | Selector::Subs | Selector::Auto)
+            && self.stand_in_allowed(role, project.as_deref(), cwd).await;
+        if stand_ins {
+            let query = self.pool_query(request, None);
+            let records = self.providers.snapshot();
+            for member in self.cloud_chat.fallback_chain.iter().filter_map(|sel| cloud_chain_member(sel)) {
+                if let Ok(resolved) = crate::providers::resolve_cloud_target(&records, member.as_deref(), &query) {
+                    self.push_expose_candidate(&mut out, &resolved.model);
+                }
+            }
+        }
         match target {
             Selector::Local => self.push_expose_candidate(&mut out, &self.fallback_model),
             Selector::Subs => {
@@ -2645,6 +2828,307 @@ impl Router {
     /// Managed local path (the `local` selector): v1 semantics — route to
     /// `fallback_model` with the one-`fallback_model`-retry hop
     /// (`allow_fallback`, short-circuited when requested == fallback).
+    /// Open a provider's breaker for the account-fault cool-down: a review
+    /// whose stream reported spent credit mid-answer calls this so later
+    /// requests skip the provider instead of redialing it.
+    pub fn cool_down_provider(&self, provider_id: &str) {
+        self.health.trip(provider_id, crate::health::ACCOUNT_FAULT_COOLDOWN);
+    }
+
+    /// The configured cloud chat chain as stand-ins for a primary that failed
+    /// before any output (a local engine down, loading, out of memory, 503 or
+    /// refusing; or an auto-selected cloud target). The first stand-in that
+    /// resolves leads; the cloud walk takes the rest of the chain after it.
+    /// The primary's failure is recorded as the first failed hop; the served
+    /// model is the route's `model_key`. The walk ends by the request's
+    /// first-output deadline with a clear error, never a hang. Without a
+    /// resolvable stand-in the primary's error surfaces.
+    #[allow(clippy::too_many_arguments)]
+    async fn walk_stand_ins(
+        &self,
+        started: Instant,
+        request: ChatCompletionRequest,
+        role: &str,
+        primary_error: anyhow::Error,
+        allow_local: bool,
+        failed_stage: Stage,
+        failed_provider: &str,
+        exclude: Option<(String, String)>,
+    ) -> Result<(ProviderResponse, RouteInfo)> {
+        let query = self.pool_query(&request, None);
+        let records = self.providers.snapshot();
+        let first = self
+            .cloud_chat
+            .fallback_chain
+            .iter()
+            .filter_map(|sel| cloud_chain_member(sel))
+            .find(|member| {
+                crate::providers::resolve_cloud_target(&records, member.as_deref(), &query).is_ok_and(|target| {
+                    exclude.as_ref() != Some(&(target.provider_id.clone(), target.model.clone()))
+                })
+            });
+        let mut until = tokio::time::Instant::from_std(started) + TTFT_TIMEOUT;
+        if primary_error.downcast_ref::<crate::engine_hipfire::ContextShortfall>().is_some() {
+            // The handler holds headers only for the cloud walk's published
+            // budget: finish inside it so an unserved shortfall is still its
+            // 400, not a committed 200.
+            until = until.min(
+                tokio::time::Instant::now() + CLOUD_CHAT_NO_LOCAL_BUDGET.saturating_sub(Duration::from_secs(1)),
+            );
+        }
+        let requested_primary = request.model.clone();
+        let Some(first) = first else {
+            // No stand-in resolves: the permitted local fallback is the last
+            // target.
+            if allow_local && self.cloud_chat.local_fallback {
+                let mut local_request = request;
+                local_request.model = self.fallback_model.clone();
+                let attempt = async {
+                    let (response, provider) = self.try_local_once(local_request, Stage::CloudFallback).await?;
+                    let ProviderResponse::Stream(stream) = response;
+                    let wait = until.saturating_duration_since(tokio::time::Instant::now());
+                    match peek_cloud_stream(stream, false, wait).await {
+                        ManifestPeek::Accepted { stream, model } => Ok((ProviderResponse::Stream(stream), provider, model)),
+                        ManifestPeek::PseudoError(message) => Err(anyhow!(
+                            "local fallback sent an error before output: {}",
+                            message.unwrap_or_else(|| "unknown".to_string())
+                        )),
+                        ManifestPeek::Failed(error) => Err(error),
+                    }
+                };
+                return match tokio::time::timeout_at(until, attempt).await {
+                    Ok(Ok((response, provider, model))) => Ok((
+                        response,
+                        RouteInfo {
+                            bonsai_decision: "cloud",
+                            effective_provider: Some(provider),
+                            model_key: model.unwrap_or_else(|| self.fallback_model.clone()),
+                            failed_attempts: vec![FailedAttempt {
+                                stage: failed_stage,
+                                provider: failed_provider.to_string(),
+                                model_key: requested_primary.clone(),
+                                error: format!("{primary_error:#}"),
+                                hop: None,
+                            }],
+                            provider: None,
+                            hop: None,
+                            budget: None,
+                            meter: None,
+                        },
+                    )),
+                    Ok(Err(local)) => Err(local.context(format!(
+                        "every target failed: {primary_error:#}; then the local fallback"
+                    ))),
+                    Err(_) => Err(anyhow!("every target failed: {primary_error:#}; local fallback sent no output before the request deadline")),
+                };
+            }
+            return Err(primary_error);
+        };
+        let requested = request.model.clone();
+        warn!(error = %primary_error, "primary failed before output; walking the cloud chat chain");
+        let walk = self.route_cloud_chat(request, allow_local, role, first, true, Some(until), exclude);
+        match tokio::time::timeout_at(until, walk).await {
+            Ok(Ok((response, mut info))) => {
+                info.failed_attempts.insert(
+                    0,
+                    FailedAttempt {
+                        stage: failed_stage,
+                        provider: failed_provider.to_string(),
+                        model_key: requested,
+                        error: format!("{primary_error:#}"),
+                        hop: None,
+                    },
+                );
+                Ok((response, info))
+            }
+            // A local context shortfall stays the typed cause (a 400 the
+            // caller can act on) when no stand-in could take the request.
+            Ok(Err(cloud_error))
+                if primary_error.downcast_ref::<crate::engine_hipfire::ContextShortfall>().is_some() =>
+            {
+                Err(primary_error.context(format!("every cloud stand-in failed too ({cloud_error:#})")))
+            }
+            Err(_) if primary_error.downcast_ref::<crate::engine_hipfire::ContextShortfall>().is_some() => {
+                Err(primary_error.context("no cloud stand-in answered before the request deadline"))
+            }
+            Ok(Err(cloud_error)) => Err(cloud_error.context(format!(
+                "the primary failed ({primary_error:#}) and every cloud stand-in failed too"
+            ))),
+            Err(_) => Err(anyhow!(
+                "the primary failed ({primary_error:#}) and no cloud stand-in answered before the request deadline"
+            )),
+        }
+    }
+
+    /// Whether a request of this role could have a cloud stand-in at all
+    /// (no project lookup; `stand_in_allowed` decides before a walk).
+    fn stand_in_possible(&self, role: Role) -> bool {
+        !matches!(role, Role::Review) && self.has_cloud_stand_in()
+    }
+
+    fn has_cloud_stand_in(&self) -> bool {
+        // Any configured member counts; whether it resolves is decided per
+        // request by `walk_stand_ins`.
+        self.cloud_chat.fallback_chain.iter().any(|sel| cloud_chain_member(sel).is_some())
+    }
+
+    /// Whether a non-review request may use cloud stand-ins: never for a
+    /// local-only (privacy) project. An explicit pick skips card resolution,
+    /// so its project is resolved here.
+    async fn stand_in_allowed(&self, role: Role, project: Option<&str>, cwd: &str) -> bool {
+        if matches!(role, Role::Review) || !self.has_cloud_stand_in() {
+            return false;
+        }
+        let resolved;
+        let project = match project {
+            Some(project) => Some(project),
+            // The cwd is gone: its project (and privacy) cannot be known, so
+            // a scoped policy may forbid the cloud. Stay local.
+            None if self.cards.has_scoped_cards() && !cwd.is_empty() && std::fs::canonicalize(cwd).is_err() => {
+                return false;
+            }
+            None if self.cards.has_scoped_cards() => {
+                // A short grace, not the request path's 120 s: a directory
+                // outside any Git checkout must not stall a failover; it
+                // takes the global policy.
+                resolved = self.resolve_project_with(cwd, STAND_IN_PROJECT_GRACE, None).await;
+                resolved.as_deref()
+            }
+            None => None,
+        };
+        self.cards.policy_for(project).privacy != crate::roles::Privacy::LocalOnly
+    }
+
+    /// An auto-selected cloud target that fails walks the cloud chat chain
+    /// (when one is configured) before the managed local fallback.
+    async fn slot_cloud(
+        &self,
+        started: Instant,
+        request: ChatCompletionRequest,
+        role: Role,
+        tier: &str,
+    ) -> Result<(ProviderResponse, RouteInfo)> {
+        if matches!(role, Role::Review) || !self.has_cloud_stand_in() {
+            return self.route_cloud(request, true, role.as_str(), None, Some(tier)).await;
+        }
+        // The pick gets the first-output deadline minus a reserve for the walk.
+        let until = tokio::time::Instant::from_std(started) + TTFT_TIMEOUT.saturating_sub(LOCAL_TO_CLOUD_RESERVE);
+        // The tier's target, so the walk never redials it.
+        // Resolved once and dispatched pinned, so the excluded target is the
+        // one that was dialed.
+        let target = crate::providers::resolve_cloud_target(
+            &self.providers.snapshot(),
+            None,
+            &self.pool_query(&request, Some(tier)),
+        )
+        .ok();
+        let tried = target.as_ref().map(|target| (target.provider_id.clone(), target.model.clone()));
+        let primary =
+            self.route_cloud_target(request.clone(), false, role.as_str(), None, Some(tier), target);
+        let error = match tokio::time::timeout_at(until, primary).await {
+            Ok(Ok(routed)) => return Ok(routed),
+            Ok(Err(error)) => error,
+            Err(_) => anyhow!("the selected cloud target sent no output within its share of the deadline"),
+        };
+        self.walk_stand_ins(started, request, role.as_str(), error, true, Stage::CloudPrimary, "cloud", tried)
+            .await
+    }
+
+    /// Run a local attempt with the cloud chat chain as its stand-in: a
+    /// local engine that is down, refuses, errors, ends or stalls before its
+    /// first output fails over (nothing has reached the caller yet). The
+    /// local attempt gets the request's first-output budget minus a reserve
+    /// for the cloud walk. Without a stand-in (none configured, a review, or
+    /// a local-only project) the local result goes to the caller untouched.
+    async fn local_with_stand_in(
+        &self,
+        started: Instant,
+        enabled: bool,
+        // (role, project, cwd): the privacy a stand-in walk is checked against.
+        privacy: (Role, Option<&str>, &str),
+        own_reader: bool,
+        request: ChatCompletionRequest,
+        role: &str,
+        local: impl std::future::Future<Output = Result<(ProviderResponse, RouteInfo)>>,
+    ) -> Result<(ProviderResponse, RouteInfo)> {
+        // No stand-in: the local engine is the only target. Reviews read
+        // their own stream; other callers must not get an empty success, so
+        // theirs is forwarded as it arrives (no peek: nothing to fail over
+        // to) but ends with an error if it ends without output.
+        let sole = |result: Result<(ProviderResponse, RouteInfo)>| {
+            if own_reader {
+                return result;
+            }
+            let (response, info) = result?;
+            let ProviderResponse::Stream(stream) = response;
+            let wait = TTFT_TIMEOUT.saturating_sub(started.elapsed());
+            Ok((ProviderResponse::Stream(Box::pin(RequireOutput::new(stream, wait)) as crate::provider::SseStream), info))
+        };
+        if !enabled || !self.has_cloud_stand_in() {
+            return sole(local.await);
+        }
+        let until = tokio::time::Instant::from_std(started)
+            + TTFT_TIMEOUT.saturating_sub(LOCAL_TO_CLOUD_RESERVE);
+        let deadline = tokio::time::Instant::from_std(started) + TTFT_TIMEOUT;
+        // Dial and first-output peek as ONE resumable future with the full
+        // deadline: the reserve below only pauses it, so a project that turns
+        // out to be local-only keeps waiting on the same attempt.
+        let mut attempt = Box::pin(async {
+            let (response, info) = local.await?;
+            let ProviderResponse::Stream(stream) = response;
+            let left = deadline.saturating_duration_since(tokio::time::Instant::now());
+            match peek_cloud_stream(stream, false, left).await {
+                ManifestPeek::Accepted { stream, model } => {
+                    let mut info = info;
+                    if let Some(model) = model {
+                        info.model_key = model;
+                    }
+                    Ok((ProviderResponse::Stream(stream), info))
+                }
+                ManifestPeek::PseudoError(message) => Err(anyhow!(
+                    "local engine sent an error before output: {}",
+                    message.unwrap_or_else(|| "unknown".to_string())
+                )),
+                ManifestPeek::Failed(error) => Err(error),
+            }
+        });
+        // The project's privacy is looked up alongside the attempt (never
+        // before the dial) and is ready by the time a failover needs it.
+        let mut privacy_lookup = Box::pin(self.stand_in_allowed(privacy.0, privacy.1, privacy.2));
+        let mut allowed: Option<bool> = None;
+        let reserve = tokio::time::sleep_until(until);
+        tokio::pin!(reserve);
+        let outcome = loop {
+            tokio::select! {
+                result = attempt.as_mut() => break Some(result),
+                verdict = privacy_lookup.as_mut(), if allowed.is_none() => allowed = Some(verdict),
+                _ = &mut reserve => break None,
+            }
+        };
+        if let Some(Ok(answered)) = outcome {
+            return Ok(answered);
+        }
+        let allowed = match allowed {
+            Some(allowed) => allowed,
+            None => privacy_lookup.await,
+        };
+        let error = match outcome {
+            Some(Ok(_)) => unreachable!("answered above"),
+            Some(Err(error)) => error,
+            // Local-only: no stand-in, so the attempt keeps its full deadline.
+            None if !allowed => return attempt.await,
+            None => anyhow!("local engine sent no output within its share of the first-output deadline"),
+        };
+        // The local attempt is abandoned: release what it holds (an engine's
+        // active-consumer guard) before the cloud walk.
+        drop(attempt);
+        if !allowed {
+            return Err(error);
+        }
+        self.walk_stand_ins(started, request, role, error, false, Stage::LocalPrimary, LLAMA_SWAP_KEY, None)
+            .await
+    }
+
     async fn route_local(
         &self,
         request: ChatCompletionRequest,
@@ -2926,102 +3410,596 @@ fn sanitize_assistant_messages(messages: &mut [ChatMessage]) {
 ///   `data: {"id":"...","model":"claude-3-7-sonnet-20250219","choices":[...]}\n\n`
 ///
 /// Missing metadata is not an error: fragmented or non-standard events are
-/// forwarded unchanged. Only an explicit Manifest error payload triggers the
-/// pseudo-success fallback path.
+/// forwarded unchanged. An explicit error frame (any provider) or Manifest's
+/// pseudo-success sentinel triggers the fallback path; heartbeats alone
+/// (`: ping` comments, `{"type":"ping"}`) do not commit the route.
 enum ManifestPeek {
     Accepted {
         stream: crate::provider::SseStream,
         model: Option<String>,
     },
-    PseudoError,
+    /// `Some(message)`: an explicit error frame; `None`: Manifest's bare
+    /// `model: manifest` sentinel.
+    PseudoError(Option<String>),
     Failed(anyhow::Error),
 }
 
-async fn peek_manifest_model(
-    mut stream: crate::provider::SseStream,
-) -> ManifestPeek {
-    const MAX_PEEK_BYTES: usize = 64 * 1024;
+/// How long a cloud provider that answered 200 may go without real output
+/// (role-only frames and keep-alives do not count) before the router falls
+/// back to the next hop.
+const CLOUD_FIRST_OUTPUT_GRACE: Duration = Duration::from_secs(30);
 
-    let deadline = tokio::time::Instant::now() + TTFT_TIMEOUT;
+tokio::task_local! {
+    /// The breaker and provider of the cloud dispatch in flight, so a refusal
+    /// trips the account cool-down when its headers arrive, before its body
+    /// is read (a caller's timeout may cancel the read).
+    static ACCOUNT_SCOPE: (Arc<HealthTracker>, String);
+}
+
+/// Called by the providers with an error response's status.
+pub(crate) fn note_account_status(status: u16) {
+    // Not 403: it can be model-level; its body decides (`is_account_fault`).
+    if matches!(status, 401 | 402) {
+        let _ = ACCOUNT_SCOPE.try_with(|(health, provider)| {
+            health.trip(provider, crate::health::ACCOUNT_FAULT_COOLDOWN);
+        });
+    }
+}
+
+/// Of the first-output deadline, the part a failing local primary leaves for
+/// its cloud stand-ins.
+const LOCAL_TO_CLOUD_RESERVE: Duration = Duration::from_secs(120);
+
+/// How long a stand-in's privacy check may wait for a request's cwd to
+/// resolve to its project (a CLI mid-chdir) before the global policy applies.
+const STAND_IN_PROJECT_GRACE: Duration = Duration::from_secs(2);
+
+/// A positive millisecond override from the environment. Used only to shorten
+/// stall deadlines in tests; unset in production.
+pub(crate) fn env_duration_ms(var: &str) -> Option<Duration> {
+    std::env::var(var)
+        .ok()?
+        .trim()
+        .parse::<u64>()
+        .ok()
+        .filter(|ms| *ms > 0)
+        .map(Duration::from_millis)
+}
+
+/// [`CLOUD_FIRST_OUTPUT_GRACE`], unless `BRAINROUTER_FIRST_OUTPUT_GRACE_MS`
+/// overrides it.
+fn cloud_first_output_grace() -> Duration {
+    env_duration_ms("BRAINROUTER_FIRST_OUTPUT_GRACE_MS").unwrap_or(CLOUD_FIRST_OUTPUT_GRACE)
+}
+
+async fn peek_cloud_stream(
+    mut stream: crate::provider::SseStream,
+    is_manifest: bool,
+    first_output: Duration,
+) -> ManifestPeek {
+    const MAX_PEEK_BYTES: usize = 1024 * 1024;
+
+    let deadline = tokio::time::Instant::now() + first_output;
     let mut chunks = Vec::new();
+    // Normalized copy for inspection; the raw chunks are what is forwarded.
     let mut buffered = Vec::new();
+    let mut normalizer = SseNormalizer::default();
     loop {
         let chunk = match tokio::time::timeout_at(deadline, stream.next()).await {
             Ok(Some(Ok(chunk))) => chunk,
             Ok(Some(Err(error))) => return ManifestPeek::Failed(error),
-            Ok(None) if chunks.is_empty() => {
-                return ManifestPeek::Failed(anyhow!("Manifest returned an empty stream"));
-            }
             Ok(None) => break,
             Err(_) => {
                 return ManifestPeek::Failed(anyhow!(
-                    "Manifest stream stalled before metadata ({}s timeout)",
-                    TTFT_TIMEOUT.as_secs()
+                    "Provider stream sent no output within {}s",
+                    first_output.as_secs()
                 ));
             }
         };
 
-        buffered.extend_from_slice(&chunk);
+        normalizer.push(&chunk, &mut buffered);
         chunks.push(chunk);
-        let complete_frame = buffered.windows(2).any(|window| window == b"\n\n")
-            || buffered.windows(4).any(|window| window == b"\r\n\r\n");
-        let metadata = extract_manifest_metadata(&buffered);
-        if complete_frame
-            && (metadata.explicit_error || metadata.model.as_deref() == Some("manifest"))
-        {
-            return ManifestPeek::PseudoError;
+        let metadata = extract_manifest_metadata(&buffered[..complete_frames_len(&buffered)], true);
+        if let Some(error) = metadata.error(is_manifest) {
+            return ManifestPeek::PseudoError(error);
         }
-        if complete_frame || buffered.len() >= MAX_PEEK_BYTES {
+        if !metadata.output && buffered.len() >= MAX_PEEK_BYTES {
+            return ManifestPeek::Failed(anyhow!(
+                "Provider sent {} KiB without a complete output frame",
+                MAX_PEEK_BYTES / 1024
+            ));
+        }
+        if metadata.done && !metadata.output {
+            return ManifestPeek::Failed(anyhow!("Provider finished the stream without any output"));
+        }
+        if metadata.output {
             let reassembled: crate::provider::SseStream =
                 Box::pin(fstream::iter(chunks.into_iter().map(Ok)).chain(stream));
             return ManifestPeek::Accepted {
                 stream: reassembled,
-                model: metadata.model,
+                model: metadata.served_model().map(ToString::to_string),
             };
         }
     }
 
-    let metadata = extract_manifest_metadata(&buffered);
+    // The stream ended inside the peek. An unterminated last frame counts
+    // only if it is a valid event.
+    let complete = complete_frames_len(&buffered);
+    let mut metadata = extract_manifest_metadata(&buffered[..complete], true);
+    let tail = extract_manifest_metadata(&buffered[complete..], false);
+    metadata.output |= tail.output;
+    metadata.done |= tail.done;
+    metadata.explicit_error = metadata.explicit_error.or(tail.explicit_error);
+    metadata.model = metadata.model.or(tail.model);
+    metadata.output_model = metadata.output_model.or(tail.output_model);
+    if let Some(error) = metadata.error(is_manifest) {
+        return ManifestPeek::PseudoError(error);
+    }
+    // A non-streaming upstream answers with one JSON document, not SSE.
+    if !metadata.output && !metadata.done {
+        if let Ok(value) = serde_json::from_slice::<serde_json::Value>(buffered.trim_ascii()) {
+            if value.is_object() {
+                if value.get("error").is_some_and(|error| !error.is_null())
+                    || value.get("type").and_then(|kind| kind.as_str()) == Some("error")
+                {
+                    return ManifestPeek::PseudoError(Some(describe_error_frame(&value)));
+                }
+                let has_choices = value
+                    .get("choices")
+                    .and_then(|choices| choices.as_array())
+                    .is_some_and(|choices| !choices.is_empty());
+                if has_choices && is_output_event(&value) {
+                    let model = value.get("model").and_then(|m| m.as_str()).map(ToString::to_string);
+                    let sse = completion_as_sse(&value);
+                    if let Some(error) = extract_manifest_metadata(sse.as_bytes(), false).error(false) {
+                        return ManifestPeek::PseudoError(error);
+                    }
+                    let converted: crate::provider::SseStream =
+                        Box::pin(fstream::iter([Ok(bytes::Bytes::from(sse))]).chain(stream));
+                    return ManifestPeek::Accepted { stream: converted, model };
+                }
+            }
+        }
+    }
+    if !metadata.output {
+        return ManifestPeek::Failed(anyhow!(if chunks.is_empty() {
+            "Provider returned an empty stream"
+        } else {
+            "Provider closed the stream before any output"
+        }));
+    }
+    // The stream ended: close an unterminated last event so an SSE client
+    // dispatches it.
+    if !buffered.ends_with(b"\n\n") {
+        // A full blank line: the raw tail may end on a lone CR, which one LF
+        // would only turn into a CRLF line end. Extra blank lines are no-ops.
+        chunks.push(bytes::Bytes::from_static(b"\n\n"));
+    }
     let reassembled: crate::provider::SseStream =
         Box::pin(fstream::iter(chunks.into_iter().map(Ok)).chain(stream));
     ManifestPeek::Accepted {
         stream: reassembled,
-        model: metadata.model,
+        model: metadata.served_model().map(ToString::to_string),
     }
+}
+
+/// An OpenAI chat completion (non-streaming shape) as the equivalent SSE:
+/// one chunk per choice with its message as the delta, usage, then `[DONE]`.
+fn completion_as_sse(value: &serde_json::Value) -> String {
+    let mut out = String::new();
+    let choices = value.get("choices").and_then(|c| c.as_array()).cloned().unwrap_or_default();
+    for (position, choice) in choices.iter().enumerate() {
+        let mut delta = choice.get("message").cloned().unwrap_or_else(|| serde_json::json!({}));
+        if let Some(calls) = delta.get_mut("tool_calls").and_then(|calls| calls.as_array_mut()) {
+            for (index, call) in calls.iter_mut().enumerate() {
+                if let Some(call) = call.as_object_mut() {
+                    call.entry("index").or_insert(serde_json::json!(index));
+                }
+            }
+        }
+        let chunk = serde_json::json!({
+            "id": value.get("id").cloned().unwrap_or(serde_json::Value::Null),
+            "object": "chat.completion.chunk",
+            "created": value.get("created").cloned().unwrap_or(serde_json::Value::Null),
+            "model": value.get("model").cloned().unwrap_or(serde_json::Value::Null),
+            "choices": [{
+                "index": choice.get("index").cloned().unwrap_or(serde_json::json!(position)),
+                "delta": delta,
+                "finish_reason": choice.get("finish_reason").cloned().unwrap_or(serde_json::json!("stop")),
+            }],
+        });
+        out.push_str(&format!("data: {chunk}\n\n"));
+    }
+    if let Some(usage) = value.get("usage").filter(|usage| !usage.is_null()) {
+        let chunk = serde_json::json!({
+            "id": value.get("id").cloned().unwrap_or(serde_json::Value::Null),
+            "object": "chat.completion.chunk",
+            "model": value.get("model").cloned().unwrap_or(serde_json::Value::Null),
+            "choices": [],
+            "usage": usage,
+        });
+        out.push_str(&format!("data: {chunk}\n\n"));
+    }
+    out.push_str("data: [DONE]\n\n");
+    out
+}
+
+/// Passes a stream through unchanged, but ends a stream without any generated
+/// output with an SSE error frame (in place of `[DONE]`), so an empty answer
+/// is never a success and the body still ends cleanly.
+struct RequireOutput {
+    inner: crate::provider::SseStream,
+    /// Keep-alives and role frames do not reset it: only generated output
+    /// ends the wait.
+    first_output: std::pin::Pin<Box<tokio::time::Sleep>>,
+    normalizer: SseNormalizer,
+    buffer: Vec<u8>,
+    output: bool,
+    finished: bool,
+}
+
+fn no_output_frame() -> bytes::Bytes {
+    error_frame("local engine produced no output")
+}
+
+fn error_frame(message: &str) -> bytes::Bytes {
+    let error = serde_json::json!({
+        "error": {"message": message, "type": "brainrouter_error"}
+    });
+    bytes::Bytes::from(format!("data: {error}\n\n"))
+}
+
+impl RequireOutput {
+    fn new(inner: crate::provider::SseStream, first_output: Duration) -> Self {
+        Self {
+            inner,
+            first_output: Box::pin(tokio::time::sleep(first_output)),
+            normalizer: SseNormalizer::default(),
+            buffer: Vec::new(),
+            output: false,
+            finished: false,
+        }
+    }
+}
+
+impl futures_util::Stream for RequireOutput {
+    type Item = Result<bytes::Bytes>;
+
+    fn poll_next(
+        self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<Option<Self::Item>> {
+        let this = self.get_mut();
+        loop {
+            if this.finished {
+                return std::task::Poll::Ready(None);
+            }
+            if this.output {
+                // Still normalized: a CRLF split at the handoff must not
+                // become an extra blank line.
+                return match this.inner.as_mut().poll_next(cx) {
+                    std::task::Poll::Ready(Some(Ok(chunk))) => {
+                        let mut out = Vec::with_capacity(chunk.len());
+                        this.normalizer.push(&chunk, &mut out);
+                        if out.is_empty() {
+                            continue;
+                        }
+                        std::task::Poll::Ready(Some(Ok(bytes::Bytes::from(out))))
+                    }
+                    other => other,
+                };
+            }
+            if std::future::Future::poll(this.first_output.as_mut(), cx).is_ready() {
+                this.finished = true;
+                return std::task::Poll::Ready(Some(Ok(error_frame(
+                    "local engine produced no output before the first-output deadline",
+                ))));
+            }
+            // Before any output, whole events only: a `[DONE]` split across
+            // chunks is held until it can be replaced as a whole.
+            match this.inner.as_mut().poll_next(cx) {
+                std::task::Poll::Ready(Some(Ok(chunk))) => {
+                    this.normalizer.push(&chunk, &mut this.buffer);
+                    let complete = complete_frames_len(&this.buffer);
+                    let metadata = extract_manifest_metadata(&this.buffer[..complete], true);
+                    if metadata.output {
+                        // Output: forward all held bytes, pass the rest through.
+                        this.output = true;
+                        return std::task::Poll::Ready(Some(Ok(bytes::Bytes::from(std::mem::take(&mut this.buffer)))));
+                    }
+                    if let Some(error) = metadata.error(false) {
+                        this.finished = true;
+                        return std::task::Poll::Ready(Some(Ok(error_frame(&format!(
+                            "local engine error before output: {}",
+                            error.unwrap_or_else(|| "unknown".to_string())
+                        )))));
+                    }
+                    if this.buffer.len() > 1024 * 1024 {
+                        this.finished = true;
+                        return std::task::Poll::Ready(Some(Ok(error_frame(
+                            "local engine sent 1 MiB without any output",
+                        ))));
+                    }
+                    if metadata.done {
+                        this.finished = true;
+                        return std::task::Poll::Ready(Some(Ok(no_output_frame())));
+                    }
+                    if complete > 0 {
+                        let ready: Vec<u8> = this.buffer.drain(..complete).collect();
+                        return std::task::Poll::Ready(Some(Ok(bytes::Bytes::from(ready))));
+                    }
+                }
+                std::task::Poll::Ready(Some(Err(error))) => return std::task::Poll::Ready(Some(Err(error))),
+                std::task::Poll::Ready(None) => {
+                    this.finished = true;
+                    let tail = std::mem::take(&mut this.buffer);
+                    // Strict: a cut-off first delta is not output.
+                    let tail_metadata = extract_manifest_metadata(&tail, false);
+                    let tail_output = tail_metadata.output;
+                    if !tail_output {
+                        if let Some(error) = tail_metadata.error(false) {
+                            return std::task::Poll::Ready(Some(Ok(error_frame(&format!(
+                                "local engine error before output: {}",
+                                error.unwrap_or_else(|| "unknown".to_string())
+                            )))));
+                        }
+                    }
+                    return std::task::Poll::Ready(Some(Ok(if tail_output {
+                        // Close the last event so an SSE client dispatches it.
+                        let mut tail = tail;
+                        if !tail.ends_with(b"\n\n") {
+                            tail.extend_from_slice(b"\n\n");
+                        }
+                        bytes::Bytes::from(tail)
+                    } else {
+                        no_output_frame()
+                    })));
+                }
+                std::task::Poll::Pending => return std::task::Poll::Pending,
+            }
+        }
+    }
+}
+
+/// Bytes of normalized SSE up to the end of its last complete event.
+fn complete_frames_len(buffered: &[u8]) -> usize {
+    buffered.windows(2).rposition(|w| w == b"\n\n").map(|at| at + 2).unwrap_or(0)
+}
+
+/// Incremental SSE line-ending normalizer: CRLF, CR and LF all become LF,
+/// also when a CRLF pair is split across chunks, so events end on `\n\n`.
+#[derive(Default)]
+pub(crate) struct SseNormalizer {
+    skip_lf: bool,
+}
+
+impl SseNormalizer {
+    pub fn push(&mut self, chunk: &[u8], out: &mut Vec<u8>) {
+        for &byte in chunk {
+            if byte == b'\r' {
+                out.push(b'\n');
+                self.skip_lf = true;
+            } else {
+                if !(byte == b'\n' && self.skip_lf) {
+                    out.push(byte);
+                }
+                self.skip_lf = false;
+            }
+        }
+    }
+}
+
+/// A provider error frame's message with its `type` and `code` (vendors put
+/// the quota signal there, e.g. `insufficient_quota`, next to generic text).
+pub(crate) fn describe_error_frame(error: &serde_json::Value) -> String {
+    let inner = error.get("error").filter(|inner| inner.is_object()).unwrap_or(error);
+    let mut text = inner
+        .get("message")
+        .and_then(|message| message.as_str())
+        .map(ToString::to_string)
+        .unwrap_or_else(|| error.to_string());
+    for key in ["type", "code"] {
+        if let Some(value) = inner.get(key).filter(|value| !value.is_null()) {
+            let value = value.as_str().map(ToString::to_string).unwrap_or_else(|| value.to_string());
+            // Account codes are always kept: the cool-down classifier reads
+            // them as `[code: 4xx]` whatever the message says.
+            let account_code = key == "code" && matches!(value.as_str(), "401" | "402" | "403");
+            if value != "error" && (account_code || !text.contains(&value)) {
+                text.push_str(&format!(" [{key}: {value}]"));
+            }
+        }
+    }
+    text
+}
+
+/// True for a rate-limit or quota message in a provider error frame.
+fn is_rate_limit_text(message: &str) -> bool {
+    let lower = message.to_ascii_lowercase();
+    ["rate limit", "rate_limit", "too many requests", "quota", "429"]
+        .iter()
+        .any(|needle| lower.contains(needle))
 }
 
 #[derive(Default)]
 struct ManifestMetadata {
+    /// The first model named by any frame.
     model: Option<String>,
-    explicit_error: bool,
+    /// The model named by the first frame that generated output: the one
+    /// that answered, when an opening frame only echoed the requested alias.
+    output_model: Option<String>,
+    explicit_error: Option<String>,
     done: bool,
+    /// Generated output (text, reasoning, tool calls, a finish reason) or an
+    /// event of unknown shape arrived; role-only frames, stream starts and
+    /// keep-alives do not count.
+    output: bool,
 }
 
-fn extract_manifest_metadata(bytes: &[u8]) -> ManifestMetadata {
-    let Ok(text) = std::str::from_utf8(bytes) else {
-        return ManifestMetadata::default();
+impl ManifestMetadata {
+    /// `Some(Some(message))` for an explicit error frame, `Some(None)` for
+    /// Manifest's bare sentinel.
+    fn error(&self, is_manifest: bool) -> Option<Option<String>> {
+        if let Some(message) = &self.explicit_error {
+            return Some(Some(message.clone()));
+        }
+        (is_manifest && self.served_model() == Some("manifest")).then_some(None)
+    }
+
+    fn served_model(&self) -> Option<&str> {
+        self.output_model.as_deref().or(self.model.as_deref())
+    }
+}
+
+/// Whether an event carries generated output (or is of a shape this peek does
+/// not know, which is forwarded rather than held).
+fn is_output_event(value: &serde_json::Value) -> bool {
+    if let Some(kind) = value.get("type").and_then(|kind| kind.as_str()) {
+        return !matches!(
+            kind,
+            "ping" | "message_start" | "content_block_start" | "content_block_stop" | "message_delta" | "message_stop"
+        );
+    }
+    let Some(choices) = value.get("choices").and_then(|choices| choices.as_array()) else {
+        return true;
     };
-    let mut metadata = ManifestMetadata::default();
+    // A finish reason alone generated nothing: a stream that only starts and
+    // stops is a failed hop, not an empty success.
+    choices.iter().any(|choice| {
+        let delta = choice.get("delta").or_else(|| choice.get("message"));
+        let generated = delta.is_some_and(|delta| {
+            ["content", "reasoning_content", "reasoning", "refusal"].iter().any(|key| {
+                delta.get(key).and_then(|text| text.as_str()).is_some_and(|text| !text.is_empty())
+            }) || delta
+                .get("tool_calls")
+                .and_then(|calls| calls.as_array())
+                .is_some_and(|calls| !calls.is_empty())
+                // Legacy OpenAI function calling.
+                || delta.get("function_call").is_some_and(|call| !call.is_null())
+        });
+        // A content filter's stop is the provider's answer, not an outage:
+        // forwarded as is, never failed over (the prompt is not replayed).
+        let filtered = choice.get("finish_reason").and_then(|reason| reason.as_str()) == Some("content_filter");
+        generated || filtered || choice.get("text").and_then(|t| t.as_str()).is_some_and(|t| !t.is_empty())
+    })
+}
+
+/// One SSE event: its `event:` name and its `data:` lines.
+pub(crate) struct SseEvent {
+    pub name: String,
+    pub data: Vec<String>,
+}
+
+impl SseEvent {
+    /// The payloads to read: the joined data when it is one JSON document,
+    /// else each data line on its own (tolerates senders that put several
+    /// frames in one event).
+    pub fn payloads(&self) -> Vec<String> {
+        if self.data.len() > 1 {
+            let joined = self.data.join("\n");
+            if serde_json::from_str::<serde_json::Value>(&joined).is_ok() {
+                return vec![joined];
+            }
+        }
+        self.data.clone()
+    }
+
+    /// The error this event reports, if any: an `event: error` frame, an
+    /// error object, or a choice that finished with `error`.
+    pub fn error(&self) -> Option<String> {
+        if self.name == "error" {
+            let data = self.data.join("\n");
+            return Some(
+                serde_json::from_str::<serde_json::Value>(&data)
+                    .map(|value| describe_error_frame(value.get("error").unwrap_or(&value)))
+                    .unwrap_or(data),
+            );
+        }
+        self.payloads().iter().find_map(|payload| {
+            let value = serde_json::from_str::<serde_json::Value>(payload).ok()?;
+            if let Some(error) = value.get("error").filter(|error| !error.is_null()).or_else(|| {
+                (value.get("type").and_then(|kind| kind.as_str()) == Some("error")).then_some(&value)
+            }) {
+                return Some(describe_error_frame(error));
+            }
+            value
+                .get("choices")
+                .and_then(|choices| choices.as_array())
+                .is_some_and(|choices| {
+                    choices.iter().any(|choice| {
+                        choice.get("finish_reason").and_then(|reason| reason.as_str()) == Some("error")
+                    })
+                })
+                .then(|| "provider finished the stream with an error".to_string())
+        })
+    }
+}
+
+/// Split SSE text into events (a blank line ends one; a trailing event
+/// without its blank line is returned last). Comments are skipped.
+pub(crate) fn parse_sse_events(text: &str) -> Vec<SseEvent> {
+    let mut events = Vec::new();
+    let mut current = SseEvent { name: String::new(), data: Vec::new() };
     for line in text.lines() {
-        let payload = match line.strip_prefix("data:") {
-            Some(value) => value.trim(),
-            _ => continue,
-        };
-        if payload == "[DONE]" {
-            metadata.done = true;
+        if line.trim().is_empty() {
+            if !current.name.is_empty() || !current.data.is_empty() {
+                events.push(std::mem::replace(&mut current, SseEvent { name: String::new(), data: Vec::new() }));
+            }
             continue;
         }
-        let Ok(value) = serde_json::from_str::<serde_json::Value>(payload) else {
+        if let Some(name) = line.strip_prefix("event:") {
+            current.name = name.trim().to_string();
+        } else if let Some(data) = line.strip_prefix("data:") {
+            current.data.push(data.trim().to_string());
+        }
+    }
+    if !current.name.is_empty() || !current.data.is_empty() {
+        events.push(current);
+    }
+    events
+}
+
+/// `lenient`: data that is not JSON counts as output (complete frames of an
+/// unknown format are forwarded); strict mode ignores it (a truncated frame).
+fn extract_manifest_metadata(bytes: &[u8], lenient: bool) -> ManifestMetadata {
+    let text = String::from_utf8_lossy(bytes);
+    let mut metadata = ManifestMetadata::default();
+    for event in parse_sse_events(&text) {
+        if let Some(error) = event.error() {
+            // In order: an error after the first output (or a filter's
+            // verdict) is part of an answer already committed to, not a
+            // reason to fail over.
+            if !metadata.output {
+                metadata.explicit_error.get_or_insert(error);
+            }
             continue;
-        };
-        metadata.explicit_error |= value.get("error").is_some()
-            || value.get("type").and_then(|value| value.as_str()) == Some("error");
-        if metadata.model.is_none() {
-            metadata.model = value
+        }
+        for payload in event.payloads() {
+            if payload.is_empty() {
+                continue;
+            }
+            if payload == "[DONE]" {
+                metadata.done = true;
+                continue;
+            }
+            let Ok(value) = serde_json::from_str::<serde_json::Value>(&payload) else {
+                metadata.output |= lenient;
+                continue;
+            };
+            let named = value
                 .get("model")
+                .or_else(|| value.get("message").and_then(|message| message.get("model")))
                 .and_then(|value| value.as_str())
                 .filter(|value| !value.is_empty())
                 .map(ToString::to_string);
+            if is_output_event(&value) {
+                if !metadata.output {
+                    metadata.output_model = named.clone();
+                }
+                metadata.output = true;
+            }
+            if metadata.model.is_none() {
+                metadata.model = named;
+            }
         }
     }
     metadata
@@ -3062,6 +4040,7 @@ fn wrap_with_budget_capture(
                 prompt_tokens: None,
                 completion_tokens: None,
                 buffer: Vec::new(),
+                normalizer: SseNormalizer::default(),
                 recorded: false,
                 settled: false,
                 done_seen: false,
@@ -3081,6 +4060,7 @@ struct BudgetCaptureStream {
     prompt_tokens: Option<u64>,
     completion_tokens: Option<u64>,
     buffer: Vec<u8>,
+    normalizer: SseNormalizer,
     recorded: bool,
     /// The breaker verdict for this stream is in: success at a clean EOF, or
     /// on drop after the terminal `[DONE]` frame (callers such as the reviewer
@@ -3109,36 +4089,55 @@ impl BudgetCaptureStream {
     fn observe(&mut self, bytes: &[u8]) {
         self.response_bytes += bytes.len();
         const MAX_BUFFER: usize = 1024 * 1024;
-        self.buffer.extend_from_slice(bytes);
-        while let Some(index) = self.buffer.iter().position(|b| *b == b'\n') {
-            let line: Vec<u8> = self.buffer.drain(..=index).collect();
-            let Ok(text) = std::str::from_utf8(&line) else {
-                continue;
-            };
-            let Some(payload) = text.trim().strip_prefix("data:") else {
-                continue;
-            };
-            if payload.trim() == "[DONE]" {
-                self.done_seen = true;
-                continue;
-            }
-            let Ok(value) = serde_json::from_str::<serde_json::Value>(payload.trim()) else {
-                continue;
-            };
-            if value.get("error").is_some_and(|e| !e.is_null()) {
-                self.settle(false);
-            }
-            if let Some(usage) = value.get("usage") {
-                if let Some(tokens) = usage.get("prompt_tokens").and_then(serde_json::Value::as_u64) {
-                    self.prompt_tokens = Some(tokens);
-                }
-                if let Some(tokens) = usage.get("completion_tokens").and_then(serde_json::Value::as_u64) {
-                    self.completion_tokens = Some(tokens);
-                }
-            }
+        let mut normalized = Vec::with_capacity(bytes.len());
+        self.normalizer.push(bytes, &mut normalized);
+        self.buffer.extend_from_slice(&normalized);
+        let complete = complete_frames_len(&self.buffer);
+        if complete > 0 {
+            let events: Vec<u8> = self.buffer.drain(..complete).collect();
+            self.read_events(&String::from_utf8_lossy(&events));
         }
         if self.buffer.len() > MAX_BUFFER {
             self.buffer.clear();
+        }
+    }
+
+    /// The unterminated last event, read at the end of the stream.
+    fn observe_tail(&mut self) {
+        if !self.buffer.is_empty() {
+            let tail = std::mem::take(&mut self.buffer);
+            self.read_events(&String::from_utf8_lossy(&tail));
+        }
+    }
+
+    fn read_events(&mut self, text: &str) {
+        for event in parse_sse_events(text) {
+            if let Some(error) = event.error() {
+                // Spent credit or a refused key mid-answer: the chat is not
+                // replayed, but later requests skip this account.
+                if crate::health::is_account_fault(None, &error) {
+                    self.health.trip(&self.plan.provider_id, crate::health::ACCOUNT_FAULT_COOLDOWN);
+                }
+                self.settle(false);
+                continue;
+            }
+            for payload in event.payloads() {
+                if payload == "[DONE]" {
+                    self.done_seen = true;
+                    continue;
+                }
+                let Ok(value) = serde_json::from_str::<serde_json::Value>(&payload) else {
+                    continue;
+                };
+                if let Some(usage) = value.get("usage") {
+                    if let Some(tokens) = usage.get("prompt_tokens").and_then(serde_json::Value::as_u64) {
+                        self.prompt_tokens = Some(tokens);
+                    }
+                    if let Some(tokens) = usage.get("completion_tokens").and_then(serde_json::Value::as_u64) {
+                        self.completion_tokens = Some(tokens);
+                    }
+                }
+            }
         }
     }
 
@@ -3203,6 +4202,7 @@ impl futures_util::Stream for BudgetCaptureStream {
                 std::task::Poll::Ready(Some(Err(error)))
             }
             std::task::Poll::Ready(None) => {
+                this.observe_tail();
                 this.settle(true);
                 this.record();
                 std::task::Poll::Ready(None)
@@ -3775,9 +4775,9 @@ mod tests {
     async fn manifest_peek_reassembles_fragmented_model_frame() {
         let chunks = vec![
             Ok(Bytes::from_static(b"data: {\"id\":\"x\",\"mo")),
-            Ok(Bytes::from_static(b"del\":\"claude-test\",\"choices\":[]}\n\n")),
+            Ok(Bytes::from_static(b"del\":\"claude-test\",\"choices\":[{\"delta\":{\"content\":\"hi\"}}]}\n\n")),
         ];
-        let peek = peek_manifest_model(Box::pin(fstream::iter(chunks))).await;
+        let peek = peek_cloud_stream(Box::pin(fstream::iter(chunks)), true, TTFT_TIMEOUT).await;
         let ManifestPeek::Accepted { mut stream, model } = peek else {
             panic!("fragmented metadata should be accepted");
         };
@@ -3788,16 +4788,16 @@ mod tests {
         }
         assert_eq!(
             forwarded,
-            b"data: {\"id\":\"x\",\"model\":\"claude-test\",\"choices\":[]}\n\n"
+            b"data: {\"id\":\"x\",\"model\":\"claude-test\",\"choices\":[{\"delta\":{\"content\":\"hi\"}}]}\n\n"
         );
     }
 
     #[tokio::test]
     async fn manifest_peek_does_not_treat_unknown_metadata_as_error() {
         let stream = Box::pin(fstream::iter(vec![Ok(Bytes::from_static(
-            b"data: {\"choices\":[{\"delta\":{\"role\":\"assistant\"}}]}\n\n",
+            b"data: {\"choices\":[{\"delta\":{\"role\":\"assistant\",\"content\":\"hi\"}}]}\n\n",
         ))]));
-        match peek_manifest_model(stream).await {
+        match peek_cloud_stream(stream, true, TTFT_TIMEOUT).await {
             ManifestPeek::Accepted { model, .. } => assert!(model.is_none()),
             _ => panic!("missing model metadata must not trigger fallback"),
         }
@@ -3809,9 +4809,162 @@ mod tests {
             b"data: {\"model\":\"manifest\",\"error\":{\"message\":\"credits exhausted\"}}\n\n",
         ))]));
         assert!(matches!(
-            peek_manifest_model(stream).await,
-            ManifestPeek::PseudoError
+            peek_cloud_stream(stream, true, TTFT_TIMEOUT).await,
+            ManifestPeek::PseudoError(Some(message)) if message == "credits exhausted"
         ));
+        let stream = Box::pin(fstream::iter(vec![Ok(Bytes::from_static(
+            b"data: {\"model\":\"manifest\",\"choices\":[]}\n\n",
+        ))]));
+        assert!(matches!(
+            peek_cloud_stream(stream, true, TTFT_TIMEOUT).await,
+            ManifestPeek::PseudoError(None)
+        ));
+    }
+
+    #[tokio::test]
+    async fn heartbeats_do_not_commit_the_route_and_a_stream_of_only_heartbeats_fails() {
+        let stream = Box::pin(fstream::iter(vec![
+            Ok(Bytes::from_static(b": ping\n\n")),
+            Ok(Bytes::from_static(b"data: {\"type\":\"ping\"}\n\n")),
+        ]));
+        assert!(matches!(peek_cloud_stream(stream, false, TTFT_TIMEOUT).await, ManifestPeek::Failed(_)));
+
+        let stream = Box::pin(fstream::iter(vec![
+            Ok(Bytes::from_static(b": ping\n\n")),
+            Ok(Bytes::from_static(b"data: {\"model\":\"deep\",\"choices\":[{\"delta\":{\"content\":\"hi\"}}]}\n\n")),
+        ]));
+        let ManifestPeek::Accepted { mut stream, model } = peek_cloud_stream(stream, false, TTFT_TIMEOUT).await else {
+            panic!("output after a heartbeat commits the route");
+        };
+        assert_eq!(model.as_deref(), Some("deep"));
+        let mut replay = Vec::new();
+        while let Some(chunk) = stream.next().await {
+            replay.extend_from_slice(&chunk.unwrap());
+        }
+        assert!(replay.starts_with(b": ping"), "nothing peeked is lost");
+    }
+
+    #[tokio::test]
+    async fn a_role_only_start_does_not_commit_before_a_quota_error() {
+        let stream = Box::pin(fstream::iter(vec![
+            Ok(Bytes::from_static(b"data: {\"model\":\"m\",\"choices\":[{\"delta\":{\"role\":\"assistant\"}}]}\n\n")),
+            Ok(Bytes::from_static(b"data: {\"error\":{\"message\":\"quota exceeded\"}}\n\n")),
+        ]));
+        assert!(matches!(
+            peek_cloud_stream(stream, false, TTFT_TIMEOUT).await,
+            ManifestPeek::PseudoError(Some(_))
+        ));
+    }
+
+    #[tokio::test]
+    async fn a_truncated_first_frame_at_eof_is_not_output() {
+        let stream = Box::pin(fstream::iter(vec![Ok(Bytes::from_static(
+            b"data: {\"choices\":[{\"delta\":{\"content\":\"hal",
+        ))]));
+        assert!(matches!(peek_cloud_stream(stream, false, TTFT_TIMEOUT).await, ManifestPeek::Failed(_)));
+        // A complete event without the trailing blank line is output.
+        let stream = Box::pin(fstream::iter(vec![Ok(Bytes::from_static(
+            b"data: {\"choices\":[{\"delta\":{\"content\":\"ok\"},\"finish_reason\":\"length\"}]}",
+        ))]));
+        assert!(matches!(peek_cloud_stream(stream, false, TTFT_TIMEOUT).await, ManifestPeek::Accepted { .. }));
+    }
+
+    #[tokio::test]
+    async fn a_silent_cloud_stream_fails_within_its_first_output_grace() {
+        let stream = Box::pin(
+            fstream::iter(vec![Ok(Bytes::from_static(b": ping\n\n"))]).chain(fstream::pending()),
+        );
+        let started = std::time::Instant::now();
+        assert!(matches!(
+            peek_cloud_stream(stream, false, Duration::from_millis(200)).await,
+            ManifestPeek::Failed(_)
+        ));
+        assert!(started.elapsed() < Duration::from_secs(2));
+    }
+
+    #[tokio::test]
+    async fn an_sse_error_event_and_an_unbounded_partial_frame_do_not_commit() {
+        let stream = Box::pin(fstream::iter(vec![Ok(Bytes::from_static(
+            b"event: error\ndata: {\"type\":\"rate_limit_error\",\"message\":\"slow down\"}\n\n",
+        ))]));
+        assert!(matches!(
+            peek_cloud_stream(stream, false, TTFT_TIMEOUT).await,
+            ManifestPeek::PseudoError(Some(message)) if message.contains("slow down")
+        ));
+        let big = vec![b'x'; 1024 * 1024 + 1];
+        let stream = Box::pin(fstream::iter(vec![
+            Ok(Bytes::from_static(b"data: {\"choices\":[{\"delta\":{\"content\":\"")),
+            Ok(Bytes::from(big)),
+        ]));
+        assert!(matches!(peek_cloud_stream(stream, false, TTFT_TIMEOUT).await, ManifestPeek::Failed(_)));
+    }
+
+    #[tokio::test]
+    async fn event_fields_in_any_order_and_a_bare_done_are_judged_per_event() {
+        // `data:` before `event: error` in one event is still an error.
+        let stream = Box::pin(fstream::iter(vec![Ok(Bytes::from_static(
+            b"data: {\"message\":\"quota exceeded\"}\nevent: error\n\n",
+        ))]));
+        assert!(matches!(
+            peek_cloud_stream(stream, false, TTFT_TIMEOUT).await,
+            ManifestPeek::PseudoError(Some(_))
+        ));
+        // A role-only start then [DONE] produced nothing.
+        let stream = Box::pin(fstream::iter(vec![Ok(Bytes::from_static(
+            b"data: {\"choices\":[{\"delta\":{\"role\":\"assistant\"}}]}\n\ndata: [DONE]\n\n",
+        ))]));
+        assert!(matches!(peek_cloud_stream(stream, false, TTFT_TIMEOUT).await, ManifestPeek::Failed(_)));
+    }
+
+    #[tokio::test]
+    async fn a_finish_only_stream_fails_and_any_line_ending_frames_an_event() {
+        let stream = Box::pin(fstream::iter(vec![Ok(Bytes::from_static(
+            b"data: {\"choices\":[{\"delta\":{\"role\":\"assistant\"}}]}\n\ndata: {\"choices\":[{\"delta\":{},\"finish_reason\":\"stop\"}]}\n\ndata: [DONE]\n\n",
+        ))]));
+        assert!(matches!(peek_cloud_stream(stream, false, TTFT_TIMEOUT).await, ManifestPeek::Failed(_)));
+        // A rate-limit event ended by `\n\r\n` or CR-only, on a stream that
+        // stays open, is read without waiting for more bytes.
+        for frame in [
+            &b"data: {\"error\":{\"message\":\"rate limit\"}}\n\r\n"[..],
+            &b"data: {\"error\":{\"message\":\"rate limit\"}}\r\r"[..],
+        ] {
+            let stream = Box::pin(fstream::iter(vec![Ok(Bytes::copy_from_slice(frame))]).chain(fstream::pending()));
+            let peek = tokio::time::timeout(Duration::from_secs(2), peek_cloud_stream(stream, false, TTFT_TIMEOUT))
+                .await
+                .expect("framed without more bytes");
+            assert!(matches!(peek, ManifestPeek::PseudoError(Some(_))));
+        }
+        let mut out = Vec::new();
+        let mut normalizer = SseNormalizer::default();
+        normalizer.push(b"a\r", &mut out);
+        normalizer.push(b"\nb\r\rc\n", &mut out);
+        assert_eq!(out, b"a\nb\n\nc\n");
+    }
+
+    #[test]
+    fn an_error_frame_keeps_its_type_and_code() {
+        let frame = serde_json::json!({"error":{"message":"Request failed","type":"insufficient_quota","code":429}});
+        let text = describe_error_frame(&frame["error"]);
+        assert!(text.contains("insufficient_quota") && text.contains("429"), "{text}");
+    }
+
+    #[tokio::test]
+    async fn an_error_frame_from_any_provider_falls_back_before_output() {
+        let stream = Box::pin(fstream::iter(vec![Ok(Bytes::from_static(
+            b"data: {\"error\":{\"message\":\"You exceeded your current quota\",\"code\":429}}\n\n",
+        ))]));
+        match peek_cloud_stream(stream, false, TTFT_TIMEOUT).await {
+            ManifestPeek::PseudoError(Some(message)) => {
+                assert!(message.contains("quota"), "{message}");
+                assert!(is_rate_limit_text(&message));
+            }
+            _ => panic!("an error frame must not reach the caller"),
+        }
+        // A model literally named `manifest` is only Manifest's sentinel.
+        let stream = Box::pin(fstream::iter(vec![Ok(Bytes::from_static(
+            b"data: {\"model\":\"manifest\",\"choices\":[{\"delta\":{\"content\":\"hi\"}}]}\n\n",
+        ))]));
+        assert!(matches!(peek_cloud_stream(stream, false, TTFT_TIMEOUT).await, ManifestPeek::Accepted { .. }));
     }
 
     #[test]
@@ -4810,5 +5963,199 @@ mod tests {
         // Non-fast with nudge: nudge seed leads.
         let chain = router.chain_candidates(100, false).await;
         assert_eq!(chain.first().map(String::as_str), Some("nudge-model"));
+    }
+}
+
+#[cfg(test)]
+mod failover_peek_tests {
+    use super::*;
+
+    fn stream_of(body: &str) -> crate::provider::SseStream {
+        Box::pin(fstream::iter(vec![Ok(bytes::Bytes::from(body.to_string()))]))
+    }
+
+    #[tokio::test]
+    async fn a_legacy_function_call_stream_is_output() {
+        let body = "data: {\"choices\":[{\"delta\":{\"function_call\":{\"name\":\"f\",\"arguments\":\"{}\"}}}]}\n\n\
+                    data: {\"choices\":[{\"delta\":{},\"finish_reason\":\"function_call\"}]}\n\ndata: [DONE]\n\n";
+        assert!(matches!(
+            peek_cloud_stream(stream_of(body), false, Duration::from_secs(1)).await,
+            ManifestPeek::Accepted { .. }
+        ));
+    }
+
+    #[tokio::test]
+    async fn the_served_model_is_the_one_that_answered() {
+        let body = "data: {\"model\":\"alias\",\"choices\":[{\"delta\":{\"role\":\"assistant\"}}]}\n\n\
+                    data: {\"model\":\"vendor/real-model\",\"choices\":[{\"delta\":{\"content\":\"hi\"}}]}\n\n";
+        match peek_cloud_stream(stream_of(body), false, Duration::from_secs(1)).await {
+            ManifestPeek::Accepted { model, .. } => assert_eq!(model.as_deref(), Some("vendor/real-model")),
+            _ => panic!("accepted"),
+        }
+    }
+
+    #[tokio::test]
+    async fn a_plain_json_answer_is_accepted_and_a_json_error_is_not() {
+        let answer = r#"{"model":"m","choices":[{"index":0,"message":{"role":"assistant","content":"ok"},"finish_reason":"stop"}]}"#;
+        let ManifestPeek::Accepted { mut stream, .. } =
+            peek_cloud_stream(stream_of(answer), false, Duration::from_secs(1)).await
+        else {
+            panic!("accepted");
+        };
+        // Callers get SSE, not the raw JSON document.
+        let mut sse = Vec::new();
+        while let Some(chunk) = stream.next().await {
+            sse.extend_from_slice(&chunk.unwrap());
+        }
+        let sse = String::from_utf8(sse).unwrap();
+        assert!(sse.starts_with("data: {"), "{sse}");
+        assert!(sse.contains(r#""delta":{"content":"ok","role":"assistant"}"#), "{sse}");
+        assert!(sse.ends_with("data: [DONE]\n\n"), "{sse}");
+        for error in [
+            r#"{"error":{"message":"Insufficient credit","type":"billing_error"}}"#,
+            r#"{"type":"error","message":"Insufficient credit"}"#,
+        ] {
+            assert!(matches!(
+                peek_cloud_stream(stream_of(error), false, Duration::from_secs(1)).await,
+                ManifestPeek::PseudoError(Some(_))
+            ), "{error}");
+        }
+        // JSON with no completion choice is not an answer.
+        assert!(matches!(
+            peek_cloud_stream(stream_of(r#"{"status":"ok"}"#), false, Duration::from_secs(1)).await,
+            ManifestPeek::Failed(_)
+        ));
+    }
+
+    #[tokio::test]
+    async fn a_split_done_without_output_is_replaced_whole() {
+        let chunks = vec![
+            Ok(bytes::Bytes::from("data: {\"choices\":[{\"delta\":{\"role\":\"assistant\"}}]}\n\ndata: [DO")),
+            Ok(bytes::Bytes::from("NE]\n\n")),
+        ];
+        let mut stream = RequireOutput::new(Box::pin(fstream::iter(chunks)), Duration::from_secs(5));
+        let mut body = Vec::new();
+        while let Some(chunk) = stream.next().await {
+            body.extend_from_slice(&chunk.unwrap());
+        }
+        let body = String::from_utf8(body).unwrap();
+        assert!(!body.contains("[DO"), "{body}");
+        assert!(body.ends_with("\"type\":\"brainrouter_error\"}}\n\n") || body.contains("local engine produced no output"), "{body}");
+        // With output, every byte passes through.
+        let chunks = vec![Ok(bytes::Bytes::from("data: {\"choices\":[{\"delta\":{\"content\":\"hi\"}}]}\n\ndata: [DONE]\n\n"))];
+        let mut stream = RequireOutput::new(Box::pin(fstream::iter(chunks)), Duration::from_secs(5));
+        let mut body = Vec::new();
+        while let Some(chunk) = stream.next().await {
+            body.extend_from_slice(&chunk.unwrap());
+        }
+        assert!(String::from_utf8(body).unwrap().ends_with("data: [DONE]\n\n"));
+        // Keep-alives forever: the first-output deadline ends it with an error.
+        let beats = fstream::iter(vec![Ok(bytes::Bytes::from(": ping\n\n"))]).chain(fstream::pending());
+        let mut stream = RequireOutput::new(Box::pin(beats), Duration::from_millis(50));
+        let mut body = Vec::new();
+        while let Some(chunk) = stream.next().await {
+            body.extend_from_slice(&chunk.unwrap());
+        }
+        assert!(String::from_utf8(body).unwrap().contains("produced no output"));
+        // A JSON completion that finished with an error is not accepted.
+        let failed = vec![Ok(bytes::Bytes::from_static(
+            b"{\"model\":\"m\",\"choices\":[{\"message\":{\"content\":\"part\"},\"finish_reason\":\"error\"}]}",
+        ))];
+        assert!(matches!(
+            peek_cloud_stream(Box::pin(fstream::iter(failed)), false, Duration::from_secs(5)).await,
+            ManifestPeek::PseudoError(_)
+        ));
+        // A content filter's stop is a result, not a failed hop.
+        let filtered = vec![Ok(bytes::Bytes::from_static(
+            b"data: {\"model\":\"m\",\"choices\":[{\"delta\":{},\"finish_reason\":\"content_filter\"}]}\n\ndata: [DONE]\n\n",
+        ))];
+        assert!(matches!(
+            peek_cloud_stream(Box::pin(fstream::iter(filtered)), false, Duration::from_secs(5)).await,
+            ManifestPeek::Accepted { .. }
+        ));
+        // ...also with an error in the same chunk after it.
+        let filtered = vec![Ok(bytes::Bytes::from_static(
+            b"data: {\"choices\":[{\"delta\":{},\"finish_reason\":\"content_filter\"}]}\n\ndata: {\"error\":{\"message\":\"late\"}}\n\n",
+        ))];
+        assert!(matches!(
+            peek_cloud_stream(Box::pin(fstream::iter(filtered)), false, Duration::from_secs(5)).await,
+            ManifestPeek::Accepted { .. }
+        ));
+        // An explicit error with [DONE] keeps its cause.
+        let err = vec![Ok(bytes::Bytes::from_static(b"data: {\"error\":{\"message\":\"out of memory\"}}\n\ndata: [DONE]\n\n"))];
+        let mut stream = RequireOutput::new(Box::pin(fstream::iter(err)), Duration::from_secs(5));
+        let mut body = Vec::new();
+        while let Some(chunk) = stream.next().await {
+            body.extend_from_slice(&chunk.unwrap());
+        }
+        assert!(String::from_utf8(body).unwrap().contains("out of memory"));
+        // A CRLF split at the output handoff stays one line end.
+        let split = vec![
+            Ok(bytes::Bytes::from_static(b"data: {\"choices\":[{\"delta\":{\"content\":\"hi\"}}]}\r\n\r")),
+            Ok(bytes::Bytes::from_static(b"\ndata: [DONE]\r\n\r\n")),
+        ];
+        let mut stream = RequireOutput::new(Box::pin(fstream::iter(split)), Duration::from_secs(5));
+        let mut body = Vec::new();
+        while let Some(chunk) = stream.next().await {
+            body.extend_from_slice(&chunk.unwrap());
+        }
+        assert_eq!(
+            String::from_utf8(body).unwrap(),
+            "data: {\"choices\":[{\"delta\":{\"content\":\"hi\"}}]}\n\ndata: [DONE]\n\n"
+        );
+        // Past 1 MiB without output it ends with an error.
+        let big = vec![Ok(bytes::Bytes::from(format!(": {}\n\n", "x".repeat(1024 * 1024 + 10))))];
+        let mut stream = RequireOutput::new(Box::pin(fstream::iter(big).chain(fstream::pending())), Duration::from_secs(5));
+        let mut body = Vec::new();
+        while let Some(chunk) = stream.next().await {
+            body.extend_from_slice(&chunk.unwrap());
+        }
+        assert!(String::from_utf8(body).unwrap().contains("without any output"));
+        // A first delta cut off mid-JSON at EOF is not output.
+        let cut = vec![Ok(bytes::Bytes::from("data: {\"choices\":[{\"delta\":{\"content\":\"hi"))];
+        let mut stream = RequireOutput::new(Box::pin(fstream::iter(cut)), Duration::from_secs(5));
+        let mut body = Vec::new();
+        while let Some(chunk) = stream.next().await {
+            body.extend_from_slice(&chunk.unwrap());
+        }
+        assert!(String::from_utf8(body).unwrap().contains("produced no output"));
+    }
+
+    #[test]
+    fn an_account_code_survives_a_message_that_repeats_it() {
+        let frame = serde_json::json!({"error":{"message":"HTTP 401 Unauthorized","code":401}});
+        assert!(crate::health::is_account_fault(None, &describe_error_frame(&frame)));
+        // A bare 403 frame may be model-level: not provider-wide.
+        let frame = serde_json::json!({"error":{"message":"HTTP 403 Forbidden","code":403}});
+        assert!(!crate::health::is_account_fault(None, &describe_error_frame(&frame)));
+    }
+
+    #[tokio::test]
+    async fn an_empty_tool_call_list_is_not_output() {
+        let body = "data: {\"choices\":[{\"delta\":{\"role\":\"assistant\",\"tool_calls\":[]}}]}\n\n\
+                    data: {\"error\":{\"message\":\"quota exceeded\"}}\n\n";
+        assert!(matches!(
+            peek_cloud_stream(stream_of(body), false, Duration::from_secs(1)).await,
+            ManifestPeek::PseudoError(Some(_))
+        ));
+    }
+
+    #[tokio::test]
+    async fn a_refusal_trips_the_cooldown_when_its_headers_arrive() {
+        let health = Arc::new(HealthTracker::new());
+        ACCOUNT_SCOPE
+            .scope((Arc::clone(&health), "p".to_string()), async { note_account_status(402) })
+            .await;
+        assert_eq!(health.state("p"), "open");
+        ACCOUNT_SCOPE
+            .scope((Arc::clone(&health), "m".to_string()), async { note_account_status(403) })
+            .await;
+        assert_ne!(health.state("m"), "open");
+        // Outside a dispatch it is a no-op.
+        note_account_status(401);
+        ACCOUNT_SCOPE
+            .scope((Arc::clone(&health), "q".to_string()), async { note_account_status(429) })
+            .await;
+        assert_eq!(health.state("q"), "healthy", "a throttle is not an account fault");
     }
 }

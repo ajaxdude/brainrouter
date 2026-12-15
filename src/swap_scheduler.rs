@@ -1321,6 +1321,9 @@ pub struct SwapScheduler {
     pub config: SwapSchedulerConfig,
     inner: Mutex<Inner>,
     spawn_locks: Mutex<BTreeMap<String, Arc<tokio::sync::Mutex<()>>>>,
+    /// Loads whose spawning ensure was dropped (its caller timed out or went
+    /// away) before readiness: maintenance finishes or fails them.
+    orphaned_loads: Arc<Mutex<BTreeSet<String>>>,
     serving_identities: Option<Arc<ServingIdentityRegistry>>,
     external: Arc<ExternalResidencyRegistry>,
     shim_view: Mutex<ResidencyView>,
@@ -1385,6 +1388,7 @@ impl SwapScheduler {
             config,
             inner: Mutex::new(Inner::default()),
             spawn_locks: Mutex::new(BTreeMap::new()),
+            orphaned_loads: Arc::new(Mutex::new(BTreeSet::new())),
             serving_identities: None,
             external: Arc::new(ExternalResidencyRegistry::new()),
             shim_view: Mutex::new(ResidencyView::new()),
@@ -2966,6 +2970,23 @@ impl SwapScheduler {
         cancel: Option<&crate::inflight::InflightHandle>,
         queue: &QueueEntry,
     ) -> Result<EnsureOutcome> {
+        self.orphaned_loads.lock().unwrap_or_else(|e| e.into_inner()).remove(&entry.id);
+        let owner = LoadOwner {
+            orphans: Arc::clone(&self.orphaned_loads),
+            id: Some(entry.id.clone()),
+        };
+        let result = self.finish_spawn_owned(entry, handle, cancel, queue).await;
+        owner.disarm();
+        result
+    }
+
+    async fn finish_spawn_owned(
+        &self,
+        entry: &CatalogEntry,
+        handle: EngineHandle,
+        cancel: Option<&crate::inflight::InflightHandle>,
+        queue: &QueueEntry,
+    ) -> Result<EnsureOutcome> {
         let adapter = self
             .adapter_for(&entry.engine)
             .ok_or_else(|| SwapError::SpawnFailed("adapter disappeared".into()))?;
@@ -3464,6 +3485,70 @@ impl SwapScheduler {
                         }
                     }
                     self.log(&id, "recovered ready state after a dropped ensure future");
+                }
+            }
+            // Still Loading although healthy: the engine serves another model
+            // (the stem check above refused promotion).
+            // Judged on ONE report: ready with a non-empty stem set that
+            // lacks the model (a failed probe is not a mismatch).
+            let wrong_model = healthy
+                && self.runtime(&id).is_some_and(|current| current.state == LifecycleState::Loading)
+                && self.catalog.entry(&id).is_some_and(|entry| {
+                    self.adapter_for(&entry.engine)
+                        .and_then(|adapter| adapter.health(&handle.endpoint, &handle).ok())
+                        .is_some_and(|report| {
+                            report.ready
+                                && !report.stems.is_empty()
+                                && !report.stems.contains(&entry.served_alias())
+                                && !report.stems.contains(&entry.id)
+                        })
+                });
+            if runtime.state == LifecycleState::Loading && (!healthy || wrong_model) {
+                let orphaned = self.orphaned_loads.lock().unwrap_or_else(|e| e.into_inner()).contains(&id);
+                let adapter = self.catalog.entry(&id).and_then(|e| self.adapter_for(&e.engine));
+                let readiness = adapter
+                    .as_ref()
+                    .and_then(|adapter| adapter.readiness_timeout())
+                    .unwrap_or(self.config.wait_timeout);
+                let overdue = now_ms().saturating_sub(runtime.load_started_ms) > readiness.as_millis() as u64;
+                // Adapters report a gone engine as a health error (a reaped
+                // zombie still answers `kill(pid, 0)`).
+                let exited = orphaned
+                    && !wrong_model
+                    && (!alive
+                        || adapter
+                            .as_ref()
+                            .is_some_and(|adapter| adapter.health(&handle.endpoint, &handle).is_err()));
+                let alive = !exited;
+                if orphaned && (exited || overdue || wrong_model) {
+                    // Nobody owns this load any more and it will not finish:
+                    // fail it so the next ensure spawns afresh instead of
+                    // queueing behind a dead Loading row.
+                    let lock = self.spawn_lock(&id);
+                    if let Ok(_guard) = lock.try_lock() {
+                        let same = self.runtime(&id).is_some_and(|current| {
+                            current.state == LifecycleState::Loading
+                                && current.handle.as_ref().map(|h| h.pid) == Some(handle.pid)
+                        });
+                        if same {
+                            let reason = if wrong_model {
+                                "engine serves another model (stem assertion failed) after its request went away"
+                            } else if alive {
+                                "load overran its readiness timeout after its request went away"
+                            } else {
+                                "engine exited during load after its request went away"
+                            };
+                            // The orphan mark stays until the stop succeeds,
+                            // so a failed stop is retried next pass.
+                            if self.stop_native_inner(&id, reason, true).is_ok() {
+                                self.orphaned_loads.lock().unwrap_or_else(|e| e.into_inner()).remove(&id);
+                                self.remove_marker(&id);
+                                self.set_state(&id, LifecycleState::Failed, Some(reason.to_string()));
+                                self.log(&id, reason);
+                            }
+                        }
+                    }
+                    continue;
                 }
             }
             if runtime.state != LifecycleState::Ready || healthy {
@@ -4190,6 +4275,28 @@ fn free_port(min: u16, max: u16) -> Option<u16> {
     (min..=max).find(|port| std::net::TcpListener::bind(("127.0.0.1", *port)).is_ok())
 }
 
+
+/// Marks a load orphaned when the ensure driving it is dropped before it
+/// finishes (`finish_spawn` disarms it on every completed path).
+struct LoadOwner {
+    orphans: Arc<Mutex<BTreeSet<String>>>,
+    id: Option<String>,
+}
+
+impl LoadOwner {
+    fn disarm(mut self) {
+        self.id = None;
+    }
+}
+
+impl Drop for LoadOwner {
+    fn drop(&mut self) {
+        if let Some(id) = self.id.take() {
+            self.orphans.lock().unwrap_or_else(|e| e.into_inner()).insert(id);
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -4398,6 +4505,41 @@ mod tests {
         scheduler.catalog().upsert_entry(entry).unwrap();
         let error = scheduler.ensure("m").await.unwrap_err();
         assert!(error.to_string().contains("stem assertion failed"), "{error}");
+        assert_eq!(scheduler.status().models[0].state, "failed");
+    }
+
+    #[tokio::test]
+    async fn a_dropped_ensure_whose_child_dies_does_not_strand_loading() {
+        let (scheduler, fake, _root) = scheduler("orphan", &[("m", "")]);
+        let mut entry = scheduler.catalog().entry("m").unwrap();
+        entry.launch_spec.env.insert("FAKE_LOAD_MS".into(), "5000".into());
+        entry.launch_spec.env.insert("FAKE_CRASH_AFTER_MS".into(), "100".into());
+        scheduler.catalog().upsert_entry(entry).unwrap();
+        // The caller gives up mid-load: its ensure future is dropped.
+        let _ = tokio::time::timeout(Duration::from_millis(30), scheduler.ensure("m")).await;
+        assert_eq!(scheduler.status().models[0].state, "loading");
+        tokio::time::sleep(Duration::from_millis(400)).await;
+        scheduler.maintenance().await;
+        assert_eq!(scheduler.status().models[0].state, "failed");
+        // The next ensure spawns afresh instead of queueing behind it.
+        let mut entry = scheduler.catalog().entry("m").unwrap();
+        entry.launch_spec.env.remove("FAKE_LOAD_MS");
+        entry.launch_spec.env.remove("FAKE_CRASH_AFTER_MS");
+        scheduler.catalog().upsert_entry(entry).unwrap();
+        assert!(scheduler.ensure("m").await.unwrap().spawned());
+        assert_eq!(fake.spawn_count(), 2);
+    }
+
+    #[tokio::test]
+    async fn a_dropped_ensure_for_the_wrong_model_does_not_strand_loading() {
+        let (scheduler, _fake, _root) = scheduler("orphan-stem", &[("m", "")]);
+        let mut entry = scheduler.catalog().entry("m").unwrap();
+        entry.launch_spec.env.insert("FAKE_LOAD_MS".into(), "100".into());
+        entry.launch_spec.env.insert("FAKE_STEMS".into(), "someone-else".into());
+        scheduler.catalog().upsert_entry(entry).unwrap();
+        let _ = tokio::time::timeout(Duration::from_millis(30), scheduler.ensure("m")).await;
+        tokio::time::sleep(Duration::from_millis(250)).await;
+        scheduler.maintenance().await;
         assert_eq!(scheduler.status().models[0].state, "failed");
     }
 

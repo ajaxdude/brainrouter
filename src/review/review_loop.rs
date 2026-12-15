@@ -182,6 +182,8 @@ pub async fn run_loop(
     // Retries of a transient failure, kept here rather than inferred from the
     // session history: a reviewer turn may quote any string.
     let mut transient_retries_used: usize = 0;
+    // Reviewers that ran out of quota in this review: a retry skips them.
+    let mut exhausted: std::collections::HashSet<String> = std::collections::HashSet::new();
     let mut status = ReviewStatus::Pending;
     let mut feedback = String::new();
     let mut escalation_reason: Option<EscalationReason> = None;
@@ -300,6 +302,8 @@ pub async fn run_loop(
                     &fallback_chain,
                     config.allow_local_fallback,
                     admission,
+                    &mut exhausted,
+                    deadline,
                     direct_answer,
                     // Cut runaway thinking only when the direct-answer retry can
                     // follow; on the last attempt a late verdict beats none.
@@ -549,6 +553,8 @@ async fn review_attempt(
             serde_json::Value::Object(serde_json::Map::new())
         },
     };
+    // The router bounds a cloud hop's headers and first output by the
+    // provider it resolved (a LAN peer or local engine gets longer).
     router
         .route_with_choice(
             request,
@@ -578,9 +584,16 @@ async fn call_llm_for_review(
     fallback_chain: &[(String, crate::roles::ModelChoice)],
     allow_local_fallback: bool,
     admission: &admission::AdmissionCtx,
+    exhausted: &mut std::collections::HashSet<String>,
+    review_deadline: tokio::time::Instant,
     direct_answer: bool,
     cut_runaway_reasoning: bool,
 ) -> Result<(String, crate::router::RouteInfo, String, bool)> {
+    // Each hop may wait for its first output only until its share of the
+    // review deadline, so a silent hop cannot use up the time the next
+    // target needs.
+    let mut more_targets = !fallback_chain.is_empty() || allow_local_fallback;
+    let mut hop_until = hop_deadline(review_deadline, more_targets);
     // Primary attempt, then one bounded chain walk: one attempt per chain
     // member, in order. `outcome` carries the current attempt; on a skipped
     // member it is put back untouched so the same failure walks to the next.
@@ -588,17 +601,26 @@ async fn call_llm_for_review(
     let mut skipped: Vec<String> = Vec::new();
     let mut primary_error: Option<String> = None;
 
-    let mut outcome = review_attempt(
-        router,
-        &prompt,
-        choice,
-        session_id,
-        project_dir,
-        max_output_tokens,
-        allow_local_fallback && choice.backend() == "local",
-        direct_answer,
-    )
-    .await;
+    // The selector the current outcome came from (None: the local leg).
+    let mut current = Some(choice.selector());
+    let mut outcome = if exhausted.contains(&choice.selector()) {
+        Err(anyhow::Error::new(KnownExhausted(choice.selector())))
+    } else {
+        bounded_attempt(
+            hop_until,
+            review_attempt(
+                router,
+                &prompt,
+                choice,
+                session_id,
+                project_dir,
+                max_output_tokens,
+                allow_local_fallback && choice.backend() == "local",
+                direct_answer,
+            ),
+        )
+        .await
+    };
     // The local leg is the last resort: it runs only once the chain is spent,
     // so a rate-limited cloud reviewer hops to the next cloud vendor first.
     let mut local_tried = !allow_local_fallback;
@@ -606,9 +628,9 @@ async fn call_llm_for_review(
     let mut _local_permit = None;
 
     let mut chain_iter = fallback_chain.iter();
-    let (provider_response, route_info, served_selector) = loop {
+    let (collected, route_info, served_selector, length_stopped) = loop {
         match outcome {
-            Ok((provider_response, route_info)) => {
+            Ok((provider_response, mut route_info)) => {
                 let selector = if failed_hops.is_empty() {
                     choice.selector()
                 } else {
@@ -623,15 +645,67 @@ async fn call_llm_for_review(
                     note.push(')');
                     note
                 };
-                break (provider_response, route_info, selector);
+                // Judged by the provider that actually served: a cloud
+                // vendor streams within seconds; a local engine or a LAN
+                // peer may queue or prefill first.
+                let served_remotely = route_info
+                    .provider
+                    .as_deref()
+                    .and_then(|id| router.providers().get(id))
+                    .is_some_and(|record| !record.lan_peer);
+                let first_output = crate::router::env_duration_ms("BRAINROUTER_REVIEW_FIRST_OUTPUT_MS")
+                    .unwrap_or(if served_remotely {
+                        REVIEW_CLOUD_FIRST_OUTPUT
+                    } else {
+                        REVIEW_LOCAL_FIRST_OUTPUT
+                    });
+                let first_output =
+                    first_output.min(hop_until.saturating_duration_since(tokio::time::Instant::now()));
+                match collect_review_stream(
+                    provider_response,
+                    max_output_tokens,
+                    cut_runaway_reasoning,
+                    first_output,
+                    more_targets.then_some(review_deadline),
+                )
+                .await
+                {
+                    Ok((collected, length_stopped, served_model)) => {
+                        // The model the stream says answered, over the alias
+                        // the route sent (a native engine serves an alias).
+                        if let Some(model) = served_model {
+                            route_info.model_key = model;
+                        }
+                        break (collected, route_info, selector, length_stopped);
+                    }
+                    // The served model failed mid-answer: the next hop takes it.
+                    Err(e) if e.downcast_ref::<StreamFailure>().is_some() => {
+                        warn!(session_id, model = %route_info.model_key, error = %e, "review stream failed; failing over");
+                        // Spent credit or a refused key mid-answer: later
+                        // requests skip this provider for the cool-down.
+                        if let Some(provider) = route_info.provider.as_deref() {
+                            if crate::health::is_account_fault(None, &e.to_string()) {
+                                router.cool_down_provider(provider);
+                            }
+                        }
+                        outcome = Err(e);
+                        continue;
+                    }
+                    Err(e) => return Err(e),
+                }
             }
             Err(e) => {
                 let error_text = e.to_string();
-                // The chain is a credit-outage hop, not a general retry: a
-                // resolution or outage error must surface on the primary,
-                // or the owner's chosen reviewer is silently replaced. Once
-                // the primary has licensed the walk, a failed member only
-                // passes the review on to the next one.
+                if let Some(selector) = current.take() {
+                    if e.downcast_ref::<KnownExhausted>().is_none()
+                        && (is_credit_exhaustion(&e) || is_account_failure(&e))
+                    {
+                        exhausted.insert(selector);
+                    }
+                }
+                // An unavailable reviewer passes the review on (see
+                // `may_walk_chain`); a configuration fault on the primary
+                // surfaces. Once walking, a failed member always passes it on.
                 let walking = primary_error.is_some();
                 if !walking && !may_walk_chain(&e) {
                     let mut msg = match &primary_error {
@@ -682,15 +756,28 @@ async fn call_llm_for_review(
                         );
                         primary_error.get_or_insert(error_text);
                         failed_hops.push("local".to_string());
-                        outcome = review_attempt(
-                            router,
-                            &prompt,
-                            choice,
-                            session_id,
-                            project_dir,
-                            max_output_tokens,
-                            true,
-                            direct_answer,
+                        // The model admission cleared: a local primary's own
+                        // choice, else the local fallback model.
+                        let local_choice = if choice.backend() == "local" {
+                            choice.clone()
+                        } else {
+                            crate::roles::ModelChoice::local()
+                        };
+                        // The last target: it may use what is left.
+                        more_targets = false;
+                        hop_until = hop_deadline(review_deadline, false);
+                        outcome = bounded_attempt(
+                            hop_until,
+                            review_attempt(
+                                router,
+                                &prompt,
+                                &local_choice,
+                                session_id,
+                                project_dir,
+                                max_output_tokens,
+                                true,
+                                direct_answer,
+                            ),
                         )
                         .await;
                     }
@@ -733,6 +820,11 @@ async fn call_llm_for_review(
                             outcome = Err(e);
                             continue;
                         }
+                        if exhausted.contains(sel) {
+                            skipped.push(format!("{sel} (out of quota)"));
+                            outcome = Err(e);
+                            continue;
+                        }
                         warn!(
                             session_id,
                             error = %error_text,
@@ -741,15 +833,21 @@ async fn call_llm_for_review(
                         );
                         primary_error.get_or_insert(error_text);
                         failed_hops.push(sel.clone());
-                        outcome = review_attempt(
-                            router,
-                            &prompt,
-                            member,
-                            session_id,
-                            project_dir,
-                            max_output_tokens,
-                            false,
-                            direct_answer,
+                        current = Some(sel.clone());
+                        more_targets = chain_iter.len() > 0 || !local_tried;
+                        hop_until = hop_deadline(review_deadline, more_targets);
+                        outcome = bounded_attempt(
+                            hop_until,
+                            review_attempt(
+                                router,
+                                &prompt,
+                                member,
+                                session_id,
+                                project_dir,
+                                max_output_tokens,
+                                false,
+                                direct_answer,
+                            ),
                         )
                         .await;
                     }
@@ -758,7 +856,45 @@ async fn call_llm_for_review(
         }
     };
 
-    // Collect the SSE stream into a full text response
+    Ok((collected, route_info, served_selector, length_stopped))
+}
+
+/// When a hop must have produced its first output: half the review time
+/// left while other targets remain, else all of it.
+fn hop_deadline(review_deadline: tokio::time::Instant, more_targets: bool) -> tokio::time::Instant {
+    let now = tokio::time::Instant::now();
+    if more_targets {
+        now + review_deadline.saturating_duration_since(now) / 2
+    } else {
+        review_deadline
+    }
+}
+
+/// A reviewer dial that has not answered by `until` is a failed hop.
+async fn bounded_attempt<T>(
+    until: tokio::time::Instant,
+    attempt: impl std::future::Future<Output = Result<T>>,
+) -> Result<T> {
+    match tokio::time::timeout_at(until, attempt).await {
+        Ok(result) => result,
+        Err(_) => Err(anyhow::Error::new(StreamFailure(
+            "reviewer did not respond within its share of the review deadline".to_string(),
+        ))),
+    }
+}
+
+/// Read a review stream to its end. Returns the text and whether the output
+/// limit stopped it. A stream that errors, stalls or carries an error frame
+/// fails with [`StreamFailure`], which walks the fallback chain.
+async fn collect_review_stream(
+    provider_response: crate::provider::ProviderResponse,
+    max_output_tokens: usize,
+    cut_runaway_reasoning: bool,
+    first_output: std::time::Duration,
+    // While other targets remain: a gap in output longer than half the
+    // review time left is a stall, so the next target still has time.
+    reserve_before: Option<tokio::time::Instant>,
+) -> Result<(String, bool, Option<String>)> {
     use crate::provider::ProviderResponse;
     use futures_util::StreamExt;
 
@@ -775,94 +911,174 @@ async fn call_llm_for_review(
             // is a loop that ends at the output limit with nothing to show;
             // stopping it here saves minutes before the direct-answer retry.
             let mut runaway = false;
+            // The idle clock runs on generated output only: keep-alives on a
+            // stalled stream must not hold the review past its fallback.
+            let mut last_output = tokio::time::Instant::now();
+            let mut generated = false;
+            // The model named by the first output frame.
+            let mut served_model: Option<String> = None;
+            let mut saw_done = false;
+            let mut ended = false;
+            let mut normalizer = crate::router::SseNormalizer::default();
+            let failure = |collected: &str, what: String| {
+                anyhow::Error::new(StreamFailure(format!(
+                    "review stream failed after {} characters: {what}",
+                    collected.len()
+                )))
+            };
 
-            'outer: while let Some(chunk_result) = stream.next().await {
-                let chunk = chunk_result?;
-                byte_buf.extend_from_slice(&chunk);
+            // Events are read whole (a blank line ends one), so an error is
+            // seen whichever order its `event:` and `data:` fields come in.
+            'outer: loop {
+                let wait = if generated {
+                    let idle = review_stream_idle();
+                    match reserve_before {
+                        Some(deadline) => idle.min(deadline.saturating_duration_since(last_output) / 2),
+                        None => idle,
+                    }
+                } else {
+                    first_output
+                };
+                let chunk = match tokio::time::timeout_at(last_output + wait, stream.next()).await {
+                    Ok(Some(Ok(chunk))) => chunk,
+                    Ok(None) => {
+                        ended = true;
+                        break;
+                    }
+                    Ok(Some(Err(error))) => {
+                        return Err(failure(&collected, format!("the stream broke: {error:#}")));
+                    }
+                    Err(_) => {
+                        return Err(failure(
+                            &collected,
+                            format!("no output for {} s (stalled)", wait.as_secs()),
+                        ));
+                    }
+                };
+                normalizer.push(&chunk, &mut byte_buf);
+                if byte_buf.len() > REVIEW_EVENT_CAP {
+                    return Err(failure(
+                        &collected,
+                        format!("the stream sent {} bytes without ending an event", byte_buf.len()),
+                    ));
+                }
 
-                // Process all complete lines from the buffer
-                while let Some(newline_pos) = byte_buf.iter().position(|&b| b == b'\n') {
-                    let line_bytes = byte_buf.drain(..=newline_pos).collect::<Vec<_>>();
-                    let line = String::from_utf8_lossy(&line_bytes);
-                    let line = line.trim();
-                    if let Some(json_str) = line.strip_prefix("data: ") {
-                        if json_str == "[DONE]" {
+                while let Some(end) = byte_buf.windows(2).position(|w| w == b"\n\n") {
+                    let event_bytes: Vec<u8> = byte_buf.drain(..end + 2).collect();
+                    let text = String::from_utf8_lossy(&event_bytes);
+                    for event in crate::router::parse_sse_events(&text) {
+                        match read_review_event(
+                            &event,
+                            &mut collected,
+                            &mut finish_reason,
+                            &mut reasoning_chars,
+                        ) {
+                            Err(what) => return Err(failure(&collected, what)),
+                            Ok(ReviewEvent::Done) => {
+                                saw_done = true;
+                                byte_buf.clear();
+                                break 'outer;
+                            }
+                            Ok(ReviewEvent::Output) => {
+                                generated = true;
+                                last_output = tokio::time::Instant::now();
+                                if served_model.is_none() {
+                                    served_model = event_model(&event);
+                                }
+                            }
+                            Ok(ReviewEvent::Quiet) => {}
+                        }
+                        if let Some(filtered) = filtered_review(&collected, &finish_reason) {
+                            return Err(filtered);
+                        }
+                        if cut_runaway_reasoning
+                            && reasoning_chars > REASONING_RUNAWAY_CHARS
+                            && collected.trim().is_empty()
+                        {
+                            runaway = true;
                             byte_buf.clear();
                             break 'outer;
                         }
-                        if let Ok(parsed) = serde_json::from_str::<serde_json::Value>(json_str) {
-                            if let Some(choice) = parsed.get("choices").and_then(|c| c.get(0)) {
-                                if let Some(content) = choice
-                                    .get("delta")
-                                    .and_then(|d| d.get("content"))
-                                    .and_then(|c| c.as_str())
-                                {
-                                    collected.push_str(content);
-                                }
-                                if let Some(reason) =
-                                    choice.get("finish_reason").and_then(|r| r.as_str())
-                                {
-                                    finish_reason.clear();
-                                    finish_reason.push_str(reason);
-                                }
-                                // Vendors spell thinking differently: GLM and
-                                // others stream `reasoning`, OpenAI-compatible
-                                // endpoints stream `reasoning_content`.
-                                for key in ["reasoning_content", "reasoning"] {
-                                    if let Some(thought) = choice
-                                        .get("delta")
-                                        .and_then(|d| d.get(key))
-                                        .and_then(|r| r.as_str())
-                                    {
-                                        reasoning_chars += thought.chars().count();
-                                    }
-                                }
-                                if cut_runaway_reasoning
-                                    && reasoning_chars > REASONING_RUNAWAY_CHARS
-                                    && collected.trim().is_empty()
-                                {
-                                    runaway = true;
-                                    byte_buf.clear();
-                                    break 'outer;
-                                }
-                            }
-                        }
                     }
                 }
             }
 
-            // Process any remaining bytes in the buffer
+            // A non-streaming upstream answers with one JSON document.
+            if !byte_buf.is_empty() && !generated && collected.is_empty() {
+                if let Ok(value) = serde_json::from_slice::<serde_json::Value>(byte_buf.trim_ascii()) {
+                    if value.get("error").is_some_and(|error| !error.is_null())
+                        || value.get("type").and_then(|kind| kind.as_str()) == Some("error")
+                    {
+                        return Err(failure(&collected, crate::router::describe_error_frame(&value)));
+                    }
+                    if let Some(choice) = value.get("choices").and_then(|choices| choices.get(0)) {
+                        served_model = value
+                            .get("model")
+                            .and_then(|model| model.as_str())
+                            .filter(|model| !model.is_empty())
+                            .map(ToString::to_string);
+                        let message = choice.get("message");
+                        let field = |key: &str| {
+                            message.and_then(|m| m.get(key)).and_then(|text| text.as_str()).unwrap_or_default()
+                        };
+                        collected.push_str(field("content"));
+                        reasoning_chars += field("reasoning_content").len() + field("reasoning").len();
+                        finish_reason = choice
+                            .get("finish_reason")
+                            .and_then(|reason| reason.as_str())
+                            .unwrap_or("stop")
+                            .to_string();
+                        if !field("refusal").is_empty() {
+                            finish_reason = "refusal".to_string();
+                        }
+                        if finish_reason == "error" {
+                            return Err(failure(&collected, "the provider finished the completion with an error".to_string()));
+                        }
+                        saw_done = true;
+                        byte_buf.clear();
+                    }
+                }
+            }
+            // An unterminated last event is read with the same checks; it can
+            // still be the one that reports the length stop.
             if !byte_buf.is_empty() {
-                let line = String::from_utf8_lossy(&byte_buf);
-                let line = line.trim();
-                if let Some(json_str) = line.strip_prefix("data: ") {
-                    if json_str != "[DONE]" {
-                        if let Ok(parsed) = serde_json::from_str::<serde_json::Value>(json_str) {
-                            if let Some(content) = parsed
-                                .get("choices")
-                                .and_then(|c| c.get(0))
-                                .and_then(|c| c.get("delta"))
-                                .and_then(|d| d.get("content"))
-                                .and_then(|c| c.as_str())
-                            {
-                                collected.push_str(content);
-                            }
-                            // An unterminated last frame can still be the one
-                            // that reports the length stop.
-                            if let Some(reason) = parsed
-                                .get("choices")
-                                .and_then(|c| c.get(0))
-                                .and_then(|c| c.get("finish_reason"))
-                                .and_then(|r| r.as_str())
-                            {
-                                finish_reason.clear();
-                                finish_reason.push_str(reason);
+                let text = String::from_utf8_lossy(&byte_buf).to_string();
+                for event in crate::router::parse_sse_events(&text) {
+                    match read_review_event(&event, &mut collected, &mut finish_reason, &mut reasoning_chars) {
+                        Err(what) => return Err(failure(&collected, what)),
+                        Ok(ReviewEvent::Done) => saw_done = true,
+                        Ok(ReviewEvent::Output) => {
+                            if served_model.is_none() {
+                                served_model = event_model(&event);
                             }
                         }
+                        Ok(ReviewEvent::Quiet) => {}
+                    }
+                    if let Some(filtered) = filtered_review(&collected, &finish_reason) {
+                        return Err(filtered);
                     }
                 }
             }
 
+            // A stream that just stops, with neither `[DONE]` nor a finish
+            // reason, was cut off: its text may be a partial review.
+            if ended && !saw_done && finish_reason.is_empty() {
+                return Err(anyhow::Error::new(StreamFailure(format!(
+                    "review stream ended without finishing after {} characters",
+                    collected.len()
+                ))));
+            }
+            if let Some(filtered) = filtered_review(&collected, &finish_reason) {
+                return Err(filtered);
+            }
+            // Nothing generated at all (no text, no reasoning): the served
+            // model produced nothing usable; the next hop takes the review.
+            if collected.trim().is_empty() && !runaway && reasoning_chars == 0 {
+                return Err(anyhow::Error::new(StreamFailure(format!(
+                    "the model returned no output (finish_reason={})",
+                    if finish_reason.is_empty() { "unknown" } else { &finish_reason }
+                ))));
+            }
             if collected.trim().is_empty() {
                 let said = if runaway {
                     format!(
@@ -894,13 +1110,153 @@ async fn call_llm_for_review(
                 }));
             }
             // `true` when the output limit stopped the answer.
-            Ok((collected, route_info, served_selector, finish_reason == "length"))
+            Ok((collected, finish_reason == "length", served_model))
         }
     }
 }
 
+/// The `model` an SSE event's payload names, if any.
+fn event_model(event: &crate::router::SseEvent) -> Option<String> {
+    event.payloads().iter().find_map(|payload| {
+        serde_json::from_str::<serde_json::Value>(payload)
+            .ok()?
+            .get("model")?
+            .as_str()
+            .filter(|model| !model.is_empty())
+            .map(ToString::to_string)
+    })
+}
+
+enum ReviewEvent {
+    /// Generated text or reasoning arrived.
+    Output,
+    /// `[DONE]`.
+    Done,
+    /// Nothing generated (role-only frame, usage, keep-alive).
+    Quiet,
+}
+
+/// Apply one SSE event of a review stream. `Err` names a provider failure
+/// reported inside the stream (error event, error object, `finish_reason:
+/// error`).
+fn read_review_event(
+    event: &crate::router::SseEvent,
+    collected: &mut String,
+    finish_reason: &mut String,
+    reasoning_chars: &mut usize,
+) -> std::result::Result<ReviewEvent, String> {
+    if let Some(error) = event.error() {
+        return Err(error);
+    }
+    let mut seen = ReviewEvent::Quiet;
+    for payload in event.payloads() {
+        if payload == "[DONE]" {
+            return Ok(ReviewEvent::Done);
+        }
+        let Ok(parsed) = serde_json::from_str::<serde_json::Value>(&payload) else {
+            continue;
+        };
+        let Some(choice) = parsed.get("choices").and_then(|c| c.get(0)) else {
+            continue;
+        };
+        let delta = choice.get("delta");
+        if let Some(content) = delta.and_then(|d| d.get("content")).and_then(|c| c.as_str()) {
+            if !content.is_empty() {
+                seen = ReviewEvent::Output;
+            }
+            collected.push_str(content);
+        }
+        if let Some(reason) = choice.get("finish_reason").and_then(|r| r.as_str()) {
+            finish_reason.clear();
+            finish_reason.push_str(reason);
+        }
+        // A structured safety refusal is the model's answer (terminal, see
+        // `filtered_review`), whatever finish reason follows it.
+        if delta
+            .and_then(|d| d.get("refusal"))
+            .and_then(|r| r.as_str())
+            .is_some_and(|r| !r.is_empty())
+        {
+            finish_reason.clear();
+            finish_reason.push_str("refusal");
+            seen = ReviewEvent::Output;
+        }
+        // Vendors spell thinking differently: GLM and others stream
+        // `reasoning`, OpenAI-compatible endpoints `reasoning_content`.
+        for key in ["reasoning_content", "reasoning"] {
+            if let Some(thought) = delta.and_then(|d| d.get(key)).and_then(|r| r.as_str()) {
+                if !thought.is_empty() {
+                    seen = ReviewEvent::Output;
+                }
+                *reasoning_chars += thought.chars().count();
+            }
+        }
+    }
+    Ok(seen)
+}
+
+/// The error message of an SSE error frame (`{"error":...}` or
+/// `{"type":"error",...}`), if `frame` is one.
+fn stream_error_frame(frame: &serde_json::Value) -> Option<String> {
+    let error = frame.get("error").filter(|e| !e.is_null()).or_else(|| {
+        (frame.get("type").and_then(|t| t.as_str()) == Some("error")).then_some(frame)
+    })?;
+    Some(crate::router::describe_error_frame(error))
+}
+
+/// A content filter's stop before any review text is the provider's verdict
+/// on this prompt, not an outage: terminal at once (whatever the stream does
+/// next), never replayed on another reviewer.
+fn filtered_review(collected: &str, finish_reason: &str) -> Option<anyhow::Error> {
+    let said = match finish_reason {
+        "content_filter" => "the provider's content filter stopped the review before any text",
+        "refusal" => "the model refused the review",
+        _ => return None,
+    };
+    collected.trim().is_empty().then(|| {
+        anyhow::Error::new(EmptyReview {
+            reasoning_exhausted: false,
+            finish_reason: finish_reason.to_string(),
+            said: said.to_string(),
+        })
+    })
+}
+
+/// Largest pending (unterminated) SSE event or JSON body a review stream may
+/// hold; past it the stream is broken and the next reviewer takes over.
+const REVIEW_EVENT_CAP: usize = 8 * 1024 * 1024;
+
+/// A provider failed after it was dialed: no output in time, an error frame
+/// on the stream, a broken or stalled stream. The next hop takes the review.
+#[derive(Debug)]
+struct StreamFailure(String);
+
+impl std::fmt::Display for StreamFailure {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+impl std::error::Error for StreamFailure {}
+
+/// How long a local hop may take to its first output (it may queue behind
+/// the crew or prefill a long prompt).
+const REVIEW_LOCAL_FIRST_OUTPUT: std::time::Duration = std::time::Duration::from_secs(600);
+
+/// Longest gap between generated output tolerated inside a review stream.
+const REVIEW_STREAM_IDLE: std::time::Duration = std::time::Duration::from_secs(90);
+
+/// [`REVIEW_STREAM_IDLE`], unless `BRAINROUTER_REVIEW_IDLE_MS` overrides it
+/// (tests shorten stall deadlines this way).
+fn review_stream_idle() -> std::time::Duration {
+    crate::router::env_duration_ms("BRAINROUTER_REVIEW_IDLE_MS").unwrap_or(REVIEW_STREAM_IDLE)
+}
+
+/// A cloud-served review stream must show generated output within this.
+const REVIEW_CLOUD_FIRST_OUTPUT: std::time::Duration = std::time::Duration::from_secs(90);
+
 /// Standing markers of an exhausted balance/quota (vendor wording varies).
-const QUOTA_MARKERS: [&str; 8] = [
+const QUOTA_MARKERS: [&str; 9] = [
     "insufficient credit",
     "insufficient_quota",
     "out of credit",
@@ -908,6 +1264,8 @@ const QUOTA_MARKERS: [&str; 8] = [
     "credits exhausted",
     "quota exceeded",
     "exceeded your quota",
+    // OpenAI-compatible vendors' standard wording.
+    "exceeded your current quota",
     // Synthetic's exact wording for a spent subscription. The owner's rule is
     // "GLM while I have credits, DeepSeek 4.1 when I do not"; a generic
     // "try again later" is advice, not a signal, and must not move a review.
@@ -975,6 +1333,14 @@ fn is_transient_failure(error: &anyhow::Error) -> bool {
     if error.downcast_ref::<EmptyReview>().is_some() {
         return false;
     }
+    if is_known_exhausted(error) {
+        return false;
+    }
+    if let Some(failure) = error.chain().find_map(|cause| cause.downcast_ref::<StreamFailure>()) {
+        // A quota error mid-stream answers the same until it refills. Read
+        // this hop's own failure: the walk's context quotes earlier hops.
+        return !has_quota_marker(&failure.0);
+    }
     // The router's cloud failure carries its retry class as a field; its
     // message is prose with the upstream status buried in it.
     if let Some(unavailable) = error.downcast_ref::<crate::router::CloudReviewerUnavailable>() {
@@ -1003,14 +1369,50 @@ fn is_transient_failure(error: &anyhow::Error) -> bool {
 
 /// Whether a failed attempt may walk the fallback chain.
 ///
-/// An exhausted balance licenses the hop, and so does an open breaker on the
-/// primary: once failures open it, the primary is never dialed, its quota error
-/// never reaches this check, and every review would escalate. The served selector still records the hop ("fell back to ..."),
-/// so the owner is told which model answered. The decision lives in one named
-/// place because it is the difference between "the owner's reviewer answered"
-/// and "another vendor's model answered and nobody was told".
+/// Every reviewer failure walks it: a spent balance or quota, a refused or
+/// expired credential (401/403), an open breaker, a throttle (429), a 5xx,
+/// a timeout or reset, an unresolvable selector, and a stream that failed
+/// or stalled after it started. A review completes on the next model
+/// instead of escalating; the served selector records every hop ("fell
+/// back to ..."), so callers always see which model answered. Only the
+/// model's own empty answer stays put: the loop retries that one itself.
 fn may_walk_chain(error: &anyhow::Error) -> bool {
-    is_credit_exhaustion(error) || is_open_circuit(error)
+    !error.chain().any(|cause| cause.downcast_ref::<EmptyReview>().is_some())
+}
+
+/// This reviewer already ran out of quota during this review; not redialed.
+#[derive(Debug)]
+struct KnownExhausted(String);
+
+impl std::fmt::Display for KnownExhausted {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "`{}` is out of quota (skipped)", self.0)
+    }
+}
+
+impl std::error::Error for KnownExhausted {}
+
+/// A refused or expired credential on the dialed reviewer: it answers the
+/// same for the rest of this review, so it is not redialed.
+fn is_account_failure(error: &anyhow::Error) -> bool {
+    error.chain().any(|cause| {
+        if let Some(http) = cause.downcast_ref::<crate::provider::ProviderError>() {
+            return crate::health::is_account_fault(http.status, &http.message);
+        }
+        if let Some(unavailable) = cause.downcast_ref::<crate::router::CloudReviewerUnavailable>() {
+            return crate::health::is_account_fault(None, &unavailable.reason)
+                || unavailable.reason.contains("status 401");
+        }
+        false
+    })
+}
+
+fn is_known_exhausted(error: &anyhow::Error) -> bool {
+    error.chain().any(|cause| cause.downcast_ref::<KnownExhausted>().is_some())
+}
+
+fn is_stream_failure(error: &anyhow::Error) -> bool {
+    error.chain().any(|cause| cause.downcast_ref::<StreamFailure>().is_some())
 }
 
 /// The primary was skipped without being dialed because its breaker is open.
@@ -1023,11 +1425,9 @@ fn is_open_circuit(error: &anyhow::Error) -> bool {
     })
 }
 
-/// True when the primary reviewer backend failed because its account is out of
-/// credit/quota — the ONLY condition that licenses the `review.fallback_selector`
-/// hop. Everything else (unreachable host, 5xx, auth error, a bare rate-limit
-/// 429) surfaces as-is: hopping providers on those would hide a broken primary
-/// and silently move reviews off Synthetic.
+/// True when the reviewer backend failed because its account is out of
+/// credit/quota. One of the outages that walk the chain (`may_walk_chain`);
+/// unlike a throttle it is not retried on the same provider.
 ///
 /// The HTTP status is read from the typed provider error so a vendor that
 /// rewords its body cannot change the policy. An error chain that lost the type
@@ -1733,20 +2133,16 @@ mod chain_policy_tests {
     use super::{is_credit_exhaustion, is_transient_failure, may_walk_chain};
     use anyhow::Context as _;
 
-    /// The fallback chain is a credit-outage hop. A reviewer that cannot be
-    /// resolved on the configured card is a configuration fault: it must be
-    /// reported, never papered over by reviewing on another vendor's model.
+    /// Every failure walks: a reviewer that cannot be resolved hands the
+    /// review on (the served selector records the hop), it does not escalate.
     #[test]
-    fn a_resolution_failure_never_licenses_the_hop() {
+    fn a_resolution_failure_walks_the_chain() {
         let unresolved = anyhow::anyhow!(
             "no enabled provider serves `hf:zai-org/GLM-5.3` and no manifest provider is \
              configured for passthrough"
         );
         assert!(!is_credit_exhaustion(&unresolved));
-        assert!(
-            !may_walk_chain(&unresolved),
-            "the gate the loop calls must refuse it"
-        );
+        assert!(may_walk_chain(&unresolved));
     }
 
     /// Repeated credit failures open the primary's circuit; the next review
@@ -1780,7 +2176,9 @@ mod chain_policy_tests {
             transient: false,
             rate_limited: false,
         });
-        assert!(!may_walk_chain(&dialed));
+        assert!(!super::is_open_circuit(&dialed));
+        // It still walks: every dialed failure hands the review on.
+        assert!(may_walk_chain(&dialed));
     }
 
     /// The gate re-wraps a failure with context. The typed provider error must
@@ -1800,6 +2198,94 @@ mod chain_policy_tests {
             !super::is_transient_failure(&wrapped),
             "404 survives the re-wrap"
         );
+    }
+
+    /// An approval followed by an error, in either field order or as an
+    /// unterminated last event, is a failed stream, not an approval.
+    #[tokio::test]
+    async fn a_late_stream_error_is_never_an_approval() {
+        use futures_util::stream;
+        let approval = "data: {\"choices\":[{\"delta\":{\"content\":\"{\\\"status\\\":\\\"approved\\\"}\"}}]}\n\n";
+        for tail in [
+            "data: {\"message\":\"slow down\"}\nevent: error\n\ndata: [DONE]\n\n",
+            "event: error\ndata: {\"message\":\"slow down\"}",
+            "data: {\"choices\":[{\"delta\":{},\"finish_reason\":\"error\"}]}",
+        ] {
+            let body = format!("{approval}{tail}");
+            let response = crate::provider::ProviderResponse::Stream(Box::pin(stream::iter(vec![Ok(
+                bytes::Bytes::from(body),
+            )])));
+            let error = super::collect_review_stream(response, 100, false, std::time::Duration::from_secs(5), None)
+                .await
+                .expect_err(tail);
+            assert!(super::is_stream_failure(&error), "{tail}: {error}");
+        }
+    }
+
+    /// A hop with targets after it gets half the time left; the last gets all.
+    #[tokio::test]
+    async fn a_hop_leaves_time_for_the_targets_after_it() {
+        let now = tokio::time::Instant::now();
+        let deadline = now + std::time::Duration::from_secs(600);
+        let shared = super::hop_deadline(deadline, true);
+        assert!(shared <= now + std::time::Duration::from_secs(301), "{:?}", shared - now);
+        assert!(shared >= now + std::time::Duration::from_secs(299));
+        assert_eq!(super::hop_deadline(deadline, false), deadline);
+        let late = super::bounded_attempt(now + std::time::Duration::from_millis(10), async {
+            tokio::time::sleep(std::time::Duration::from_secs(5)).await;
+            Ok(())
+        })
+        .await
+        .unwrap_err();
+        assert!(super::is_stream_failure(&late), "a silent hop walks the chain");
+    }
+
+    /// With other targets left, a stream that started and then went silent
+    /// is cut at half the review time left, not after the full idle timeout.
+    #[tokio::test]
+    async fn a_mid_stream_stall_leaves_time_for_the_next_target() {
+        use futures_util::stream;
+        let start = "data: {\"choices\":[{\"delta\":{\"content\":\"{\\\"status\"}}]}\n\n";
+        let silent = futures_util::StreamExt::chain(stream::iter(vec![Ok::<_, anyhow::Error>(bytes::Bytes::from(start))]), stream::pending());
+        let response = crate::provider::ProviderResponse::Stream(Box::pin(silent));
+        let started = std::time::Instant::now();
+        let reserve = tokio::time::Instant::now() + std::time::Duration::from_secs(2);
+        let error = super::collect_review_stream(response, 100, false, std::time::Duration::from_secs(5), Some(reserve))
+            .await
+            .unwrap_err();
+        assert!(super::is_stream_failure(&error), "{error}");
+        assert!(started.elapsed() < std::time::Duration::from_secs(3), "{:?}", started.elapsed());
+    }
+
+    /// Manifest's bare sentinel walks the chain as spent credit (not retried).
+    #[test]
+    fn a_manifest_sentinel_walks_the_chain() {
+        let sentinel = anyhow::Error::new(crate::router::CloudReviewerUnavailable {
+            provider: "manifest".into(),
+            reason: "manifest pseudo-success sentinel (credits exhausted or auth refused)".into(),
+            circuit_open: false,
+            transient: false,
+            rate_limited: false,
+        });
+        assert!(may_walk_chain(&sentinel));
+        assert!(!is_transient_failure(&sentinel));
+    }
+
+    /// Only the failing hop's own stream error decides the retry: an earlier
+    /// hop's quota error quoted in the context does not.
+    #[test]
+    fn a_stream_failure_is_retried_unless_it_was_itself_a_quota_error() {
+        let dropped: anyhow::Error = Err::<(), _>(anyhow::Error::new(super::StreamFailure(
+            "review stream broke after 10 characters: connection reset".into(),
+        )))
+        .context("review failed on primary backend (insufficient_quota)")
+        .unwrap_err();
+        assert!(is_transient_failure(&dropped));
+        let spent = anyhow::Error::new(super::StreamFailure(
+            "review stream failed after 10 characters: x [type: insufficient_quota]".into(),
+        ));
+        assert!(may_walk_chain(&spent));
+        assert!(!is_transient_failure(&spent));
     }
 
     /// The owner's reviewer answered nothing because it spent its output budget

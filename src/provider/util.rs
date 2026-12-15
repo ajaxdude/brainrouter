@@ -34,8 +34,18 @@ const ERROR_BODY_DEADLINE: Duration = Duration::from_secs(5);
 /// Read at most `ERROR_BODY_LIMIT` bytes of a non-success response body
 /// within `ERROR_BODY_DEADLINE`, returning whatever arrived.
 pub async fn read_error_body(response: reqwest::Response) -> String {
-    crate::router::note_hop_status(response.status().as_u16());
-    read_error_body_with(response, ERROR_BODY_LIMIT, ERROR_BODY_DEADLINE).await
+    let status = response.status().as_u16();
+    crate::router::note_hop_status(status);
+    crate::router::note_account_status(status);
+    // 401/402 are already classified by status: read their bodies fast. A
+    // 429's body tells a throttle from spent credit, and a 403's a revoked
+    // key from a model-level refusal, so they get a second.
+    let deadline = match status {
+        401 | 402 => Duration::from_millis(100),
+        403 | 429 => Duration::from_secs(1),
+        _ => ERROR_BODY_DEADLINE,
+    };
+    read_error_body_with(response, ERROR_BODY_LIMIT, deadline).await
 }
 
 async fn read_error_body_with(mut response: reqwest::Response, limit: usize, deadline: Duration) -> String {
@@ -83,9 +93,9 @@ mod tests {
         });
         let response = reqwest::get(format!("http://{addr}/")).await.unwrap();
         assert_eq!(response.status(), 429);
-        let started = std::time::Instant::now();
-        let body = read_error_body_with(response, 1024, Duration::from_millis(200)).await;
-        assert!(started.elapsed() < Duration::from_secs(5));
+        let body = tokio::time::timeout(Duration::from_secs(2), read_error_body(response))
+            .await
+            .expect("a rate-limit response must not stall failover");
         assert!(body.starts_with("rate limited"), "{body}");
         assert!(body.ends_with("[error body stalled]"), "{body}");
         server.abort();
