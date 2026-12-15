@@ -268,6 +268,10 @@ impl MockFleet {
                                             "choices":[{"index":0,"delta":{"content":"{\"status\":\"approved\",\"feedback\":\"cut\"}"},"finish_reason":null}]
                                         });
                                         (200, format!("data: {chunk}\n\n"))
+                                    } else if path.contains("/rolequota") {
+                                        // A role-only opener, then a quota error split
+                                        // across two data lines, before any output.
+                                        (200, "data: {\"choices\":[{\"delta\":{\"role\":\"assistant\"}}]}\n\ndata: {\"error\":\ndata: {\"message\":\"You exceeded your current quota\",\"code\":429}}\n\n".to_string())
                                     } else if path.contains("/frame429") {
                                         // A rate-limit error frame before any output.
                                         let limited = json!({"error":{"message":"Rate limit reached (429): too many requests"}});
@@ -411,6 +415,10 @@ fn fleet_records(url: &str) -> Vec<ProviderRecord> {
         record("injdispatch", format!("{url}/syn/v1")),
         record("injmid", format!("{url}/syn/v1")),
         record("injnone", format!("{url}/syn/v1")),
+        record("injscope", format!("{url}/syn/v1")),
+        record("injscope2", format!("{url}/syn/v1")),
+        record("injerr", format!("{url}/frame429/v1")),
+        record("injrole", format!("{url}/rolequota/v1")),
         // An on-demand CPU fallback engine (slow first output).
         record_with("cpu", format!("{url}/cpuslow/v1"), true),
     ]
@@ -547,6 +555,37 @@ async fn run_review(
     Arc<SessionManager>,
 ) {
     run_review_admitted(fleet_url, review_selector, config, human_resolves, trip_open, Default::default()).await
+}
+
+/// A plain review run on a caller-held health tracker.
+async fn run_review_with_health(
+    fleet_url: &str,
+    review_selector: &str,
+    config: ReviewConfig,
+    health: Arc<HealthTracker>,
+) -> (brainrouter::review::RequestReviewResult, Arc<SessionManager>) {
+    let (_dir, cwd) = Dir::new();
+    let cards = Arc::new(RoleCardStore::memory(Default::default()));
+    cards.set_assignment(GLOBAL_SCOPE, Role::Review, review_selector).unwrap();
+    let sessions = Arc::new(SessionManager::new());
+    let router = router_with(fleet_url, cards.clone(), health);
+    let service = Arc::new(ReviewService::new(
+        router,
+        sessions.clone(),
+        cards,
+        config,
+        Default::default(),
+        fleet(fleet_url),
+        "default-local".to_string(),
+    ));
+    let result = tokio::time::timeout(
+        std::time::Duration::from_secs(30),
+        service.start_review("fb-test".into(), "fallback selector coverage".into(), None, vec![], cwd.to_str().unwrap().into()),
+    )
+    .await
+    .expect("review finishes")
+    .unwrap();
+    (result, sessions)
 }
 
 async fn run_review_admitted(
@@ -832,6 +871,77 @@ async fn an_injected_mid_stream_429_fails_over() {
     assert_eq!(calls.last().unwrap(), &("/deep/v1/chat/completions".to_string(), "model-b".into()), "{calls:?}");
     assert!(provenance.contains("fell back to cloud/deep/model-b"), "{provenance}");
     assert!(!file.exists());
+}
+
+/// `task=<id>`: only the named review's request spends the drill. Seat
+/// chat and another review to the same provider pass through untouched;
+/// the target review then fails over mid-stream and records the hop.
+#[tokio::test]
+async fn a_scoped_drill_hits_only_the_named_review() {
+    isolate_user_state();
+    let file = drill_file("injscope");
+    std::fs::write(&file, "1 mid task=other-task\n").unwrap();
+    let (result, provenance, calls) = drill_review("injscope").await;
+    assert_eq!(result.status, ReviewStatus::Approved, "{:?}", result.feedback);
+    assert_eq!(calls, vec![("/syn/v1/chat/completions".to_string(), "reviewer".into())], "another review is untouched");
+    assert!(!provenance.contains("fell back"), "{provenance}");
+    assert_eq!(std::fs::read_to_string(&file).unwrap(), "1 mid task=other-task\n", "nothing spent");
+
+    let fleet = MockFleet::start().await;
+    let router = proxy_router(&fleet, format!("{}/down/v1", fleet.url), &["cloud/deep/model-b"], false, Arc::new(HealthTracker::new()));
+    for drill in ["1 mid review\n", "1\n", "1 mid\n"] {
+        std::fs::write(&file, drill).unwrap();
+        let (_, info) = proxy_chat(&router, "cloud/injscope/model-a").await.expect("seat chat serves");
+        assert_eq!(info.model_key, "model-a", "seat chat is never drilled ({drill:?})");
+        assert_eq!(std::fs::read_to_string(&file).unwrap(), drill, "seat chat spends nothing");
+    }
+
+    std::fs::write(&file, "1 mid task=fb-test\n").unwrap();
+    let (result, provenance, calls) = drill_review("injscope").await;
+    assert_eq!(result.status, ReviewStatus::Approved, "{:?}", result.feedback);
+    assert_eq!(calls.last().unwrap(), &("/deep/v1/chat/completions".to_string(), "model-b".into()), "{calls:?}");
+    assert!(provenance.contains("fell back to cloud/deep/model-b"), "{provenance}");
+    assert!(!file.exists(), "the named review spent the drill");
+}
+
+/// A scoped drill leaves shared health alone: the drilled provider stays
+/// usable for seat chat right after the drilled review failed over.
+#[tokio::test]
+async fn a_scoped_drill_does_not_cool_down_the_provider() {
+    isolate_user_state();
+    let file = drill_file("injscope2");
+    std::fs::write(&file, "1 mid task=fb-test\n").unwrap();
+    let health = Arc::new(HealthTracker::new());
+    let fleet = MockFleet::start().await;
+    let (result, sessions) = run_review_with_health(&fleet.url, "cloud/injscope2/reviewer", config_with_chain(&["cloud/deep/model-b"]), Arc::clone(&health)).await;
+    assert_eq!(result.status, ReviewStatus::Approved, "{:?}", result.feedback);
+    let provenance = sessions.get_session(&result.session_id).unwrap().review_model.unwrap_or_default();
+    assert!(provenance.contains("fell back to cloud/deep/model-b"), "{provenance}");
+    assert!(health.is_healthy("injscope2"), "the drill never reaches shared health: {}", health.state("injscope2"));
+}
+
+/// A real upstream error ahead of the drill point (after a keep-alive) is
+/// passed through untouched: it drives the failover and no count is spent.
+#[tokio::test]
+async fn a_mid_stream_drill_never_masks_a_real_error_frame() {
+    isolate_user_state();
+    let file = drill_file("injerr");
+    std::fs::write(&file, "1 mid\n").unwrap();
+    let (result, provenance, calls) = drill_review("injerr").await;
+    assert_eq!(result.status, ReviewStatus::Approved, "{:?}", result.feedback);
+    assert_eq!(calls.last().unwrap(), &("/deep/v1/chat/completions".to_string(), "model-b".into()), "{calls:?}");
+    assert!(provenance.contains("fell back to cloud/deep/model-b"), "{provenance}");
+    assert_eq!(std::fs::read_to_string(&file).unwrap(), "1 mid\n", "the real error spent nothing");
+
+    // A role-only opener is not output: the real (multi-line) error after it
+    // still wins.
+    let file = drill_file("injrole");
+    std::fs::write(&file, "1 mid\n").unwrap();
+    let (result, provenance, calls) = drill_review("injrole").await;
+    assert_eq!(result.status, ReviewStatus::Approved, "{:?}", result.feedback);
+    assert_eq!(calls.last().unwrap(), &("/deep/v1/chat/completions".to_string(), "model-b".into()), "{calls:?}");
+    assert!(provenance.contains("fell back to cloud/deep/model-b"), "{provenance}");
+    assert_eq!(std::fs::read_to_string(&file).unwrap(), "1 mid\n", "the real error spent nothing");
 }
 
 /// No drill file: traffic is unchanged; the primary serves, no fallback.

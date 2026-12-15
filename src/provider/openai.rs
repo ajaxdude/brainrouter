@@ -14,9 +14,18 @@ pub struct OpenAiProvider {
     base_url: String,
     api_key: Option<String>,
     name: String,
+    /// Operator drills apply (cloud provider records only; the local shims,
+    /// which settle health on the response head, are never drilled).
+    drills: bool,
 }
 
 impl OpenAiProvider {
+    /// Let operator fault-injection drills target this provider.
+    pub fn with_drills(mut self) -> Self {
+        self.drills = true;
+        self
+    }
+
     pub async fn list_models(&self) -> anyhow::Result<Vec<String>> {
         #[derive(serde::Deserialize)]
         struct Model { id: String }
@@ -57,6 +66,7 @@ impl OpenAiProvider {
             base_url,
             api_key,
             name,
+            drills: false,
         }
     }
 }
@@ -85,9 +95,9 @@ impl OpenAiProvider {
 
             // Operator failover drill (off unless its file exists).
             use crate::provider::fault_inject as drill;
-            let armed = drill::armed(&self.name, &self.base_url);
-            if let Some((path, drill::Injection::AtDispatch)) = &armed {
-                if drill::consume(path, &self.name, drill::Injection::AtDispatch) {
+            let armed = if self.drills { drill::armed(&self.name, &self.base_url) } else { None };
+            if let Some((path, drill::Injection::AtDispatch, scope)) = &armed {
+                if drill::consume(path, &self.name, drill::Injection::AtDispatch, scope) {
                     return Err(ProviderError {
                         message: format!("{} returned error status 429 Too Many Requests: {}", self.name, drill::DISPATCH_BODY),
                         is_backend_fault: true,
@@ -162,10 +172,10 @@ impl OpenAiProvider {
                     .bytes_stream()
                     .map(|result| result.map_err(|e| anyhow!("Stream error: {}", e))),
             );
-            if let Some((path, drill::Injection::MidStream)) = &armed {
+            if let Some((path, drill::Injection::MidStream, scope)) = &armed {
                 // Lazy: the buffering runs on first poll, inside the caller's
                 // first-output timer, not during dispatch.
-                let drilled = futures_util::stream::once(mid_stream_drill(stream, path.clone(), self.name.clone())).flatten();
+                let drilled = futures_util::stream::once(mid_stream_drill(stream, path.clone(), self.name.clone(), scope.clone())).flatten();
                 return Ok(ProviderResponse::Stream(Box::pin(drilled)));
             }
 
@@ -174,26 +184,42 @@ impl OpenAiProvider {
     }
 }
 
-/// Forwards the provider's first complete SSE frame, then a 429 quota frame,
+/// Forwards the provider's stream up to its first output frame (keep-alives
+/// and role-only openers included), then a 429 quota frame,
 /// dropping the rest of the real stream. The drill count is spent only once
-/// that first frame is in hand; otherwise the stream passes through as is.
-async fn mid_stream_drill(mut stream: SseStream, path: std::path::PathBuf, provider: String) -> SseStream {
+/// that output frame is in hand; if an upstream error (or anything but
+/// output) comes first, the stream passes through as is.
+async fn mid_stream_drill(
+    mut stream: SseStream,
+    path: std::path::PathBuf,
+    provider: String,
+    scope: crate::provider::fault_inject::ReviewScope,
+) -> SseStream {
     use crate::provider::fault_inject as drill;
     let mut buf = bytes::BytesMut::new();
     let mut failed: Option<anyhow::Error> = None;
-    // Scanned prefix: each byte is scanned once (3 bytes overlap so a
-    // delimiter split across chunks is found).
-    let mut scanned = 0usize;
+    // Frames are split as the router splits them (any SSE line ending);
+    // each byte is scanned once.
+    let mut frames = drill::FrameScanner::default();
+    // Start of the frame being looked for: preamble frames (keep-alives,
+    // role-only openers) are forwarded with it, so the drill lands after
+    // real output. An upstream error or anything else first: no drill.
+    let mut start = 0usize;
     let first = loop {
         // A first frame within 1 MiB, or no injection: past the cap the
         // bytes pass through untouched and no count is spent.
         const CAP: usize = 1 << 20;
-        let from = scanned.saturating_sub(3);
         let to = buf.len().min(CAP);
-        if let Some(end) = drill::first_frame_end(&buf[from..to]) {
-            break Some(from + end);
+        if let Some(end) = frames.next_end(&buf[..to]) {
+            match drill::classify_frame(&buf[start..end]) {
+                drill::Frame::Preamble => {
+                    start = end;
+                    continue;
+                }
+                drill::Frame::Output => break Some(end),
+                drill::Frame::Other => break None,
+            }
         }
-        scanned = to;
         if buf.len() >= CAP {
             break None;
         }
@@ -208,10 +234,8 @@ async fn mid_stream_drill(mut stream: SseStream, path: std::path::PathBuf, provi
     };
     let buffered = buf.freeze();
     match first {
-        Some(end) if drill::consume(&path, &provider, drill::Injection::MidStream) => {
-            let frame = buffered.slice(..end);
-            let head: Vec<anyhow::Result<bytes::Bytes>> =
-                if drill::is_done_frame(&frame) { vec![] } else { vec![Ok(frame)] };
+        Some(end) if drill::consume(&path, &provider, drill::Injection::MidStream, &scope) => {
+            let head: Vec<anyhow::Result<bytes::Bytes>> = vec![Ok(buffered.slice(..end))];
             Box::pin(futures_util::stream::iter(head).chain(futures_util::stream::once(async {
                 Ok(bytes::Bytes::from_static(drill::MID_STREAM_FRAME.as_bytes()))
             })))

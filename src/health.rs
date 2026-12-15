@@ -69,6 +69,10 @@ impl HealthTracker {
     /// Open the breaker now for `cooldown`, without waiting for the failure
     /// threshold. A longer existing cool-down is kept.
     pub fn trip(&self, provider_id: &str, cooldown: Duration) {
+        if crate::provider::fault_inject::drilled_here(provider_id) {
+            tracing::info!(provider = provider_id, "operator drill: not tripping the shared breaker");
+            return;
+        }
         let mut states = self.states.lock().unwrap();
         let until = Instant::now() + cooldown;
         let state = states.entry(provider_id.to_string()).or_insert(HealthState::Healthy);
@@ -81,6 +85,10 @@ impl HealthTracker {
     }
 
     pub fn report_failure(&self, provider_id: &str) {
+        if crate::provider::fault_inject::drilled_here(provider_id) {
+            tracing::info!(provider = provider_id, "operator drill: not counting a shared breaker failure");
+            return;
+        }
         let mut states = self.states.lock().unwrap();
         let state = states.entry(provider_id.to_string()).or_insert(HealthState::Healthy);
 

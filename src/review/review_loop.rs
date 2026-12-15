@@ -48,7 +48,44 @@ pub struct ReviewResult {
 /// 6. Break on "approved" or "escalated"; otherwise continue.
 ///
 /// If all iterations exhaust without approval, escalates with `max_iterations` reason.
+#[allow(clippy::too_many_arguments)]
 pub async fn run_loop(
+    session_id: &str,
+    task_id: &str,
+    summary: &str,
+    details: Option<&str>,
+    initial_history: &[String],
+    router: &Arc<Router>,
+    sessions: &Arc<SessionManager>,
+    config: &crate::config::ReviewConfig,
+    project_dir: &str,
+    admission: &admission::AdmissionCtx,
+    review_selector: String,
+) -> Result<ReviewResult> {
+    // The review's identity rides along every provider call it makes, so an
+    // operator failover drill can be scoped to exactly this review.
+    Box::pin(crate::provider::fault_inject::with_review_scope(
+        session_id.to_string(),
+        task_id.to_string(),
+        run_loop_scoped(
+            session_id,
+            task_id,
+            summary,
+            details,
+            initial_history,
+            router,
+            sessions,
+            config,
+            project_dir,
+            admission,
+            review_selector,
+        ),
+    ))
+    .await
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn run_loop_scoped(
     session_id: &str,
     task_id: &str,
     summary: &str,

@@ -2520,11 +2520,9 @@ impl Router {
                     ),
                 ))
             }
-            _ => ProviderAdapter::OpenAi(Arc::new(OpenAiProvider::new(
-                record.id.clone(),
-                record.base_url.clone(),
-                secret,
-            ))),
+            _ => ProviderAdapter::OpenAi(Arc::new(
+                OpenAiProvider::new(record.id.clone(), record.base_url.clone(), secret).with_drills(),
+            )),
         };
         let mut cache = self.provider_adapters.lock().await;
         cache.insert(
@@ -3881,7 +3879,7 @@ impl ManifestMetadata {
 
 /// Whether an event carries generated output (or is of a shape this peek does
 /// not know, which is forwarded rather than held).
-fn is_output_event(value: &serde_json::Value) -> bool {
+pub(crate) fn is_output_event(value: &serde_json::Value) -> bool {
     if let Some(kind) = value.get("type").and_then(|kind| kind.as_str()) {
         return !matches!(
             kind,
