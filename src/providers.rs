@@ -214,13 +214,22 @@ pub struct ProviderStore {
 impl ProviderStore {
     /// Load the registry. A missing file is an empty registry.
     pub fn load(path: PathBuf) -> Result<Self> {
-        let data = match std::fs::read_to_string(&path) {
-            Ok(text) => serde_json::from_str::<StoreData>(&text)
-                .with_context(|| format!("providers store {} is corrupt", path.display()))?,
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => StoreData::default(),
+        let text = match std::fs::read_to_string(&path) {
+            Ok(text) => Some(text),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
             Err(e) => {
                 return Err(e).with_context(|| format!("reading providers store {}", path.display()))
             }
+        };
+        Self::from_text(path, text.as_deref())
+    }
+
+    /// The registry from already-read file text (`None` = no file).
+    pub fn from_text(path: PathBuf, text: Option<&str>) -> Result<Self> {
+        let data = match text {
+            Some(text) => serde_json::from_str::<StoreData>(text)
+                .with_context(|| format!("providers store {} is corrupt", path.display()))?,
+            None => StoreData::default(),
         };
         Ok(Self {
             path,

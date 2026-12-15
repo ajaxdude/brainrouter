@@ -44,6 +44,9 @@ enum Command {
     Swap(cli::SwapArgs),
     /// Platform probe (v2 L4): detected hardware, budgets, engine offers
     Platform(cli::PlatformArgs),
+    /// Offline cloud chat route check: the dial order the daemon would plan
+    /// for a cloud selector (no daemon, network, credentials or writes)
+    RoutePlan(cli::RoutePlanArgs),
     /// Install brainrouter into a coding harness config
     Install(install::InstallArgs),
     /// Internal inference-only proxy used inside Benchmark Lab sandboxes.
@@ -82,6 +85,7 @@ async fn main() -> Result<()> {
         Command::Credential(args) => cli::run_credential_direct(args),
         Command::Swap(args) => cli::run_swap_standalone(args).await,
         Command::Platform(args) => cli::run_platform_standalone(args),
+        Command::RoutePlan(args) => cli::run_route_plan(args),
         Command::Install(args) => {
             install::run(args)?;
             Ok(())

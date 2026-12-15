@@ -1107,6 +1107,30 @@ pub fn restore_v2_p7(state_root: &Path, config_path: &Path) -> Result<String> {
 /// Idempotent: a file without the old key is a no-op.
 pub const PHASE_V2_P8: &str = "v2.0-p8";
 
+/// Boot migrations that would rewrite this config (or absorb it into state)
+/// before the daemon parses it, by phase. Read-only. Excludes p4 (swap
+/// catalog import) and p9 (adds a comment-only section): neither changes what
+/// the daemon validates or how cloud chat routes.
+pub fn pending_config_migrations(config_path: &Path) -> Result<Vec<&'static str>> {
+    let mut pending = Vec::new();
+    if read_discord_token(config_path)?.is_some() {
+        pending.push(PHASE_V2_P2);
+    }
+    if read_v1_state(config_path)?.needs_l3_migration() {
+        pending.push(PHASE_V2_P3);
+    }
+    if read_v1_manifest(config_path)?.is_some() {
+        pending.push(PHASE_V2_P6);
+    }
+    if read_v1_swap_section(config_path)?.is_some() {
+        pending.push(PHASE_V2_P7);
+    }
+    if read_config_text(config_path)?.as_deref().and_then(review_fallback_selector_line).is_some() {
+        pending.push(PHASE_V2_P8);
+    }
+    Ok(pending)
+}
+
 /// Read the config YAML as text (None = missing file).
 fn read_config_text(config_path: &Path) -> Result<Option<String>> {
     match std::fs::read_to_string(config_path) {

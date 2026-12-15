@@ -1937,49 +1937,38 @@ impl Router {
         // here (never re-resolved), deduplicated on provider and model.
         let query = self.pool_query(&request, None);
         let records = self.providers.snapshot();
+        // A review never dials the triage model, whichever hop names it.
+        let triage = if review_traffic() { self.triage_identity() } else { None };
         // (selector, pinned target, provider id, model) per hop.
         type Hop = (Option<String>, Option<crate::providers::CloudTarget>, String, String);
         let mut plan: Vec<Hop> = Vec::new();
-        let mut dialed: Vec<(String, String)> = exclude.into_iter().collect();
-        // A review never dials the triage model, whichever hop names it.
-        let triage = if review_traffic() { self.triage_identity() } else { None };
-        let is_triage = |target: &crate::providers::CloudTarget| {
-            let hit = triage.as_ref().is_some_and(|key| canonical_target(&records, target) == *key);
-            if hit {
-                warn!(provider = %target.provider_id, model = %target.model, "skipping the triage model for a review");
-            }
-            hit
-        };
-        let primary = crate::providers::resolve_cloud_target(&records, cloud_model.as_deref(), &query).ok();
-        match &primary {
-            Some(resolved) if is_triage(resolved) => {}
-            Some(resolved) if dialed.contains(&(resolved.provider_id.clone(), resolved.model.clone())) => {
-                warn!(provider = %resolved.provider_id, model = %resolved.model, "skipping a target that already failed this request");
-            }
-            Some(resolved) => {
-                dialed.push((resolved.provider_id.clone(), resolved.model.clone()));
-                plan.push((cloud_model, None, resolved.provider_id.clone(), resolved.model.clone()));
-            }
-            None => {
-                let label = cloud_model.clone().unwrap_or_else(|| "auto".to_string());
-                plan.push((cloud_model, None, label.clone(), label));
-            }
-        }
-        for member in policy.fallback_chain.iter().filter_map(|sel| cloud_chain_member(sel)) {
-            match crate::providers::resolve_cloud_target(&records, member.as_deref(), &query) {
-                Ok(resolved) if is_triage(&resolved) => {}
-                Ok(resolved) => {
-                    let key = (resolved.provider_id.clone(), resolved.model.clone());
-                    if !dialed.contains(&key) {
-                        dialed.push(key);
-                        let (provider, model) = (resolved.provider_id.clone(), resolved.model.clone());
-                        plan.push((None, Some(resolved), provider, model));
-                    }
+        let steps = plan_cloud_chat(&records, cloud_model.as_deref(), &policy.fallback_chain, &query, triage.as_ref(), exclude);
+        for step in steps {
+            match (step.outcome, &step.target, &step.error) {
+                (PlanOutcome::Triage, Some(target), _) => {
+                    warn!(provider = %target.provider_id, model = %target.model, "skipping the triage model for a review");
                 }
-                Err(error) => {
-                    let label = member.unwrap_or_else(|| "auto".to_string());
+                (PlanOutcome::Duplicate, Some(target), _) if step.primary => {
+                    warn!(provider = %target.provider_id, model = %target.model, "skipping a target that already failed this request");
+                }
+                (PlanOutcome::Unresolved, _, Some(error)) if !step.primary => {
+                    let label = step.selector.clone().unwrap_or_else(|| "auto".to_string());
                     warn!(member = %label, error = %error, "cloud.fallback_chain member does not resolve");
                 }
+                _ => {}
+            }
+            match (step.outcome, step.target) {
+                (PlanOutcome::Planned, Some(target)) => {
+                    let (provider, model) = (target.provider_id.clone(), target.model.clone());
+                    // The primary is dispatched by its selector; chain members exactly as resolved.
+                    plan.push(if step.primary { (cloud_model.clone(), None, provider, model) } else { (None, Some(target), provider, model) });
+                }
+                // An unresolved primary is still attempted, so the caller gets its selector error.
+                (PlanOutcome::Unresolved, _) if step.primary => {
+                    let label = cloud_model.clone().unwrap_or_else(|| "auto".to_string());
+                    plan.push((cloud_model.clone(), None, label.clone(), label));
+                }
+                _ => {}
             }
         }
         if plan.is_empty() {
@@ -2718,11 +2707,7 @@ impl Router {
     /// `cloud.triage_model` as (provider, canonical model id), resolved
     /// strictly against its named, enabled provider (never reinterpreted).
     fn triage_identity(&self) -> Option<(String, String)> {
-        let Selector::CloudId(id) = parse_selector(self.cloud_chat.triage_model.as_deref()?) else { return None };
-        let (provider, model) = id.split_once('/')?;
-        let record = self.providers.get(provider).filter(|record| record.enabled)?;
-        let canonical = record.model_match(model).map_or_else(|| model.to_string(), |m| m.id.clone());
-        Some((provider.to_string(), canonical))
+        triage_identity_in(&self.providers.snapshot(), self.cloud_chat.triage_model.as_deref())
     }
 
     /// v2 L6 provider Test: one cheap completion probe with the provider's
@@ -3557,6 +3542,95 @@ const CLOUD_CHAT_HOP_TIMEOUT: std::time::Duration = std::time::Duration::from_se
 /// 429/503 with `Retry-After`. Cloud headers come back in about 1 s
 /// (DeepInfra, 30K-word prompt).
 pub const CLOUD_CHAT_NO_LOCAL_BUDGET: std::time::Duration = std::time::Duration::from_secs(12);
+
+/// What the cloud chat planner did with one selector.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum PlanOutcome {
+    /// Resolved and dialed in this position.
+    Planned,
+    /// No target resolves (or not a cloud selector); a chain member is skipped.
+    Unresolved,
+    /// Resolved to the triage model on review traffic; skipped.
+    Triage,
+    /// Resolved to a target already planned or already failed; skipped.
+    Duplicate,
+}
+
+/// One selector as planned: the primary, then each `cloud.fallback_chain` entry.
+#[derive(Debug, Clone)]
+pub struct PlanStep {
+    pub primary: bool,
+    pub selector: Option<String>,
+    pub outcome: PlanOutcome,
+    pub target: Option<crate::providers::CloudTarget>,
+    pub error: Option<String>,
+}
+
+/// The cloud chat plan, resolved once: the requested selector, then each
+/// `cloud.fallback_chain` member, deduplicated on provider and model, never the
+/// triage model for a review, and never a target that already failed
+/// (`exclude`). Shared by dispatch and the offline `route-plan` check; it
+/// logs nothing (dispatch logs the skips).
+pub fn plan_cloud_chat(
+    records: &[crate::providers::ProviderRecord],
+    cloud_model: Option<&str>,
+    fallback_chain: &[String],
+    query: &crate::providers::PoolQuery,
+    triage: Option<&(String, String)>,
+    exclude: Option<(String, String)>,
+) -> Vec<PlanStep> {
+    let mut dialed: Vec<(String, String)> = exclude.into_iter().collect();
+    let mut place = |primary: bool, selector: Option<String>, resolved: Result<crate::providers::CloudTarget, String>| {
+        let target = match resolved {
+            Ok(target) => target,
+            Err(error) => return PlanStep { primary, selector, outcome: PlanOutcome::Unresolved, target: None, error: Some(error) },
+        };
+        let key = (target.provider_id.clone(), target.model.clone());
+        let outcome = if triage.is_some_and(|triage| canonical_target(records, &target) == *triage) {
+            PlanOutcome::Triage
+        } else if dialed.contains(&key) {
+            PlanOutcome::Duplicate
+        } else {
+            dialed.push(key);
+            PlanOutcome::Planned
+        };
+        PlanStep { primary, selector, outcome, target: Some(target), error: None }
+    };
+    let mut steps = vec![place(
+        true,
+        cloud_model.map(str::to_string),
+        crate::providers::resolve_cloud_target(records, cloud_model, query).map_err(|e| e.to_string()),
+    )];
+    for selector in fallback_chain {
+        let step = match cloud_chain_member(selector) {
+            Some(member) => place(
+                false,
+                Some(selector.clone()),
+                crate::providers::resolve_cloud_target(records, member.as_deref(), query).map_err(|e| e.to_string()),
+            ),
+            None => PlanStep {
+                primary: false,
+                selector: Some(selector.clone()),
+                outcome: PlanOutcome::Unresolved,
+                target: None,
+                error: Some("not a cloud selector".to_string()),
+            },
+        };
+        steps.push(step);
+    }
+    steps
+}
+
+/// (provider, canonical model) of `cloud.triage_model` when its provider is
+/// enabled.
+pub fn triage_identity_in(records: &[crate::providers::ProviderRecord], triage_model: Option<&str>) -> Option<(String, String)> {
+    let Selector::CloudId(id) = parse_selector(triage_model?) else { return None };
+    let (provider, model) = id.split_once('/')?;
+    let record = records.iter().find(|record| record.id == provider).filter(|record| record.enabled)?;
+    let canonical = record.model_match(model).map_or_else(|| model.to_string(), |m| m.id.clone());
+    Some((provider.to_string(), canonical))
+}
 
 /// The cloud target a `cloud.fallback_chain` selector names (`None` = the
 /// bare `cloud` gateway); `None` overall for a non-cloud selector.

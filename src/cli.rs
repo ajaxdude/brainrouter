@@ -1714,3 +1714,56 @@ fn print_json(value: &Value) {
         Err(_) => println!("{}", value),
     }
 }
+
+/// `brainrouter route-plan`: exit 0 complete, 3 evaluated but incomplete.
+#[derive(clap::Args)]
+pub struct RoutePlanArgs {
+    /// The daemon's config file (`serve --config`)
+    #[arg(long)]
+    config: std::path::PathBuf,
+    /// Provider registry [default: the daemon's state-dir providers.json]
+    #[arg(long)]
+    providers: Option<std::path::PathBuf>,
+    /// Provider budget ledger [default: the daemon's state-dir ledger]
+    #[arg(long = "budget-ledger")]
+    budget_ledger: Option<std::path::PathBuf>,
+    /// The request sends tools
+    #[arg(long)]
+    tools: bool,
+    /// Prompt size estimate in tokens (bytes / 4)
+    #[arg(long = "approx-tokens", default_value_t = 0)]
+    approx_tokens: u64,
+    /// The requested selector; only the bare `cloud` is checked
+    selector: String,
+}
+
+pub fn run_route_plan(args: RoutePlanArgs) -> Result<()> {
+    fn read(path: &std::path::Path) -> Result<Option<String>> {
+        match std::fs::read_to_string(path) {
+            Ok(text) => Ok(Some(text)),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
+            Err(e) => Err(e).with_context(|| format!("reading {}", path.display())),
+        }
+    }
+    let providers = args.providers.unwrap_or_else(brainrouter::providers::default_path);
+    let ledger = args.budget_ledger.unwrap_or_else(brainrouter::provider_budget::default_path);
+    let (config_text, providers_text, ledger_text) = (read(&args.config)?, read(&providers)?, read(&ledger)?);
+    use brainrouter::route_plan::{report, Input, Request};
+    let (value, complete) = report(
+        Input { path: &args.config, text: config_text.as_deref() },
+        Input { path: &providers, text: providers_text.as_deref() },
+        Input { path: &ledger, text: ledger_text.as_deref() },
+        &args.selector,
+        &Request { needs_tools: args.tools, approx_tokens: args.approx_tokens },
+    )?;
+    // The migration check reads the config by path: refuse a report on inputs
+    // that changed while it ran.
+    if (read(&args.config)?, read(&providers)?, read(&ledger)?) != (config_text, providers_text, ledger_text) {
+        bail!("an input file changed while route-plan ran; rerun it");
+    }
+    println!("{}", serde_json::to_string_pretty(&value)?);
+    if !complete {
+        std::process::exit(3);
+    }
+    Ok(())
+}

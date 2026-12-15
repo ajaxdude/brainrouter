@@ -85,14 +85,23 @@ impl ProviderBudget {
     /// Load the ledger. Missing = a fresh month; a stale month rolls over
     /// in memory (and on the next write).
     pub fn load(path: PathBuf) -> Result<Self> {
-        let mut ledger = match std::fs::read_to_string(&path) {
-            Ok(text) => serde_json::from_str::<Ledger>(&text)
-                .with_context(|| format!("provider budget ledger {} is corrupt", path.display()))?,
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ledger::default(),
+        let text = match std::fs::read_to_string(&path) {
+            Ok(text) => Some(text),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
             Err(e) => {
                 return Err(e)
                     .with_context(|| format!("reading provider budget ledger {}", path.display()))
             }
+        };
+        Self::from_text(path, text.as_deref())
+    }
+
+    /// The ledger from already-read file text (`None` = no file).
+    pub fn from_text(path: PathBuf, text: Option<&str>) -> Result<Self> {
+        let mut ledger = match text {
+            Some(text) => serde_json::from_str::<Ledger>(text)
+                .with_context(|| format!("provider budget ledger {} is corrupt", path.display()))?,
+            None => Ledger::default(),
         };
         ledger.roll_over();
         Ok(Self {

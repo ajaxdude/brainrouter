@@ -28,6 +28,7 @@ pub mod providers;
 pub mod lan;
 pub mod review;
 pub mod router;
+pub mod route_plan;
 pub mod roles;
 pub mod decision;
 pub mod server;
