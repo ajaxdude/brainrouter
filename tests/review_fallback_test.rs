@@ -1679,7 +1679,7 @@ async fn cloud_chat_via(
 
 #[tokio::test]
 async fn rate_limited_cloud_chat_walks_the_cloud_chain_and_never_runs_locally() {
-    let policy = brainrouter::config::CloudChatConfig { fallback_chain: Vec::new(), local_fallback: false };
+    let policy = brainrouter::config::CloudChatConfig { fallback_chain: Vec::new(), local_fallback: false, ..Default::default() };
     let (result, calls) = cloud_chat(Some(policy), &["cloud/deep/deepseek-v4"]).await;
     let (_, info) = result.expect("the chain member serves the chat");
     assert_eq!(info.provider.as_deref(), Some("deep"));
@@ -1692,7 +1692,7 @@ async fn rate_limited_cloud_chat_walks_the_cloud_chain_and_never_runs_locally() 
 
 #[tokio::test]
 async fn exhausted_cloud_chat_errors_with_retry_after_instead_of_running_locally() {
-    let policy = brainrouter::config::CloudChatConfig { fallback_chain: Vec::new(), local_fallback: false };
+    let policy = brainrouter::config::CloudChatConfig { fallback_chain: Vec::new(), local_fallback: false, ..Default::default() };
     let (result, calls) = cloud_chat(Some(policy), &["cloud/down/deepseek-v4"]).await;
     let error = result.err().expect("every cloud hop failed");
     let exhausted = error
@@ -1794,7 +1794,7 @@ async fn late_first_frame_gateway(delay: std::time::Duration) -> String {
 #[tokio::test]
 async fn an_answered_manifest_hop_keeps_its_slow_first_frame_past_the_budget_share() {
     let gateway = late_first_frame_gateway(std::time::Duration::from_secs(7)).await;
-    let policy = brainrouter::config::CloudChatConfig { fallback_chain: Vec::new(), local_fallback: false };
+    let policy = brainrouter::config::CloudChatConfig { fallback_chain: Vec::new(), local_fallback: false, ..Default::default() };
     let (result, calls) = cloud_chat_via(Some(gateway), Some(policy), &["cloud/deep/deepseek-v4"]).await;
     let (_, info) = result.expect("the healthy primary serves the chat");
     assert_eq!(info.provider.as_deref(), Some("synthetic"));
@@ -1806,7 +1806,7 @@ async fn an_answered_manifest_hop_keeps_its_slow_first_frame_past_the_budget_sha
 async fn a_429_cut_off_mid_error_body_still_counts_as_rate_limited() {
     // Three hops: the primary's 4 s share ends inside the 5 s error-body read.
     let gateway = stalled_429_gateway().await;
-    let policy = brainrouter::config::CloudChatConfig { fallback_chain: Vec::new(), local_fallback: false };
+    let policy = brainrouter::config::CloudChatConfig { fallback_chain: Vec::new(), local_fallback: false, ..Default::default() };
     let (result, _) =
         cloud_chat_via(Some(gateway), Some(policy), &["cloud/down/deepseek-v4", "cloud/hang/deepseek-v4"]).await;
     let error = match result {
@@ -1821,7 +1821,7 @@ async fn a_429_cut_off_mid_error_body_still_counts_as_rate_limited() {
 
 #[tokio::test]
 async fn a_stalled_cloud_hop_exhausts_inside_the_no_local_budget() {
-    let policy = brainrouter::config::CloudChatConfig { fallback_chain: Vec::new(), local_fallback: false };
+    let policy = brainrouter::config::CloudChatConfig { fallback_chain: Vec::new(), local_fallback: false, ..Default::default() };
     let started = std::time::Instant::now();
     let (result, calls) = cloud_chat(Some(policy), &["cloud/hang/deepseek-v4"]).await;
     let elapsed = started.elapsed();
@@ -1843,7 +1843,7 @@ async fn a_stalled_cloud_hop_exhausts_inside_the_no_local_budget() {
 
 #[tokio::test]
 async fn a_chain_member_naming_the_failed_target_is_not_dialed_again() {
-    let policy = brainrouter::config::CloudChatConfig { fallback_chain: Vec::new(), local_fallback: false };
+    let policy = brainrouter::config::CloudChatConfig { fallback_chain: Vec::new(), local_fallback: false, ..Default::default() };
     let (result, calls) =
         cloud_chat(Some(policy), &["cloud/synthetic/auto", "cloud/deep/deepseek-v4"]).await;
     let (_, info) = result.expect("the second member serves the chat");
@@ -1854,7 +1854,7 @@ async fn a_chain_member_naming_the_failed_target_is_not_dialed_again() {
 
 #[tokio::test]
 async fn with_local_fallback_on_the_local_hop_comes_only_after_the_whole_cloud_chain() {
-    let policy = brainrouter::config::CloudChatConfig { fallback_chain: Vec::new(), local_fallback: true };
+    let policy = brainrouter::config::CloudChatConfig { fallback_chain: Vec::new(), local_fallback: true, ..Default::default() };
     let (result, calls) = cloud_chat(Some(policy), &["cloud/down/deepseek-v4"]).await;
     let (_, info) = result.expect("the local hop serves the chat");
     assert_eq!(info.effective_provider.as_deref(), Some("llama-swap"));
@@ -2040,6 +2040,7 @@ fn proxy_router(
     router.install_cloud_chat(brainrouter::config::CloudChatConfig {
         fallback_chain: chain.iter().map(|sel| sel.to_string()).collect(),
         local_fallback,
+        ..Default::default()
     });
     router
 }
@@ -2242,6 +2243,7 @@ async fn a_local_only_policy_never_fails_over_to_the_cloud() {
     router.install_cloud_chat(brainrouter::config::CloudChatConfig {
         fallback_chain: vec!["cloud/deep/model-b".into()],
         local_fallback: false,
+        ..Default::default()
     });
     for model in ["local", "known-local"] {
         assert!(proxy_chat(&router, model).await.is_err(), "{model}");
@@ -2290,4 +2292,141 @@ async fn a_done_without_output_is_replaced_by_an_error() {
     let body = String::from_utf8_lossy(&body);
     assert!(body.contains("local engine produced no output"), "{body}");
     assert!(!body.contains("[DONE]"), "the error replaces [DONE]: {body}");
+}
+
+
+// ── Explicit opt-in triage route (`cloud/triage` -> cloud.triage_model) ─────
+
+fn triage_policy() -> brainrouter::config::CloudChatConfig {
+    brainrouter::config::CloudChatConfig {
+        fallback_chain: vec!["cloud/deep/model-b".into()],
+        local_fallback: false,
+        triage_model: Some("cloud/deep/triage-model".into()),
+    }
+}
+
+async fn chat_as(router: &Router, model: &str, role: &str) -> anyhow::Result<brainrouter::router::RouteInfo> {
+    let request: brainrouter::types::ChatCompletionRequest = serde_json::from_value(json!({
+        "model": model, "stream": true, "messages": [{"role": "user", "content": "hi"}]
+    }))
+    .unwrap();
+    router.route_tagged_role(request, None, String::new(), "test".into(), role).await.map(|(_, info)| info)
+}
+
+/// `cloud/triage` serves only callers that name it, on the configured
+/// triage model; nothing else routes there.
+#[tokio::test]
+async fn the_triage_route_is_explicit_opt_in_only() {
+    isolate_user_state();
+    let fleet = MockFleet::start().await;
+    let mut router = proxy_router(&fleet, format!("{}/down/v1", fleet.url), &[], false, Arc::new(HealthTracker::new()));
+    router.install_cloud_chat(triage_policy());
+    let info = chat_as(&router, "cloud/triage", "main").await.expect("triage serves");
+    assert_eq!(info.model_key, "triage-model");
+    assert_eq!(fleet.calls(), vec![("/deep/v1/chat/completions".to_string(), "triage-model".into())]);
+    // A plain cloud chat never lands on it.
+    let info = chat_as(&router, "cloud/syn/model-a", "main").await.expect("cloud chat serves");
+    assert_eq!(info.model_key, "model-a");
+    // The LAN expose preview sees the model it will dial; a review sees none.
+    let request: brainrouter::types::ChatCompletionRequest = serde_json::from_value(json!({
+        "model": "cloud/triage", "messages": [{"role": "user", "content": "hi"}]
+    }))
+    .unwrap();
+    assert!(router.expose_candidates(&request, "main", "").await.contains(&"triage-model".to_string()));
+    assert!(router.expose_candidates(&request, "review", "").await.is_empty());
+    // A missing or disabled triage provider: refused, never reinterpreted.
+    let mut missing = proxy_router(&fleet, format!("{}/down/v1", fleet.url), &[], false, Arc::new(HealthTracker::new()));
+    missing.install_cloud_chat(brainrouter::config::CloudChatConfig {
+        triage_model: Some("cloud/nosuch/deep/triage-model".into()),
+        ..Default::default()
+    });
+    assert!(chat_as(&missing, "cloud/triage", "main").await.is_err());
+    // Unconfigured: refused, never guessed.
+    let mut bare = proxy_router(&fleet, format!("{}/down/v1", fleet.url), &[], false, Arc::new(HealthTracker::new()));
+    bare.install_cloud_chat(Default::default());
+    assert!(chat_as(&bare, "cloud/triage", "main").await.is_err());
+}
+
+/// A request tagged `review` can't reach the triage model by the alias or
+/// by its full selector.
+#[tokio::test]
+async fn a_review_request_never_reaches_the_triage_model() {
+    isolate_user_state();
+    let fleet = MockFleet::start().await;
+    // The triage model is also reachable by its bare id and a provider alias.
+    let mut records = fleet_records(&fleet.url);
+    let deep = records.iter_mut().find(|r| r.id == "deep").unwrap();
+    deep.models.push(serde_json::from_value(json!({"id": "triage-model", "alias": "oss"})).unwrap());
+    let providers = Arc::new(ProviderStore::in_memory_with(records));
+    let mut router = build_router(&fleet.url, Arc::new(RoleCardStore::memory(Default::default())), Arc::new(HealthTracker::new()), providers);
+    router.install_cloud_chat(triage_policy());
+    for model in ["cloud/triage", "cloud/deep/triage-model", "cloud/triage-model", "cloud/oss", "cloud/deep/oss"] {
+        let Err(error) = chat_as(&router, model, "review").await else { panic!("{model} must be refused") };
+        assert!(error.to_string().contains("never serves reviews"), "{model}: {error}");
+    }
+    assert!(fleet.calls().is_empty(), "nothing dispatched: {:?}", fleet.calls());
+}
+
+/// The review loop: a triage card or chain member never serves; the review
+/// completes on the next real reviewer instead.
+#[tokio::test]
+async fn the_review_loop_skips_the_triage_model() {
+    isolate_user_state();
+    let cards = Arc::new(RoleCardStore::memory(Default::default()));
+    assert!(cards.set_assignment(GLOBAL_SCOPE, Role::Review, "cloud/triage").is_err(), "no triage review card");
+    cards.set_assignment(GLOBAL_SCOPE, Role::Main, "cloud/triage").expect("other roles may opt in");
+    cards.set_assignment(GLOBAL_SCOPE, Role::Review, "cloud/deep/triage-model").unwrap();
+    let mock = MockFleet::start().await;
+    let mut router = build_router(&mock.url, cards.clone(), Arc::new(HealthTracker::new()), fleet(&mock.url));
+    router.install_cloud_chat(triage_policy());
+    let sessions = Arc::new(SessionManager::new());
+    let (_dir, cwd) = Dir::new();
+    let service = Arc::new(ReviewService::new(
+        Arc::new(router),
+        sessions.clone(),
+        cards,
+        config_with_chain(&["cloud/triage", "cloud/deep/triage-model", "cloud/deep/model-b"]),
+        Default::default(),
+        fleet(&mock.url),
+        "default-local".to_string(),
+    ));
+    let result = tokio::time::timeout(
+        std::time::Duration::from_secs(30),
+        service.start_review("fb-test".into(), "triage guard".into(), None, vec![], cwd.to_str().unwrap().into()),
+    )
+    .await
+    .expect("review finishes")
+    .unwrap();
+    assert_eq!(result.status, ReviewStatus::Approved, "{:?}", result.feedback);
+    assert_eq!(mock.calls(), vec![("/deep/v1/chat/completions".to_string(), "model-b".into())], "only the real reviewer ran");
+    let provenance = sessions.get_session(&result.session_id).unwrap().review_model.unwrap_or_default();
+    assert!(provenance.contains("cloud/deep/model-b") && !provenance.contains("actual cloud/deep/triage-model"), "{provenance}");
+}
+
+/// A proxied review whose primary fails never walks onto the triage model,
+/// even when a chain member names it by a provider alias; seat chat may.
+/// `subs` with a `review` tag is still a review.
+#[tokio::test]
+async fn a_review_chain_or_subs_card_never_lands_on_the_triage_model() {
+    isolate_user_state();
+    let fleet = MockFleet::start().await;
+    let mut records = fleet_records(&fleet.url);
+    let deep = records.iter_mut().find(|r| r.id == "deep").unwrap();
+    deep.models.push(serde_json::from_value(json!({"id": "triage-model", "alias": "oss"})).unwrap());
+    let cards = Arc::new(RoleCardStore::memory(Default::default()));
+    cards.set_assignment(GLOBAL_SCOPE, Role::Subagent, "cloud/triage").unwrap();
+    let mut router = build_router(&fleet.url, cards, Arc::new(HealthTracker::new()), Arc::new(ProviderStore::in_memory_with(records)));
+    router.install_cloud_chat(brainrouter::config::CloudChatConfig {
+        fallback_chain: vec!["cloud/deep/oss".into(), "cloud/deep/model-b".into()],
+        local_fallback: false,
+        triage_model: Some("cloud/deep/triage-model".into()),
+    });
+    let info = chat_as(&router, "cloud/down/model-a", "review").await.expect("review completes on the chain");
+    assert_eq!(info.model_key, "model-b");
+    assert!(!fleet.calls().iter().any(|(_, model)| model == "triage-model" || model == "oss"), "{:?}", fleet.calls());
+    let info = chat_as(&router, "cloud/down/model-a", "main").await.expect("seat chat completes");
+    assert_eq!(info.model_key, "oss", "seat chat keeps the chain as configured");
+    let error = chat_as(&router, "subs", "review").await.err().expect("subs + review tag refused");
+    assert!(error.to_string().contains("never serves reviews"), "{error}");
+    assert!(chat_as(&router, "subs", "main").await.is_ok(), "subs without the tag may opt in");
 }

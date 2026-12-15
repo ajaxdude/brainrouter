@@ -482,6 +482,9 @@ impl RoleCardStore {
             self.has_scoped.store(true, std::sync::atomic::Ordering::Relaxed);
         }
         let assignment = validate_card_assignment(assignment)?;
+        if role == Role::Review && assignment == "cloud/triage" {
+            bail!("the triage route (cloud/triage) never serves reviews");
+        }
         let scope = normalize_scope(scope)?;
         let mut data = self.lock();
         let before = data.clone();

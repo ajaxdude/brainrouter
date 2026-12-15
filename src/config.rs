@@ -69,7 +69,19 @@ pub struct CloudChatConfig {
     /// `Retry-After` instead, so cloud traffic never lands on the local engine.
     #[serde(default = "default_cloud_local_fallback")]
     pub local_fallback: bool,
+    /// The model behind the explicit opt-in `cloud/triage` selector, for
+    /// lightweight triage, summarization and context gathering. Only callers
+    /// that name `cloud/triage` reach it (nothing infers it from a prompt),
+    /// and it never serves a review: not as the review card, a
+    /// `review.fallback_chain` member, or a request tagged `review`. Must be
+    /// a qualified `cloud/<provider>/<model>`. Unset: `cloud/triage` is
+    /// refused.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub triage_model: Option<String>,
 }
+
+/// The explicit opt-in selector for the triage model (`cloud.triage_model`).
+pub const TRIAGE_SELECTOR: &str = "cloud/triage";
 
 fn default_cloud_local_fallback() -> bool {
     false
@@ -80,6 +92,7 @@ impl Default for CloudChatConfig {
         CloudChatConfig {
             fallback_chain: Vec::new(),
             local_fallback: default_cloud_local_fallback(),
+            triage_model: None,
         }
     }
 }
@@ -102,7 +115,31 @@ impl CloudChatConfig {
                 bail!("cloud.fallback_chain members must be cloud selectors (cloud/...), got {sel:?}");
             }
         }
+        if let Some(triage) = &self.triage_model {
+            let qualified = matches!(
+                crate::roles::parse_selector(triage),
+                crate::roles::Selector::CloudId(id) if id.split_once('/').is_some_and(|(p, m)| !p.is_empty() && !m.is_empty())
+            );
+            if !qualified || triage.trim() == TRIAGE_SELECTOR {
+                bail!("cloud.triage_model must be a qualified cloud/<provider>/<model> selector, got {triage:?}");
+            }
+            crate::roles::ModelChoice::from_selector(triage)
+                .and_then(|choice| choice.validate())
+                .map_err(|e| anyhow::anyhow!("cloud.triage_model {triage:?}: {e}"))?;
+        }
+        for sel in &self.fallback_chain {
+            if self.is_triage(sel) {
+                bail!("cloud.fallback_chain must not contain the triage route ({sel:?}): it is opt-in only");
+            }
+        }
         Ok(())
+    }
+
+    /// Whether a selector names the triage route: `cloud/triage` or the
+    /// configured `triage_model` spelled out.
+    pub fn is_triage(&self, selector: &str) -> bool {
+        let selector = selector.trim();
+        selector == TRIAGE_SELECTOR || self.triage_model.as_deref().is_some_and(|t| t.trim() == selector)
     }
 }
 
@@ -957,6 +994,11 @@ pub fn validate(config: &mut BrainrouterConfig, path: &Path) -> Result<()> {
     }
 
     config.cloud.validate()?;
+    for sel in &config.review.fallback_chain {
+        if config.cloud.is_triage(sel) {
+            bail!("review.fallback_chain must not contain the triage route ({sel:?}): it never serves reviews");
+        }
+    }
 
     // Validate manifest.base_url. Post-`v2.0-p6` the YAML block is removed
     // (the provider record owns the URL), so only a present value is checked;
@@ -1153,6 +1195,22 @@ pub fn default_config_path() -> PathBuf {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn the_triage_route_is_validated_and_kept_out_of_chains() {
+        let ok = CloudChatConfig { triage_model: Some("cloud/manifest/hf:openai/gpt-oss-120b".into()), ..Default::default() };
+        ok.validate().unwrap();
+        assert!(ok.is_triage("cloud/triage") && ok.is_triage("cloud/manifest/hf:openai/gpt-oss-120b"));
+        assert!(!ok.is_triage("cloud/manifest/hf:deepseek-ai/DeepSeek-V4.1-Flash-1017"));
+        for bad in ["cloud/triage", "cloud", "cloud/gpt-oss-120b", "local"] {
+            let c = CloudChatConfig { triage_model: Some(bad.into()), ..Default::default() };
+            assert!(c.validate().is_err(), "{bad}");
+        }
+        let chained = CloudChatConfig { fallback_chain: vec!["cloud/manifest/hf:openai/gpt-oss-120b".into()], ..ok.clone() };
+        assert!(chained.validate().is_err(), "chat chain never falls to triage");
+        let unset = CloudChatConfig::default();
+        assert!(unset.is_triage("cloud/triage") && !unset.is_triage("cloud/x/y"));
+    }
+
     use super::*;
 
     fn parse_swap(yaml: &str) -> SwapConfig {

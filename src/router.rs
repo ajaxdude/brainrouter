@@ -229,6 +229,19 @@ struct Resolution {
     /// Proxy traffic: a cloud selector walks `cloud.fallback_chain` and obeys
     /// `cloud.local_fallback`. Review-loop calls carry their own chain.
     cloud_chat_chain: bool,
+    /// The caller tagged this request `review` (even when `subs` set the
+    /// role), or it is a review-loop call: the triage route never serves it.
+    review_tagged: bool,
+}
+
+tokio::task_local! {
+    /// Set while a review-tagged request is routed, so every hop planned for
+    /// it (primary, cloud chain, stand-in walk) skips the triage model.
+    static REVIEW_TRAFFIC: ();
+}
+
+fn review_traffic() -> bool {
+    REVIEW_TRAFFIC.try_with(|_| ()).is_ok()
 }
 
 /// v2 L6: one outbound adapter (wire family + resolved credential).
@@ -527,6 +540,49 @@ impl Router {
     }
 
     /// Install the `cloud:` failover policy for proxy chat.
+    /// The explicit opt-in triage route: `cloud/triage` maps to
+    /// `cloud.triage_model` for non-review callers. A review (the review
+    /// loop, its chain, or a request tagged `review`) is refused before
+    /// dispatch when it names the triage route or resolves to the triage
+    /// model, so it can never approve a merge or downgrade a review.
+    fn triage_route(&self, request: &ChatCompletionRequest, mut resolution: Resolution) -> Result<Resolution> {
+        let review = review_traffic();
+        let refused = || anyhow!("the triage route ({}) never serves reviews", crate::config::TRIAGE_SELECTOR);
+        if resolution.target == parse_selector(crate::config::TRIAGE_SELECTOR) {
+            if review {
+                return Err(refused());
+            }
+            let Some(model) = self.cloud_chat.triage_model.as_deref() else {
+                return Err(anyhow!("{} is not configured (cloud.triage_model)", crate::config::TRIAGE_SELECTOR));
+            };
+            if self.triage_identity().is_none() {
+                return Err(anyhow!("{}: the provider of {model} is not enabled", crate::config::TRIAGE_SELECTOR));
+            }
+            resolution.target = parse_selector(model);
+            return Ok(resolution);
+        }
+        if !review {
+            return Ok(resolution);
+        }
+        let requested = match &resolution.target {
+            Selector::Cloud => None,
+            Selector::CloudId(id) => Some(id.clone()),
+            _ => return Ok(resolution),
+        };
+        let records = self.providers.snapshot();
+        let query = self.pool_query(request, None);
+        let Some(triage) = self.triage_identity() else { return Ok(resolution) };
+        let same = match crate::providers::resolve_cloud_target(&records, requested.as_deref(), &query) {
+            Ok(target) => canonical_target(&records, &target) == triage,
+            // Unresolvable: the dispatch fails anyway; refuse the spelled-out model.
+            Err(_) => requested.is_some_and(|id| self.cloud_chat.is_triage(&format!("cloud/{id}"))),
+        };
+        if same {
+            return Err(refused());
+        }
+        Ok(resolution)
+    }
+
     pub fn install_cloud_chat(&mut self, cloud_chat: crate::config::CloudChatConfig) {
         self.cloud_chat = cloud_chat;
     }
@@ -919,6 +975,7 @@ impl Router {
             via_subs,
             proxy_review_strict: role == Role::Review,
             cloud_chat_chain: true,
+            review_tagged: header_role == Role::Review,
         };
         self.route_resolved(request, session_id, cwd, user_agent, resolution, true, true, None).await
     }
@@ -963,6 +1020,7 @@ impl Router {
             via_subs: false,
             proxy_review_strict: false,
             cloud_chat_chain: false,
+            review_tagged: true,
         };
         // The reviewer's managed hop honors the caller's strictness flag
         // (v1: `route_with_choice(..., allow_local_fallback=false)`).
@@ -982,8 +1040,31 @@ impl Router {
         self.route_tagged(request, None, String::new(), ua).await
     }
 
+    /// Review-tagged requests route with [`REVIEW_TRAFFIC`] set, so no hop
+    /// planned for them reaches the triage model.
     #[allow(clippy::too_many_arguments)]
     async fn route_resolved(
+        &self,
+        request: ChatCompletionRequest,
+        session_id: Option<String>,
+        cwd: String,
+        user_agent: String,
+        resolution: Resolution,
+        allow_local_fallback: bool,
+        apply_local_rewrite: bool,
+        source: Option<String>,
+    ) -> Result<(ProviderResponse, RouteInfo)> {
+        let review = resolution.review_tagged || resolution.role == Role::Review;
+        let routed = self.route_resolved_inner(request, session_id, cwd, user_agent, resolution, allow_local_fallback, apply_local_rewrite, source);
+        if review && !review_traffic() {
+            REVIEW_TRAFFIC.scope((), routed).await
+        } else {
+            routed.await
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn route_resolved_inner(
         &self,
         mut request: ChatCompletionRequest,
         session_id: Option<String>,
@@ -995,6 +1076,7 @@ impl Router {
         source: Option<String>,
     ) -> Result<(ProviderResponse, RouteInfo)> {
         let start = Instant::now();
+        let resolution = self.triage_route(&request, resolution)?;
         let requested_model = request.model.clone();
         let prompt_excerpt = extract_prompt_excerpt(&request);
         // Conversation id for dashboard grouping: computed from the ORIGINAL
@@ -1844,8 +1926,18 @@ impl Router {
         type Hop = (Option<String>, Option<crate::providers::CloudTarget>, String, String);
         let mut plan: Vec<Hop> = Vec::new();
         let mut dialed: Vec<(String, String)> = exclude.into_iter().collect();
+        // A review never dials the triage model, whichever hop names it.
+        let triage = if review_traffic() { self.triage_identity() } else { None };
+        let is_triage = |target: &crate::providers::CloudTarget| {
+            let hit = triage.as_ref().is_some_and(|key| canonical_target(&records, target) == *key);
+            if hit {
+                warn!(provider = %target.provider_id, model = %target.model, "skipping the triage model for a review");
+            }
+            hit
+        };
         let primary = crate::providers::resolve_cloud_target(&records, cloud_model.as_deref(), &query).ok();
         match &primary {
+            Some(resolved) if is_triage(resolved) => {}
             Some(resolved) if dialed.contains(&(resolved.provider_id.clone(), resolved.model.clone())) => {
                 warn!(provider = %resolved.provider_id, model = %resolved.model, "skipping a target that already failed this request");
             }
@@ -1860,6 +1952,7 @@ impl Router {
         }
         for member in policy.fallback_chain.iter().filter_map(|sel| cloud_chain_member(sel)) {
             match crate::providers::resolve_cloud_target(&records, member.as_deref(), &query) {
+                Ok(resolved) if is_triage(&resolved) => {}
                 Ok(resolved) => {
                     let key = (resolved.provider_id.clone(), resolved.model.clone());
                     if !dialed.contains(&key) {
@@ -2551,10 +2644,43 @@ impl Router {
                 status: None,
             }
         })?;
+        let review = review_traffic();
+        if review && self.is_triage_dial(record, model) {
+            warn!(provider = %record.id, model, "refusing to dial the triage model for a review");
+            return Err(crate::provider::ProviderError {
+                message: format!("the triage route ({}) never serves reviews", crate::config::TRIAGE_SELECTOR),
+                is_backend_fault: false,
+                status: None,
+            });
+        }
         let mut request = request.clone();
         request.model = model.to_string();
-        let forwarded = record.lan_peer.then_some(role);
+        // A review stays a review on the peer (its own triage guard runs),
+        // even when `subs` set the local role.
+        let forwarded = record.lan_peer.then_some(if review { "review" } else { role });
         adapter.chat(request, forwarded).await
+    }
+
+    /// Whether dialing `model` on `record` reaches the triage model: its
+    /// canonical id (an alias counts), or the provider's own `auto` pick when
+    /// the triage model lives on that gateway (it could answer with it).
+    fn is_triage_dial(&self, record: &crate::providers::ProviderRecord, model: &str) -> bool {
+        let Some((provider, triage)) = self.triage_identity() else { return false };
+        if record.id != provider {
+            return false;
+        }
+        let canonical = record.model_match(model).map_or(model, |m| m.id.as_str());
+        canonical == triage || (model == "auto" && record.kind == crate::providers::ProviderKind::Manifest)
+    }
+
+    /// `cloud.triage_model` as (provider, canonical model id), resolved
+    /// strictly against its named, enabled provider (never reinterpreted).
+    fn triage_identity(&self) -> Option<(String, String)> {
+        let Selector::CloudId(id) = parse_selector(self.cloud_chat.triage_model.as_deref()?) else { return None };
+        let (provider, model) = id.split_once('/')?;
+        let record = self.providers.get(provider).filter(|record| record.enabled)?;
+        let canonical = record.model_match(model).map_or_else(|| model.to_string(), |m| m.id.clone());
+        Some((provider.to_string(), canonical))
     }
 
     /// v2 L6 provider Test: one cheap completion probe with the provider's
@@ -2642,6 +2768,15 @@ impl Router {
             } else {
                 compiled
             }
+        };
+        // The model `cloud/triage` actually dials (never for a review).
+        let target = if target == parse_selector(crate::config::TRIAGE_SELECTOR) {
+            match self.cloud_chat.triage_model.as_deref() {
+                Some(model) if header_role != Role::Review => parse_selector(model),
+                _ => return out,
+            }
+        } else {
+            target
         };
         let review_strict = role == Role::Review;
         // Capture before the match consumes the selector.
@@ -3325,6 +3460,17 @@ fn cloud_chain_member(selector: &str) -> Option<Option<String>> {
         Selector::CloudId(model) => Some(Some(model)),
         _ => None,
     }
+}
+
+/// (provider, canonical model id) of a resolved target: an alias names the
+/// same model as its id.
+fn canonical_target(records: &[crate::providers::ProviderRecord], target: &crate::providers::CloudTarget) -> (String, String) {
+    let model = records
+        .iter()
+        .find(|p| p.id == target.provider_id)
+        .and_then(|p| p.model_match(&target.model))
+        .map_or_else(|| target.model.clone(), |m| m.id.clone());
+    (target.provider_id.clone(), model)
 }
 
 /// A disabled record naming a failed cloud hop for `cloud_fallback`.
