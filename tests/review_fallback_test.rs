@@ -232,11 +232,15 @@ impl MockFleet {
                                         } else {
                                             (200, runaway_thinking_sse(&body["model"]))
                                         }
+                                    } else if path.contains("/cpuslow") && path.ends_with("/models") {
+                                        // The gateway lists its model instantly.
+                                        (200, json!({"object":"list","data":[{"id":"cpu-model"}]}).to_string())
                                     } else if path.contains("/cpuslow") {
                                         // An on-demand CPU engine: loads and prefills for
                                         // longer than the whole cloud header budget.
                                         tokio::time::sleep(std::time::Duration::from_secs(14)).await;
-                                        (200, approved_sse(&body["model"]))
+                                        // The gateway serves whichever model fits in memory.
+                                        (200, approved_sse(&json!("cpu-served-model")))
                                     } else if path.contains("/hang") {
                                         // Never sends headers within any cloud budget.
                                         tokio::time::sleep(std::time::Duration::from_secs(600)).await;
@@ -773,6 +777,36 @@ async fn chain_walks_past_a_dead_member() {
         provenance.contains("fell back to cloud/down/model-b, then cloud/deep/model-c"),
         "session must record every hop: {provenance}"
     );
+}
+
+/// Synthetic -> DeepInfra -> CPU for reviews: with both clouds refusing
+/// (quota, credit), the review completes on the slow on-demand CPU engine
+/// at the end of the chain and records the hop that served it.
+#[tokio::test]
+async fn spent_clouds_review_completes_on_the_slow_cpu_engine() {
+    isolate_user_state();
+    let fleet = MockFleet::start().await;
+    let (result, sessions) = run_review(
+        &fleet.url,
+        "cloud/limited/spent-reviewer",
+        config_with_chain(&["cloud/http402/model-b", "cloud/cpu/cpu-model"]),
+        false,
+        None,
+    )
+    .await;
+    assert_eq!(result.status, ReviewStatus::Approved, "{:?}", result.feedback);
+    assert!(
+        fleet.calls().iter().any(|(path, model)| path == "/cpuslow/v1/chat/completions" && model == "cpu-model"),
+        "{:?}",
+        fleet.calls()
+    );
+    let provenance = sessions
+        .get_session(&result.session_id)
+        .unwrap()
+        .review_model
+        .expect("review_model recorded");
+    assert!(provenance.contains("fell back to cloud/http402/model-b, then cloud/cpu/cpu-model"), "{provenance}");
+    assert!(provenance.contains("cpu-served-model"), "the model that answered is recorded: {provenance}");
 }
 
 #[tokio::test]
@@ -1937,7 +1971,7 @@ async fn spent_clouds_complete_on_the_slow_cpu_engine() {
     let started = std::time::Instant::now();
     let (_, info) = proxy_chat(&router, "cloud/limited/model-a").await.expect("the CPU engine serves");
     assert!(started.elapsed() >= std::time::Duration::from_secs(14), "{:?}", started.elapsed());
-    assert_eq!(info.model_key, "cpu-model");
+    assert_eq!(info.model_key, "cpu-served-model", "the model that answered is recorded");
     assert!(info.display().contains("cpu"), "{}", info.display());
     assert!(mock.calls().iter().any(|(path, _)| path.starts_with("/cpuslow/")), "{:?}", mock.calls());
 }
@@ -1990,6 +2024,19 @@ async fn an_auto_routed_local_failure_fails_over_to_the_cloud() {
     let (_, info) = proxy_chat(&router, "auto").await.expect("the cloud stand-in serves");
     assert_eq!(info.model_key, "model-b");
     assert_eq!(info.failed_attempts[0].provider, "llama-swap", "local was tried first: {:?}", info.failed_attempts.iter().map(|f| &f.provider).collect::<Vec<_>>());
+}
+
+/// When every cloud hop and the local fallback fail, the error names the
+/// local failure's cause, not just that it was tried.
+#[tokio::test]
+async fn exhaustion_error_names_the_local_cause() {
+    isolate_user_state();
+    let fleet = MockFleet::start().await;
+    let router = proxy_router(&fleet, format!("{}/oom/v1", fleet.url), &["cloud/http401/model-b"], true, Arc::new(HealthTracker::new()));
+    let error = proxy_chat(&router, "cloud/http402/model-a").await.err().expect("every target failed");
+    let text = format!("{error:#}");
+    assert!(text.contains("every target failed"), "{text}");
+    assert!(text.contains("local fallback (") && text.contains("out of memory"), "{text}");
 }
 
 /// The last target, a local engine that answers 200 and closes without

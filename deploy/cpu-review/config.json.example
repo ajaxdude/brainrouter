@@ -1,0 +1,17 @@
+{
+  "listen_port": 8740,
+  "engine_port": 8741,
+  "unit": "cpu-review-llm",
+  "server_bin": "~/ai/ik_llama.cpp/build/bin/llama-server",
+  "threads": 16,
+  "ctx": 32768,
+  "floor_gib": 8,
+  "idle_secs": 600,
+  "ready_secs": 300,
+  "block_file": "~/.config/cpu-review/block",
+  "models": [
+    {"alias": "qwen3-coder-next-iq4kss", "path": "/data/models/cpu-review/Qwen3-Coder-Next-IQ4_KSS.gguf", "kv_gib": 4},
+    {"alias": "gpt-oss-20b", "path": "/data/models/cpu-review/gpt-oss-20b-F16.gguf", "kv_gib": 2},
+    {"alias": "glm-4.7-flash-iq5k", "path": "/data/models/cpu-review/GLM-4.7-Flash-IQ5_K.gguf", "kv_gib": 4}
+  ]
+}

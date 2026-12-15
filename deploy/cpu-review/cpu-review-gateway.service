@@ -1,0 +1,11 @@
+[Unit]
+Description=On-demand gateway for the CPU review LLM (brainrouter cloud/cpu, last fallback)
+
+[Service]
+Environment=CPU_REVIEW_CONFIG=%h/.config/cpu-review/config.json
+ExecStart=/usr/bin/python3 %h/.local/bin/cpu-review-gateway.py
+Restart=always
+RestartSec=2
+
+[Install]
+WantedBy=default.target

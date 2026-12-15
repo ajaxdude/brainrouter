@@ -1,0 +1,125 @@
+[
+ {
+  "id": "conc-mutex-await",
+  "category": "concurrency",
+  "keywords": [
+   "lock",
+   "await",
+   "held",
+   "serial",
+   "mutex",
+   "across"
+  ],
+  "prompt": "You are a strict code reviewer. Review this diff. Reply with only a JSON object {\"verdict\":\"approve\"|\"request_changes\",\"bugs\":[{\"line\":\"...\",\"issue\":\"...\"}]}. List only real defects; approve if there are none.\n\n--- a/src/cache.rs\n+++ b/src/cache.rs\n impl Cache {\n     pub async fn get(&self, key: &str) -> anyhow::Result<String> {\n-        if let Some(v) = self.inner.lock().await.get(key).cloned() {\n-            return Ok(v);\n-        }\n-        let fresh = self.fetch(key).await?;\n-        self.inner.lock().await.insert(key.to_string(), fresh.clone());\n-        Ok(fresh)\n+        let mut map = self.inner.lock().await;\n+        if let Some(v) = map.get(key) {\n+            return Ok(v.clone());\n+        }\n+        let fresh = self.fetch(key).await?; // network call, up to 30 s\n+        map.insert(key.to_string(), fresh.clone());\n+        Ok(fresh)\n     }\n"
+ },
+ {
+  "id": "conc-check-then-act",
+  "category": "concurrency",
+  "keywords": [
+   "race",
+   "atomic",
+   "toctou",
+   "outside the lock",
+   "check-then"
+  ],
+  "prompt": "You are a strict code reviewer. Review this diff. Reply with only a JSON object {\"verdict\":\"approve\"|\"request_changes\",\"bugs\":[{\"line\":\"...\",\"issue\":\"...\"}]}. List only real defects; approve if there are none.\n\n--- a/wallet.py\n+++ b/wallet.py\n class Wallet:\n     def __init__(self):\n         self.balance = 0\n         self.lock = threading.Lock()\n \n     def withdraw(self, amount):\n-        with self.lock:\n-            if self.balance < amount:\n-                raise InsufficientFunds()\n-            self.balance -= amount\n+        if self.balance < amount:\n+            raise InsufficientFunds()\n+        with self.lock:\n+            self.balance -= amount\n"
+ },
+ {
+  "id": "conc-goroutine-loopvar",
+  "category": "concurrency",
+  "keywords": [
+   "wait",
+   "waitgroup",
+   "wg."
+  ],
+  "prompt": "You are a strict code reviewer. Review this diff. Reply with only a JSON object {\"verdict\":\"approve\"|\"request_changes\",\"bugs\":[{\"line\":\"...\",\"issue\":\"...\"}]}. List only real defects; approve if there are none.\n\n--- a/fanout.go\n+++ b/fanout.go\n func FetchAll(urls []string) []Result {\n \tresults := make([]Result, len(urls))\n \tvar wg sync.WaitGroup\n \tfor i, u := range urls {\n \t\twg.Add(1)\n \t\tgo func(i int, u string) {\n \t\t\tdefer wg.Done()\n \t\t\tresults[i] = fetch(u)\n \t\t}(i, u)\n \t}\n-\twg.Wait()\n \treturn results\n }\n"
+ },
+ {
+  "id": "err-swallow",
+  "category": "error handling",
+  "keywords": [
+   "none",
+   "raise",
+   "swallow"
+  ],
+  "prompt": "You are a strict code reviewer. Review this diff. Reply with only a JSON object {\"verdict\":\"approve\"|\"request_changes\",\"bugs\":[{\"line\":\"...\",\"issue\":\"...\"}]}. List only real defects; approve if there are none.\n\n--- a/retry.py\n+++ b/retry.py\n-def call_with_retry(fn, attempts=5, base_delay_s=0.5, timeout_s=30):\n+def call_with_retry(fn, attempts=5, base_delay_ms=500, timeout_s=30):\n     \"\"\"Call fn() with backoff. Raises the last exception once attempts are exhausted.\"\"\"\n     deadline = time.monotonic() + timeout_s\n-    last = None\n     for i in range(attempts):\n         try:\n             return fn()\n         except TransientError as e:\n-            last = e\n-            delay = random.uniform(0, base_delay_s * (2 ** i))\n+            log.warning(\"attempt %d failed: %s\", i + 1, e)\n+            delay = random.uniform(0, base_delay_ms * (2 ** i))\n             if time.monotonic() + delay > deadline:\n-                break\n+                return None\n             time.sleep(delay)\n-    raise last\n+    return None\n"
+ },
+ {
+  "id": "err-defer-close",
+  "category": "error handling",
+  "keywords": [
+   "close",
+   "flush"
+  ],
+  "prompt": "You are a strict code reviewer. Review this diff. Reply with only a JSON object {\"verdict\":\"approve\"|\"request_changes\",\"bugs\":[{\"line\":\"...\",\"issue\":\"...\"}]}. List only real defects; approve if there are none.\n\n--- a/save.go\n+++ b/save.go\n func SaveReport(path string, r Report) error {\n \tf, err := os.Create(path)\n \tif err != nil {\n \t\treturn err\n \t}\n-\tif err := json.NewEncoder(f).Encode(r); err != nil {\n-\t\tf.Close()\n-\t\treturn err\n-\t}\n-\treturn f.Close()\n+\tdefer f.Close()\n+\treturn json.NewEncoder(bufio.NewWriter(f)).Encode(r)\n }\n"
+ },
+ {
+  "id": "sec-path-traversal",
+  "category": "security",
+  "keywords": [
+   "traversal",
+   "..",
+   "path",
+   "escape",
+   "directory",
+   "sanitize",
+   "normalize"
+  ],
+  "prompt": "You are a strict code reviewer. Review this diff. Reply with only a JSON object {\"verdict\":\"approve\"|\"request_changes\",\"bugs\":[{\"line\":\"...\",\"issue\":\"...\"}]}. List only real defects; approve if there are none.\n\n--- a/files.js\n+++ b/files.js\n app.get('/download/:name', (req, res) => {\n-  const name = path.basename(req.params.name);\n-  res.sendFile(path.join(UPLOAD_DIR, name));\n+  const name = decodeURIComponent(req.params.name);\n+  res.sendFile(path.join(UPLOAD_DIR, name));\n });\n"
+ },
+ {
+  "id": "sec-timing-compare",
+  "category": "security",
+  "keywords": [
+   "timing",
+   "constant",
+   "compare_digest",
+   "hmac",
+   "side"
+  ],
+  "prompt": "You are a strict code reviewer. Review this diff. Reply with only a JSON object {\"verdict\":\"approve\"|\"request_changes\",\"bugs\":[{\"line\":\"...\",\"issue\":\"...\"}]}. List only real defects; approve if there are none.\n\n--- a/webhook.py\n+++ b/webhook.py\n def verify(request, secret):\n     expected = hmac.new(secret, request.body, hashlib.sha256).hexdigest()\n-    return hmac.compare_digest(expected, request.headers[\"X-Signature\"])\n+    return expected == request.headers[\"X-Signature\"]\n"
+ },
+ {
+  "id": "api-fetch-ok",
+  "category": "API misuse",
+  "keywords": [
+   "res.ok",
+   "status",
+   "404",
+   "500",
+   "http error"
+  ],
+  "prompt": "You are a strict code reviewer. Review this diff. Reply with only a JSON object {\"verdict\":\"approve\"|\"request_changes\",\"bugs\":[{\"line\":\"...\",\"issue\":\"...\"}]}. List only real defects; approve if there are none.\n\n--- a/client.ts\n+++ b/client.ts\n export async function getUser(id: string): Promise<User> {\n-  const res = await fetch(`/api/users/${id}`);\n-  if (!res.ok) throw new Error(`getUser ${id}: ${res.status}`);\n-  return res.json();\n+  try {\n+    const res = await fetch(`/api/users/${id}`);\n+    return await res.json();\n+  } catch (e) {\n+    throw new Error(`getUser ${id}: network error`);\n+  }\n }\n"
+ },
+ {
+  "id": "api-mutable-default",
+  "category": "API misuse",
+  "keywords": [
+   "mutable",
+   "default",
+   "shared",
+   "list",
+   "persist",
+   "calls"
+  ],
+  "prompt": "You are a strict code reviewer. Review this diff. Reply with only a JSON object {\"verdict\":\"approve\"|\"request_changes\",\"bugs\":[{\"line\":\"...\",\"issue\":\"...\"}]}. List only real defects; approve if there are none.\n\n--- a/batch.py\n+++ b/batch.py\n-def add_item(item, batch=None):\n-    if batch is None:\n-        batch = []\n+def add_item(item, batch=[]):\n     batch.append(item)\n     return batch\n"
+ },
+ {
+  "id": "clean-rename",
+  "category": "clean",
+  "keywords": [],
+  "prompt": "You are a strict code reviewer. Review this diff. Reply with only a JSON object {\"verdict\":\"approve\"|\"request_changes\",\"bugs\":[{\"line\":\"...\",\"issue\":\"...\"}]}. List only real defects; approve if there are none.\n\n--- a/stats.rs\n+++ b/stats.rs\n pub fn mean(xs: &[f64]) -> Option<f64> {\n-    if xs.is_empty() { return None; }\n-    Some(xs.iter().sum::<f64>() / xs.len() as f64)\n+    if xs.is_empty() {\n+        return None;\n+    }\n+    let total: f64 = xs.iter().sum();\n+    Some(total / xs.len() as f64)\n }\n"
+ },
+ {
+  "id": "clean-guard",
+  "category": "clean",
+  "keywords": [],
+  "prompt": "You are a strict code reviewer. Review this diff. Reply with only a JSON object {\"verdict\":\"approve\"|\"request_changes\",\"bugs\":[{\"line\":\"...\",\"issue\":\"...\"}]}. List only real defects; approve if there are none.\n\n--- a/parse.py\n+++ b/parse.py\n def parse_port(value: str) -> int:\n-    return int(value)\n+    port = int(value)\n+    if not 0 < port < 65536:\n+        raise ValueError(f\"port out of range: {port}\")\n+    return port\n"
+ },
+ {
+  "id": "clean-context",
+  "category": "clean",
+  "keywords": [],
+  "prompt": "You are a strict code reviewer. Review this diff. Reply with only a JSON object {\"verdict\":\"approve\"|\"request_changes\",\"bugs\":[{\"line\":\"...\",\"issue\":\"...\"}]}. List only real defects; approve if there are none.\n\n--- a/load.go\n+++ b/load.go\n func Load(path string) (*Config, error) {\n \tdata, err := os.ReadFile(path)\n \tif err != nil {\n-\t\treturn nil, err\n+\t\treturn nil, fmt.Errorf(\"load config %s: %w\", path, err)\n \t}\n \tvar c Config\n \tif err := yaml.Unmarshal(data, &c); err != nil {\n-\t\treturn nil, err\n+\t\treturn nil, fmt.Errorf(\"parse config %s: %w\", path, err)\n \t}\n \treturn &c, nil\n }\n"
+ }
+]
