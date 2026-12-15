@@ -15,6 +15,8 @@ here. The gateway itself is tiny and always on:
 - If no model fits, or a block file exists (an operator's GPU window), the
   request gets a clear 503 and nothing is loaded.
 - An idle reaper stops the engine after `idle_secs` without requests.
+- GET /status shows, without starting anything, what a request would get
+  now: blocked, serving, or which model fits MemAvailable (or why none does).
 
 Config: JSON at $CPU_REVIEW_CONFIG (default ~/.config/cpu-review/config.json).
 """
@@ -41,7 +43,8 @@ for _model in MODELS:
     _bad = [a for a in _model.get("args", []) if a.split("=")[0] in RESERVED_FLAGS]
     if _bad:
         raise SystemExit(f"model {_model['alias']}: args may not set {_bad}")
-BLOCK_FILE = os.path.expanduser(CFG.get("block_file", "~/.config/cpu-review/block"))
+# Relative paths are under $HOME, as for the installer.
+BLOCK_FILE = os.path.join(os.path.expanduser("~"), os.path.expanduser(CFG.get("block_file", "~/.config/cpu-review/block")))
 MEMINFO = CFG.get("meminfo", "/proc/meminfo")
 SYSTEMCTL = CFG.get("systemctl", ["systemctl", "--user"])
 SYSTEMD_RUN = CFG.get("systemd_run", ["systemd-run", "--user"])
@@ -114,6 +117,64 @@ def need_gib(model):
     return model_bytes(model["path"]) / 2**30 + float(model.get("kv_gib", 4)) + FLOOR_GIB
 
 
+def admission(every=False):
+    """(MemAvailable GiB, first fitting (model, need) or None, refusals, per-model rows).
+
+    Stops at the first fit unless `every` (the operator view): a later,
+    unused entry never affects a request."""
+    avail = mem_available_gib()
+    choice, refused, rows = None, [], []
+    for model in MODELS:
+        try:
+            need = need_gib(model)
+        except OSError as e:
+            refused.append(f"{model['alias']} unreadable ({e.strerror})")
+            rows.append({"alias": model["alias"], "fits": False, "error": e.strerror})
+            continue
+        fits = avail >= need
+        rows.append({"alias": model["alias"], "need_gib": round(need, 1), "fits": fits})
+        if fits and choice is None:
+            choice = (model, need)
+            if not every:
+                break
+        elif not fits:
+            refused.append(f"{model['alias']} needs {need:.1f} GiB")
+    return avail, choice, refused, rows
+
+
+def refusal(avail, refused):
+    return (f"CPU review engine not started: MemAvailable {avail:.1f} GiB "
+            f"(floor {FLOOR_GIB:.0f} GiB) fits no model: " + "; ".join(refused))
+
+
+def blocked_reason():
+    try:
+        return open(BLOCK_FILE).read().strip() or "blocked by operator"
+    except FileNotFoundError:
+        return None
+
+
+def status():
+    """Operator view: what a request would get right now. Starts nothing."""
+    serving, active = engine_alias(), unit_active()
+    avail, choice, refused, rows = admission(every=True)
+    blocked = blocked_reason()
+    if blocked:
+        state = f"blocked: {blocked} ({BLOCK_FILE}); no engine will start"
+    elif serving:
+        state = f"serving {serving}"
+    elif active:
+        state = "engine loading"
+    elif choice:
+        state = f"ready: a request would start {choice[0]['alias']} (needs {choice[1]:.1f} GiB)"
+    else:
+        state = "refusing: " + refusal(avail, refused)
+    return {"state": state, "blocked": blocked, "block_file": BLOCK_FILE, "serving": serving, "unit_active": active,
+            "mem_available_gib": round(avail, 1), "floor_gib": FLOOR_GIB,
+            "would_start": choice[0]["alias"] if choice and not (blocked or serving or active) else None,
+            "models": rows}
+
+
 def start_engine(model):
     argv = [SERVER_BIN, "-m", os.path.expanduser(model["path"]), "--alias", model["alias"],
             "--host", "127.0.0.1", "--port", str(UPSTREAM), "-t", THREADS, "-c", CTX,
@@ -142,29 +203,18 @@ def ensure_engine():
     with start_lock:
         # Checked under the lock: a request queued behind a start still sees
         # a block the operator set meanwhile.
-        if os.path.exists(BLOCK_FILE):
-            reason = open(BLOCK_FILE).read().strip() or "blocked by operator"
+        reason = blocked_reason()
+        if reason:
             return None, f"CPU review engine unavailable: {reason} ({BLOCK_FILE})"
         deadline = time.time() + READY_SECS
         alias = engine_alias()
         if alias:
             return alias, None
         if not unit_active():
-            avail = mem_available_gib()
-            choice, refused = None, []
-            for model in MODELS:
-                try:
-                    need = need_gib(model)
-                except OSError as e:
-                    refused.append(f"{model['alias']} unreadable ({e.strerror})")
-                    continue
-                if avail >= need:
-                    choice = model
-                    break
-                refused.append(f"{model['alias']} needs {need:.1f} GiB")
-            if choice is None:
-                return None, (f"CPU review engine not started: MemAvailable {avail:.1f} GiB "
-                              f"(floor {FLOOR_GIB:.0f} GiB) fits no model: " + "; ".join(refused))
+            avail, admitted, refused, _ = admission()
+            if admitted is None:
+                return None, refusal(avail, refused)
+            choice, need = admitted
             log(f"starting {choice['alias']} (MemAvailable {avail:.1f} GiB, needs {need:.1f})")
             code, err = start_engine(choice)
             if code != 0:
@@ -256,6 +306,8 @@ class Handler(http.server.BaseHTTPRequestHandler):
         elif path in ("/health", "/v1/health"):
             # The gateway's own health: never waits on the engine.
             self.send_json(200, {"status": "ok"})
+        elif path in ("/status", "/v1/status"):
+            self.send_json(200, status())
         else:
             self.send_json(404, {"error": {"message": f"not found: {path}"}})
 
