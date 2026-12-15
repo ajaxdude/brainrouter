@@ -105,10 +105,22 @@ pub struct CloudChatExhausted {
     pub hops: Vec<(String, String)>,
     pub rate_limited: bool,
     pub retry_after_secs: u64,
+    /// Nothing was dialed because no configured cloud selector resolves to a
+    /// target (`hops` holds each selector and its reason code): a retry
+    /// cannot succeed until the config or provider registry changes.
+    pub no_target: bool,
 }
 
 impl std::fmt::Display for CloudChatExhausted {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        if self.no_target {
+            write!(f, "no cloud route target resolves; nothing was dialed:")?;
+            for (i, (selector, reason)) in self.hops.iter().enumerate() {
+                let sep = if i == 0 { " " } else { "; " };
+                write!(f, "{sep}`{selector}`: {reason}")?;
+            }
+            return Ok(());
+        }
         write!(f, "every cloud route failed (local fallback is off for cloud chat):")?;
         for (i, (provider, reason)) in self.hops.iter().enumerate() {
             let sep = if i == 0 { " " } else { "; " };
@@ -1942,7 +1954,21 @@ impl Router {
         // (selector, pinned target, provider id, model) per hop.
         type Hop = (Option<String>, Option<crate::providers::CloudTarget>, String, String);
         let mut plan: Vec<Hop> = Vec::new();
+        let exclude_none = exclude.is_none();
         let steps = plan_cloud_chat(&records, cloud_model.as_deref(), &policy.fallback_chain, &query, triage.as_ref(), exclude);
+        let no_planned = steps.iter().all(|step| step.outcome != PlanOutcome::Planned);
+        // (position, reason code) per step for a no-target answer: the
+        // request selector and config are never echoed (`chain[i]` indexes
+        // `cloud.fallback_chain`).
+        let unresolved: Vec<(String, String)> = steps
+            .iter()
+            .enumerate()
+            .map(|(index, step)| {
+                let position = if step.primary { "primary".to_string() } else { format!("chain[{}]", index - 1) };
+                let code = serde_json::to_value(step.outcome).ok().and_then(|v| v.as_str().map(str::to_string)).unwrap_or_default();
+                (position, code)
+            })
+            .collect();
         for step in steps {
             match (step.outcome, &step.target, &step.error) {
                 (PlanOutcome::Triage, Some(target), _) => {
@@ -1971,6 +1997,37 @@ impl Router {
                 _ => {}
             }
         }
+        // No selector resolves and none would surface its own error (an
+        // explicit selector does while any cloud provider is enabled): answer
+        // before any dial, distinctly from a walk that failed.
+        let local_hop = allow_local_fallback && policy.local_fallback;
+        // Not inside a stand-in walk (a primary was dialed), and decided on
+        // one live registry snapshot, as the primary's dispatch would: a
+        // provider enabled since the plan's snapshot still gets its dial, and
+        // an explicit selector keeps its own error while any cloud provider
+        // is enabled.
+        let live_no_target = || {
+            let records = self.providers.snapshot();
+            let triage = if review_traffic() { triage_identity_in(&records, self.cloud_chat.triage_model.as_deref()) } else { None };
+            // A stop-mode budget recovers at month rollover: a target it
+            // hides keeps the retryable answer.
+            let mut query = self.pool_query(&request, None);
+            query.over_budget.clear();
+            query.never = triage.clone().into_iter().collect();
+            let explicit_error = cloud_model.is_some() && records.iter().any(|p| p.enabled && !p.lan_peer);
+            !explicit_error
+                && plan_cloud_chat(&records, cloud_model.as_deref(), &policy.fallback_chain, &query, triage.as_ref(), None)
+                    .iter()
+                    .all(|step| step.outcome != PlanOutcome::Planned)
+        };
+        if exclude_none && walk_until.is_none() && !local_hop && no_planned && live_no_target() {
+            return Err(anyhow::Error::new(CloudChatExhausted {
+                hops: unresolved,
+                rate_limited: false,
+                retry_after_secs: 0,
+                no_target: true,
+            }));
+        }
         if plan.is_empty() {
             return Err(anyhow!("no cloud target is left: every one already failed this request"));
         }
@@ -1986,7 +2043,6 @@ impl Router {
             .iter()
             .map(|(_, _, provider, _)| self.providers.get(provider).is_some_and(|record| record.lan_peer))
             .collect();
-        let local_hop = allow_local_fallback && policy.local_fallback;
         // No local hop: the whole walk shares one header budget, split over
         // the hops still to dial, so exhaustion is a real status code.
         let walk_started = tokio::time::Instant::now();
@@ -2172,6 +2228,7 @@ impl Router {
             rate_limited,
             // An open breaker stays open for its 60 s cooldown.
             retry_after_secs: if circuit_open { 60 } else { 30 },
+            no_target: false,
         }))
     }
 
@@ -3193,6 +3250,8 @@ impl Router {
                 // exhausted error the caller sees).
                 if let Some(exhausted) = cloud_error.downcast_mut::<CloudChatExhausted>() {
                     exhausted.hops.insert(0, (failed_provider.to_string(), format!("{primary_error:#}")));
+                    // The primary was dialed: a walk with a real failure.
+                    exhausted.no_target = false;
                     // A rate-limited primary makes the whole walk rate-limited.
                     exhausted.rate_limited |= match primary_error.downcast_ref::<CloudReviewerUnavailable>() {
                         Some(unavailable) => unavailable.rate_limited,
@@ -3703,6 +3762,13 @@ fn log_pimp_route(trace: &crate::provider::fault_inject::PimpTrace, result: &Res
             // An exhausted walk keeps its hops: each is recorded, then the
             // outcome with the status the caller gets.
             let exhausted = error.downcast_ref::<CloudChatExhausted>();
+            if exhausted.is_some_and(|e| e.no_target) {
+                // Nothing was dialed: no hop records, one outcome.
+                let _ = crate::provider::fault_inject::take_failed_hops();
+                warn!(seat, request_id, row, head, outcome = "error", reason = "no_route_target", rate_limited = false, "pimp hop");
+                crate::provider::fault_inject::record("error", Some(trace), serde_json::json!({"reason": "no_route_target", "rate_limited": false}));
+                return;
+            }
             let hops = crate::provider::fault_inject::take_failed_hops().unwrap_or_else(|| {
                 exhausted
                     .map(|e| e.hops.iter().map(|(provider, reason)| (provider.clone(), None, reason.clone())).collect())

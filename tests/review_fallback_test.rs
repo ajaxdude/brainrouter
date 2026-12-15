@@ -1701,11 +1701,58 @@ async fn exhausted_cloud_chat_errors_with_retry_after_instead_of_running_locally
         .expect("typed exhaustion error");
     assert!(exhausted.rate_limited, "the gateway hop was a 429");
     assert!(exhausted.retry_after_secs > 0);
+    assert!(!exhausted.no_target, "dialed hops failed: a retryable exhaustion");
     assert_eq!(exhausted.hops.len(), 2);
     assert!(
         calls.iter().all(|(path, _)| !path.starts_with("/local")),
         "cloud chat must never dial the local engine: {calls:?}"
     );
+}
+
+/// A cloud chat whose primary and chain members all fail to resolve dials
+/// nothing and answers a deterministic no-target error (no retry hint);
+/// one resolvable member keeps the ordinary walk.
+#[tokio::test]
+async fn a_cloud_chat_with_no_resolvable_target_dials_nothing() {
+    isolate_user_state();
+    let fleet_srv = MockFleet::start().await;
+    let chain = ["cloud/deep/deepseek-v4", "cloud/cpu/cpu-review"];
+    let route = |providers: Vec<ProviderRecord>, model: &'static str| {
+        let cards = Arc::new(RoleCardStore::memory(Default::default()));
+        let mut router = build_router(&fleet_srv.url, cards, Arc::new(HealthTracker::new()), Arc::new(ProviderStore::in_memory_with(providers)));
+        router.install_cloud_chat(brainrouter::config::CloudChatConfig {
+            fallback_chain: chain.iter().map(|sel| sel.to_string()).collect(),
+            local_fallback: false,
+            ..Default::default()
+        });
+        async move { proxy_chat(&router, model).await }
+    };
+    for model in ["cloud", "cloud/synthetic/hf:x"] {
+        let error = route(Vec::new(), model).await.err().expect("nothing resolves");
+        let exhausted = error.downcast_ref::<brainrouter::router::CloudChatExhausted>().expect("typed");
+        assert!(exhausted.no_target && !exhausted.rate_limited, "{exhausted}");
+        assert_eq!(exhausted.retry_after_secs, 0);
+        let hops: Vec<(&str, &str)> = exhausted.hops.iter().map(|(at, code)| (at.as_str(), code.as_str())).collect();
+        assert_eq!(hops, [("primary", "unresolved"), ("chain[0]", "unresolved"), ("chain[1]", "unresolved")]);
+        assert!(!exhausted.to_string().contains("synthetic"), "the request selector is never echoed: {exhausted}");
+    }
+    assert!(fleet_srv.calls().is_empty(), "nothing is dialed: {:?}", fleet_srv.calls());
+    // A Pimp-tagged request records one no_route_target outcome, no hops.
+    let trace = pimp_trace("nt-seat", "req-nt", "R9", "0123456789abcdef0123456789abcdef01234567");
+    assert!(brainrouter::provider::fault_inject::with_pimp_scope(Some(trace), route(Vec::new(), "cloud")).await.is_err());
+    let records: Vec<Value> = std::fs::read_to_string(brainrouter::provider::fault_inject::trace_path())
+        .unwrap()
+        .lines()
+        .map(|line| serde_json::from_str::<Value>(line).unwrap())
+        .filter(|record| record["request_id"] == "req-nt")
+        .collect();
+    assert_eq!(records.len(), 1, "{records:?}");
+    assert_eq!((&records[0]["event"], &records[0]["reason"]), (&json!("error"), &json!("no_route_target")));
+    // The primary resolves to nothing but a chain member does: the walk runs.
+    let (_, info) = route(vec![record("deep", format!("{}/deep/v1", fleet_srv.url))], "cloud")
+        .await
+        .expect("the resolvable member serves");
+    assert_eq!(info.provider.as_deref(), Some("deep"));
 }
 
 #[tokio::test]

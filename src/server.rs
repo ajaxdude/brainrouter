@@ -318,9 +318,33 @@ fn swap_busy_response(error: &anyhow::Error) -> Option<Response<Full<Bytes>>> {
     ))
 }
 
+/// Error code and `x-brainrouter-error` value for a cloud chat with no
+/// resolvable target (nothing dialed; retrying cannot help).
+pub const NO_ROUTE_TARGET: &str = "no_route_target";
+
 /// Every cloud hop failed and cloud chat may not run locally: 429 when a hop
 /// was rate limited, else 503, with `Retry-After` either way.
 pub(crate) fn cloud_exhausted_response(exhausted: &crate::router::CloudChatExhausted) -> Response<Full<Bytes>> {
+    if exhausted.no_target {
+        // Still 503 for compatibility, but deterministic: no Retry-After, and
+        // a stable code clients can stop retrying on (unmodified clients
+        // that retry every 503 still will).
+        let mut response = json_response(
+            StatusCode::SERVICE_UNAVAILABLE,
+            &serde_json::json!({
+                "error": {
+                    "message": exhausted.to_string(),
+                    "type": "service_unavailable",
+                    "code": NO_ROUTE_TARGET,
+                    "retryable": false,
+                }
+            }),
+        );
+        response
+            .headers_mut()
+            .insert("x-brainrouter-error", hyper::header::HeaderValue::from_static(NO_ROUTE_TARGET));
+        return response;
+    }
     let status = if exhausted.rate_limited {
         StatusCode::TOO_MANY_REQUESTS
     } else {
@@ -349,10 +373,14 @@ pub(crate) fn anthropic_cloud_exhausted_response(
 ) -> Response<Full<Bytes>> {
     let mut response = cloud_exhausted_response(exhausted);
     let kind = if exhausted.rate_limited { "rate_limit_error" } else { "overloaded_error" };
-    let body = serde_json::json!({
+    let mut body = serde_json::json!({
         "type": "error",
         "error": { "type": kind, "message": exhausted.to_string() },
     });
+    if exhausted.no_target {
+        body["error"]["code"] = serde_json::json!(NO_ROUTE_TARGET);
+        body["error"]["retryable"] = serde_json::json!(false);
+    }
     *response.body_mut() = Full::new(Bytes::from(body.to_string()));
     response
 }
@@ -6251,10 +6279,32 @@ mod tests {
                 hops: vec![("synthetic".into(), "429".into())],
                 rate_limited,
                 retry_after_secs: 30,
+                no_target: false,
             });
             assert_eq!(response.status().as_u16(), status);
             assert_eq!(response.headers()["retry-after"], "30");
         }
+    }
+
+    #[test]
+    fn a_no_target_answer_is_a_503_without_retry_after() {
+        let exhausted = crate::router::CloudChatExhausted {
+            hops: vec![("cloud".into(), "unresolved".into())],
+            rate_limited: false,
+            retry_after_secs: 0,
+            no_target: true,
+        };
+        for response in [cloud_exhausted_response(&exhausted), anthropic_cloud_exhausted_response(&exhausted)] {
+            assert_eq!(response.status().as_u16(), 503);
+            assert!(response.headers().get("retry-after").is_none());
+            assert_eq!(response.headers()["x-brainrouter-error"], NO_ROUTE_TARGET);
+        }
+        let body = futures_util::FutureExt::now_or_never(http_body_util::BodyExt::collect(cloud_exhausted_response(&exhausted).into_body()))
+            .unwrap()
+            .unwrap()
+            .to_bytes();
+        let body: serde_json::Value = serde_json::from_slice(&body).unwrap();
+        assert_eq!((&body["error"]["code"], &body["error"]["retryable"]), (&serde_json::json!(NO_ROUTE_TARGET), &serde_json::json!(false)));
     }
 
     #[tokio::test(start_paused = true)]
@@ -6319,6 +6369,7 @@ mod tests {
             hops: vec![("synthetic".into(), "429".into())],
             rate_limited: true,
             retry_after_secs: 60,
+            no_target: false,
         });
         assert_eq!(response.status().as_u16(), 429);
         assert_eq!(response.headers()["retry-after"], "60");
