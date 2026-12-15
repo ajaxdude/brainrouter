@@ -1,14 +1,15 @@
 #!/bin/bash
 # Usage: run.sh <gguf> <label> '<extra request JSON fields>' [server args...]
 # e.g. run.sh GLM.gguf glm-nothink '{"chat_template_kwargs":{"enable_thinking":false}}'
-# Check MemAvailable >= model + 12 GiB first; refuses otherwise.
+# Runs at nice 19 on THREADS (default 8) so a live voyage keeps its CPU.
+# Check MemAvailable >= model + 12 GiB (KV + 8 GiB headroom) first; refuses otherwise.
 set -u
 M=$1; L=$2; EXTRA=$3; shift 3
 HERE=$(cd "$(dirname "$0")" && pwd); OUT=/data/models/cpu-review/bake10/$L; mkdir -p "$OUT"
 need=$(( $(stat -c %s "$M") / 1073741824 + 12 ))
 avail=$(awk '/MemAvailable/{print int($2/1048576)}' /proc/meminfo)
 [ "$avail" -ge "$need" ] || { echo "MemAvailable ${avail} GiB < ${need}: refusing"; exit 1; }
-~/ai/ik_llama.cpp/build/bin/llama-server -m "$M" --alias "$L" --host 127.0.0.1 --port 8751 -t 16 -c 32768 --parallel 1 --jinja "$@" > "$OUT/server.log" 2>&1 &
+nice -n 19 ~/ai/ik_llama.cpp/build/bin/llama-server -m "$M" --alias "$L" --host 127.0.0.1 --port 8751 -t ${THREADS:-8} -c 32768 --parallel 1 --jinja "$@" > "$OUT/server.log" 2>&1 &
 SP=$!; trap 'kill $SP 2>/dev/null' EXIT
 until curl -sf http://127.0.0.1:8751/health >/dev/null; do sleep 0.5; kill -0 $SP || exit 1; done
 python3 - "$HERE/cases.json" "$OUT" "$EXTRA" <<'PY'
