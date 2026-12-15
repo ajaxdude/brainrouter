@@ -406,6 +406,11 @@ fn fleet_records(url: &str) -> Vec<ProviderRecord> {
         // on a dead port (the listener was closed — connect-refused).
         record_with("peerup", format!("{url}/syn/v1"), true),
         record_with("peerdead", "http://127.0.0.1:9/v1".into(), true),
+        // Healthy Synthetic stand-ins for the operator fault-injection drills
+        // (one per test: the drill files are shared by the test process).
+        record("injdispatch", format!("{url}/syn/v1")),
+        record("injmid", format!("{url}/syn/v1")),
+        record("injnone", format!("{url}/syn/v1")),
         // An on-demand CPU fallback engine (slow first output).
         record_with("cpu", format!("{url}/cpuslow/v1"), true),
     ]
@@ -777,6 +782,67 @@ async fn chain_walks_past_a_dead_member() {
         provenance.contains("fell back to cloud/down/model-b, then cloud/deep/model-c"),
         "session must record every hop: {provenance}"
     );
+}
+
+fn drill_file(provider: &str) -> std::path::PathBuf {
+    let dir = std::path::PathBuf::from(std::env::var_os("XDG_CONFIG_HOME").expect("isolated")).join("brainrouter");
+    std::fs::create_dir_all(&dir).unwrap();
+    dir.join(format!("inject-429-{provider}"))
+}
+
+async fn drill_review(provider: &str) -> (brainrouter::review::RequestReviewResult, String, Vec<(String, String)>) {
+    let fleet = MockFleet::start().await;
+    let (result, sessions) = run_review(
+        &fleet.url,
+        &format!("cloud/{provider}/reviewer"),
+        config_with_chain(&["cloud/deep/model-b"]),
+        false,
+        None,
+    )
+    .await;
+    let provenance = sessions.get_session(&result.session_id).unwrap().review_model.unwrap_or_default();
+    (result, provenance, fleet.calls())
+}
+
+/// Operator drill: `inject-429-<provider>` holding 1 fails the next request
+/// to that provider with a 429 before it is sent; the review completes on
+/// the next chain member, records it, and the drill file is consumed.
+#[tokio::test]
+async fn an_injected_429_fails_over_and_is_consumed() {
+    isolate_user_state();
+    let file = drill_file("injdispatch");
+    std::fs::write(&file, "1\n").unwrap();
+    let (result, provenance, calls) = drill_review("injdispatch").await;
+    assert_eq!(result.status, ReviewStatus::Approved, "{:?}", result.feedback);
+    assert_eq!(calls, vec![("/deep/v1/chat/completions".to_string(), "model-b".into())], "the injected hop is never sent");
+    assert!(provenance.contains("fell back to cloud/deep/model-b"), "{provenance}");
+    assert!(!file.exists(), "the drill count is consumed");
+}
+
+/// `1 mid`: the request reaches the provider, then a 429 quota frame arrives
+/// mid-stream; the review still completes on the next chain member.
+#[tokio::test]
+async fn an_injected_mid_stream_429_fails_over() {
+    isolate_user_state();
+    let file = drill_file("injmid");
+    std::fs::write(&file, "1 mid\n").unwrap();
+    let (result, provenance, calls) = drill_review("injmid").await;
+    assert_eq!(result.status, ReviewStatus::Approved, "{:?}", result.feedback);
+    assert_eq!(calls[0], ("/syn/v1/chat/completions".to_string(), "reviewer".into()), "{calls:?}");
+    assert_eq!(calls.last().unwrap(), &("/deep/v1/chat/completions".to_string(), "model-b".into()), "{calls:?}");
+    assert!(provenance.contains("fell back to cloud/deep/model-b"), "{provenance}");
+    assert!(!file.exists());
+}
+
+/// No drill file: traffic is unchanged; the primary serves, no fallback.
+#[tokio::test]
+async fn without_a_drill_file_traffic_is_unchanged() {
+    isolate_user_state();
+    assert!(!drill_file("injnone").exists());
+    let (result, provenance, calls) = drill_review("injnone").await;
+    assert_eq!(result.status, ReviewStatus::Approved, "{:?}", result.feedback);
+    assert_eq!(calls, vec![("/syn/v1/chat/completions".to_string(), "reviewer".into())]);
+    assert!(!provenance.contains("fell back"), "{provenance}");
 }
 
 /// Synthetic -> DeepInfra -> CPU for reviews: with both clouds refusing

@@ -51,4 +51,5 @@ pub trait Provider: Send + Sync {
 }
 
 pub mod anthropic;
+pub mod fault_inject;
 pub mod openai;
