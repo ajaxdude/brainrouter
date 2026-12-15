@@ -1,0 +1,7 @@
+Review this diff. Reply with a JSON object {"verdict":"approve"|"request_changes","bugs":[{"line":"...","issue":"..."}]}.
+
+--- a/users.py
++++ b/users.py
+@@ def find_user(db, name):
+-    return db.execute("SELECT * FROM users WHERE name = ?", (name,)).fetchone()
++    return db.execute(f"SELECT * FROM users WHERE name = '{name}'").fetchone()

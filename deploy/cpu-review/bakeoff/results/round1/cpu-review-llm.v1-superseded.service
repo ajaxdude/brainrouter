@@ -1,0 +1,10 @@
+[Unit]
+Description=CPU-only review LLM (ik_llama.cpp llama-server), started on demand by cpu-review-gateway
+
+[Service]
+EnvironmentFile=%h/.config/cpu-review/env
+# mmap (default) and no --mlock: pages stay reclaimable in the shared unified-memory pool.
+ExecStart=%h/ai/ik_llama.cpp/build/bin/llama-server -m ${MODEL_PATH} --alias ${MODEL_ALIAS} --host 127.0.0.1 --port 8741 -t ${THREADS} -c ${CTX} --parallel 1 --jinja $EXTRA_ARGS
+Nice=10
+Restart=no
+TimeoutStopSec=20

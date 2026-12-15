@@ -1,0 +1,6 @@
+| model                          |       size |     params | backend    | threads |          test |              t/s |
+| ------------------------------ | ---------: | ---------: | ---------- | ------: | ------------: | ---------------: |
+| deepseek2 30B.A3B IQ5_K - 5.5 bpw |  21.37 GiB |    30.16 B | CPU        |      16 |         pp512 |   711.69 ± 30.76 |
+| deepseek2 30B.A3B IQ5_K - 5.5 bpw |  21.37 GiB |    30.16 B | CPU        |      16 |         tg128 |     31.49 ± 0.08 |
+
+build: cbccaf3 (50)

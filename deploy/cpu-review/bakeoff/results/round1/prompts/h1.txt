@@ -1,0 +1,36 @@
+You are a strict code reviewer. Review this diff. Reply with a JSON object {"verdict":"approve"|"request_changes","bugs":[{"line":"...","issue":"..."}]}. List only real defects.
+
+--- a/retry.py
++++ b/retry.py
+@@
+ import time, random, logging
+ log = logging.getLogger(__name__)
+ 
+-def call_with_retry(fn, attempts=5, base_delay_s=0.5, timeout_s=30):
++def call_with_retry(fn, attempts=5, base_delay_ms=500, timeout_s=30):
+     """Call fn() with exponential backoff and full jitter.
+ 
+     Raises the last exception once attempts are exhausted or the overall
+     timeout elapses.
+     """
+     deadline = time.monotonic() + timeout_s
+-    last = None
+-    for i in range(attempts):
++    for i in range(attempts):
+         try:
+             return fn()
+         except TransientError as e:
+-            last = e
++            log.warning("attempt %d failed: %s", i + 1, e)
+-            delay = random.uniform(0, base_delay_s * (2 ** i))
++            delay = random.uniform(0, base_delay_ms * (2 ** i))
+             if time.monotonic() + delay > deadline:
+-                break
++                return None
+             time.sleep(delay)
+-    raise last
++    return None
+ 
+ 
+ class TransientError(Exception):
+     pass

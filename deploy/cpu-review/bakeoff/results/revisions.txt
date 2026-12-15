@@ -1,0 +1,3 @@
+ubergarm/GLM-4.7-Flash-GGUF 83139c17d041cc9728d868b0728dd6e2abe96b96
+unsloth/gpt-oss-20b-GGUF d449b42d93e1c2c7bda5312f5c25c8fb91dfa9b4
+ubergarm/Qwen3-Coder-Next-GGUF 5fdd3f6c1fdb13ec02a463ac16cc38da57fd098f

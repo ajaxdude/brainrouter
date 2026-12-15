@@ -1,0 +1,35 @@
+You are a strict code reviewer. Review this Rust diff. Reply with a JSON object {"verdict":"approve"|"request_changes","bugs":[{"line":"...","issue":"..."}]}. List only real defects.
+
+--- a/src/cache.rs
++++ b/src/cache.rs
+@@
+ use std::collections::HashMap;
+ use std::sync::Arc;
+ use tokio::sync::Mutex;
+ 
+ pub struct Cache {
+     inner: Arc<Mutex<HashMap<String, String>>>,
+     client: reqwest::Client,
+ }
+ 
+ impl Cache {
+     pub async fn get(&self, key: &str) -> anyhow::Result<String> {
+-        if let Some(v) = self.inner.lock().await.get(key).cloned() {
+-            return Ok(v);
+-        }
+-        let fresh = self.fetch(key).await?;
+-        self.inner.lock().await.insert(key.to_string(), fresh.clone());
+-        Ok(fresh)
++        let mut map = self.inner.lock().await;
++        if let Some(v) = map.get(key) {
++            return Ok(v.clone());
++        }
++        let fresh = self.fetch(key).await?;
++        map.insert(key.to_string(), fresh.clone());
++        Ok(fresh)
+     }
+ 
+     async fn fetch(&self, key: &str) -> anyhow::Result<String> {
+         Ok(self.client.get(format!("https://example.com/{key}")).send().await?.text().await?)
+     }
+ }

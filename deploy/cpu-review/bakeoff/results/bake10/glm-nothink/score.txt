@@ -1,0 +1,13 @@
+conc-mutex-await         approve          0.0
+conc-check-then-act      request_changes  1.0
+conc-goroutine-loopvar   request_changes  1.0
+err-swallow              request_changes  1.0
+err-defer-close          approve          0.0
+sec-path-traversal       approve          0.0
+sec-timing-compare       request_changes  1.0
+api-fetch-ok             request_changes  1.0
+api-mutable-default      request_changes  1.0
+clean-rename             approve          1.0
+clean-guard              approve          1.0
+clean-context            approve          1.0
+TOTAL 9.0/12

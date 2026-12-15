@@ -1,0 +1,6 @@
+| model                          |       size |     params | backend    | threads |          test |              t/s |
+| ------------------------------ | ---------: | ---------: | ---------- | ------: | ------------: | ---------------: |
+| qwen3next 80B.A3B IQ4_KSS - 4.0 bpw |  39.38 GiB |    79.67 B | CPU        |      16 |         pp512 |   635.29 ± 17.00 |
+| qwen3next 80B.A3B IQ4_KSS - 4.0 bpw |  39.38 GiB |    79.67 B | CPU        |      16 |         tg128 |     32.81 ± 0.04 |
+
+build: cbccaf3 (50)

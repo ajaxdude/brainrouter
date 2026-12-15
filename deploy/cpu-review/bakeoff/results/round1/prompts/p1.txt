@@ -1,0 +1,10 @@
+Review this diff. Reply with a JSON object {"verdict":"approve"|"request_changes","bugs":[{"line":"...","issue":"..."}]}.
+
+--- a/pager.py
++++ b/pager.py
+@@ def page(items, page_no, size):
+-    start = page_no * size
+-    return items[start:start + size]
++    start = page_no * size
++    end = start + size - 1
++    return items[start:end]

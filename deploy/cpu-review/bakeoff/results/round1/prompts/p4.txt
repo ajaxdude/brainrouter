@@ -1,0 +1,13 @@
+Review this diff. Reply with a JSON object {"verdict":"approve"|"request_changes","bugs":[{"line":"...","issue":"..."}]}.
+
+--- a/stats.rs
++++ b/stats.rs
+@@ pub fn mean(xs: &[f64]) -> Option<f64> {
+-    if xs.is_empty() { return None; }
+-    Some(xs.iter().sum::<f64>() / xs.len() as f64)
++    if xs.is_empty() {
++        return None;
++    }
++    let total: f64 = xs.iter().sum();
++    Some(total / xs.len() as f64)
+ }

@@ -1,0 +1,12 @@
+MemAvailable 70 GiB
+load_s 1.864321107
+p1 secs 5.199682514 {"prompt_n":null,"predicted_n":null,"predicted_per_second":null,"prompt_per_second":null} {"prompt_n":106,"predicted_n":156,"predicted_per_second":32.70172878947004,"prompt_per_second":261.4811178564469} 
+cold_first_request_total_s 7.070802545
+p2 secs 2.514140017 {"prompt_n":null,"predicted_n":null,"predicted_per_second":null,"prompt_per_second":null} {"prompt_n":99,"predicted_n":68,"predicted_per_second":32.97422143256505,"prompt_per_second":286.2239543429426} 
+p3 secs 2.922778211 {"prompt_n":null,"predicted_n":null,"predicted_per_second":null,"prompt_per_second":null} {"prompt_n":114,"predicted_n":80,"predicted_per_second":32.93177154406786,"prompt_per_second":295.87641709231343} 
+p4 secs 1.007606308 {"prompt_n":null,"predicted_n":null,"predicted_per_second":null,"prompt_per_second":null} {"prompt_n":144,"predicted_n":16,"predicted_per_second":34.70173855710171,"prompt_per_second":332.5020781379884} 
+VmHWM VmHWM:	43134156 kB
+minAvail 69 GiB
+finished
+h1 secs 7.151368105
+h2 secs 1.383134941
