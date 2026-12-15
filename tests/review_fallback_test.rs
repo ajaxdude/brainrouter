@@ -232,6 +232,11 @@ impl MockFleet {
                                         } else {
                                             (200, runaway_thinking_sse(&body["model"]))
                                         }
+                                    } else if path.contains("/cpuslow") {
+                                        // An on-demand CPU engine: loads and prefills for
+                                        // longer than the whole cloud header budget.
+                                        tokio::time::sleep(std::time::Duration::from_secs(14)).await;
+                                        (200, approved_sse(&body["model"]))
                                     } else if path.contains("/hang") {
                                         // Never sends headers within any cloud budget.
                                         tokio::time::sleep(std::time::Duration::from_secs(600)).await;
@@ -397,6 +402,8 @@ fn fleet_records(url: &str) -> Vec<ProviderRecord> {
         // on a dead port (the listener was closed — connect-refused).
         record_with("peerup", format!("{url}/syn/v1"), true),
         record_with("peerdead", "http://127.0.0.1:9/v1".into(), true),
+        // An on-demand CPU fallback engine (slow first output).
+        record_with("cpu", format!("{url}/cpuslow/v1"), true),
     ]
 }
 
@@ -1911,6 +1918,28 @@ async fn an_account_fault_cools_the_provider_down() {
         let dials = fleet.calls().iter().filter(|(path, _)| path.contains(provider)).count();
         assert_eq!(dials, 1, "{provider} is dialed once, then skipped: {:?}", fleet.calls());
     }
+}
+
+/// Synthetic -> DeepInfra -> CPU: with both clouds refusing (quota, credit),
+/// cloud chat completes on the slow on-demand CPU engine at the end of the
+/// chain, past the cloud header budget, and records the model it served.
+#[tokio::test]
+async fn spent_clouds_complete_on_the_slow_cpu_engine() {
+    isolate_user_state();
+    let mock = MockFleet::start().await;
+    let router = proxy_router(
+        &mock,
+        format!("{}/down/v1", mock.url),
+        &["cloud/http402/model-b", "cloud/cpu/cpu-model"],
+        false,
+        Arc::new(HealthTracker::new()),
+    );
+    let started = std::time::Instant::now();
+    let (_, info) = proxy_chat(&router, "cloud/limited/model-a").await.expect("the CPU engine serves");
+    assert!(started.elapsed() >= std::time::Duration::from_secs(14), "{:?}", started.elapsed());
+    assert_eq!(info.model_key, "cpu-model");
+    assert!(info.display().contains("cpu"), "{}", info.display());
+    assert!(mock.calls().iter().any(|(path, _)| path.starts_with("/cpuslow/")), "{:?}", mock.calls());
 }
 
 /// A configured stand-in that no longer resolves does not block the healthy

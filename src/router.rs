@@ -1882,10 +1882,18 @@ impl Router {
         let (mut rate_limited, mut circuit_open, mut transient) = (false, false, false);
         let mut last_label = String::new();
         let last = plan.len() - 1;
+        // A LAN-peer member (an on-demand local engine: a CPU fallback) loads
+        // and prefills for minutes: as the final target it gets the walk's
+        // whole first-output budget; anywhere else it is an ordinary hop.
+        let slow: Vec<bool> = plan
+            .iter()
+            .map(|(_, _, provider, _)| self.providers.get(provider).is_some_and(|record| record.lan_peer))
+            .collect();
         let local_hop = allow_local_fallback && policy.local_fallback;
         // No local hop: the whole walk shares one header budget, split over
         // the hops still to dial, so exhaustion is a real status code.
-        let own_deadline = (!local_hop).then(|| tokio::time::Instant::now() + CLOUD_CHAT_NO_LOCAL_BUDGET);
+        let walk_started = tokio::time::Instant::now();
+        let own_deadline = (!local_hop).then(|| walk_started + CLOUD_CHAT_NO_LOCAL_BUDGET);
         publish_route_signal(match own_deadline {
             Some(deadline) => RouteSignal::CloudWalk(deadline),
             None => RouteSignal::Other,
@@ -1898,14 +1906,29 @@ impl Router {
         for (index, (target, pinned, provider, model)) in plan.into_iter().enumerate() {
             last_label = model.clone();
             let now = tokio::time::Instant::now();
+            // The final LAN member waits out its slow start. Without a caller
+            // deadline it takes no share of the header budget; under one,
+            // it keeps its share so a fast hop cannot spend its time.
+            let terminal_slow = |hop: usize| slow[hop] && hop == last && !local_hop;
+            let slow_here = terminal_slow(index);
+            let fast_left = (index..=last).filter(|&hop| !(terminal_slow(hop) && walk_until.is_none())).count();
             let hop_budget = match deadline {
+                // A slow (LAN-peer) member: past the header budget the handler
+                // streams keepalives while it loads; it has until the caller's
+                // walk deadline, else the first-output deadline counted from
+                // the walk's start (the handler's deferred stream starts its
+                // own 600 s at the header deadline + 2 s, so it outlasts this).
+                _ if slow_here => match walk_until {
+                    Some(until) => until.saturating_duration_since(now),
+                    None => (walk_started + TTFT_TIMEOUT).saturating_duration_since(now),
+                },
                 // An overrun that also spent the deadline already sent the
                 // handler down its deferred path: later hops get the full
                 // hop timeout instead of not being dialed.
                 Some(deadline) if overran && deadline <= now => CLOUD_CHAT_HOP_TIMEOUT,
                 Some(deadline) => {
                     let left = deadline.saturating_duration_since(now);
-                    let targets = last - index + 1 + usize::from(local_hop);
+                    let targets = fast_left.max(1) + usize::from(local_hop);
                     CLOUD_CHAT_HOP_TIMEOUT.min(left / targets as u32)
                 }
                 None => CLOUD_CHAT_HOP_TIMEOUT,
@@ -1949,7 +1972,7 @@ impl Router {
                     // walk's deadline while it has time left.
                     // Not under a caller's walk deadline: there every hop
                     // keeps to its share, so later targets keep theirs.
-                    Err(_) if walk_until.is_none() && hop.headers.load(std::sync::atomic::Ordering::SeqCst) => {
+                    Err(_) if !slow_here && walk_until.is_none() && hop.headers.load(std::sync::atomic::Ordering::SeqCst) => {
                         overran = true;
                         let rest = CLOUD_CHAT_HOP_TIMEOUT.saturating_sub(hop_budget);
                         match tokio::time::timeout(rest, &mut attempt).await {
@@ -1968,7 +1991,11 @@ impl Router {
                         if matches!(status, 401 | 402) {
                             // The refusal arrived; only its body is slow.
                             self.health.trip(&provider, crate::health::ACCOUNT_FAULT_COOLDOWN);
-                        } else if hop_budget == CLOUD_CHAT_HOP_TIMEOUT || status == 429 || status >= 500 {
+                        } else if hop_budget == CLOUD_CHAT_HOP_TIMEOUT
+                            || (slow_here && walk_until.is_none())
+                            || status == 429
+                            || status >= 500
+                        {
                             self.health.report_failure(&provider);
                         }
                         Err(timed_out(hop_budget))
@@ -2348,7 +2375,8 @@ impl Router {
                 .map_err(|local| {
                     // Context, not a new error: a typed local failure (a
                     // context shortfall's 400) stays downcastable.
-                    local.context(format!("every target failed: cloud ({error}); then the local fallback"))
+                    let cause = format!("{local:#}");
+                    local.context(format!("every target failed: cloud ({error}); local fallback ({cause})"))
                 })?;
             // The last target: an empty or broken local stream is exhaustion,
             // not an empty success.
@@ -2916,9 +2944,10 @@ impl Router {
                             meter: None,
                         },
                     )),
-                    Ok(Err(local)) => Err(local.context(format!(
-                        "every target failed: {primary_error:#}; then the local fallback"
-                    ))),
+                    Ok(Err(local)) => {
+                        let cause = format!("{local:#}");
+                        Err(local.context(format!("every target failed: {primary_error:#}; local fallback ({cause})")))
+                    }
                     Err(_) => Err(anyhow!("every target failed: {primary_error:#}; local fallback sent no output before the request deadline")),
                 };
             }
