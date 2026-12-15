@@ -651,7 +651,9 @@ async fn handle_request_inner(
             let user_agent = req.headers().get("user-agent").and_then(|v| v.to_str().ok()).unwrap_or("").trim().to_string();
             // v2 L3 role signal: x-brainrouter-role (default main).
             let role = req.headers().get("x-brainrouter-role").and_then(|v| v.to_str().ok()).unwrap_or("main").trim().to_string();
-            match handle_chat_completion(req, state, cwd, session_id, user_agent, peer_addr, role).await {
+            let trace = crate::provider::fault_inject::PimpTrace::from_headers(req.headers());
+            let handled = handle_chat_completion(req, state, cwd, session_id, user_agent, peer_addr, role);
+            match crate::provider::fault_inject::with_pimp_scope(trace, handled).await {
                 Ok(resp) => resp,
                 Err(e) => {
                     error!("Error handling chat completion: {}", e);
@@ -668,7 +670,9 @@ async fn handle_request_inner(
             let session_id = extract_session_id(req.headers());
             let _l3_role = req.headers().get("x-brainrouter-role").and_then(|v| v.to_str().ok()).unwrap_or("main").trim().to_string();
             let user_agent = req.headers().get("user-agent").and_then(|v| v.to_str().ok()).unwrap_or("").trim().to_string();
-            match handle_anthropic_messages(req, state, cwd, session_id, user_agent, peer_addr, _l3_role).await {
+            let trace = crate::provider::fault_inject::PimpTrace::from_headers(req.headers());
+            let handled = handle_anthropic_messages(req, state, cwd, session_id, user_agent, peer_addr, _l3_role);
+            match crate::provider::fault_inject::with_pimp_scope(trace, handled).await {
                 Ok(resp) => resp,
                 Err(e) => {
                     error!("Error handling Anthropic messages: {}", e);
@@ -2544,7 +2548,8 @@ async fn handle_chat_completion(
     let (walk_tx, walk_rx) = tokio::sync::watch::channel(crate::router::RouteSignal::Pending);
     let provenance = Arc::new(std::sync::OnceLock::<Provenance>::new());
     let provenance_out = Arc::clone(&provenance);
-    let routing_task = tokio::spawn(async move {
+    // The Pimp scope (if any) moves with the routing task and its stream.
+    let routing_task = tokio::spawn(crate::provider::fault_inject::carry(async move {
         let cancel_row = Arc::clone(&handle);
         let result = tokio::select! {
             // v2 L4: the in-flight row travels into `ensure_with_cancel`, so
@@ -2561,12 +2566,14 @@ async fn handle_chat_completion(
                 handle.set_model(info.model_key.clone());
             }
             match resp {
-                ProviderResponse::Stream(s) => Box::pin(SniffStream::new(s, Arc::clone(&handle)))
-                    as crate::provider::SseStream,
+                ProviderResponse::Stream(s) => Box::pin(SniffStream::new(
+                    crate::provider::fault_inject::carry_stream(s),
+                    Arc::clone(&handle),
+                )) as crate::provider::SseStream,
             }
         });
         let _ = tx.send(stream_result);
-    });
+    }));
 
     // v2 L3 fast-fail window: a routing failure that lands within the first
     // few seconds (explicit selector refused, chain exhausted, reviewer strict
@@ -2811,7 +2818,8 @@ pub(crate) async fn anthropic_messages_from_bytes(
     }
     let (tx, rx) = tokio::sync::oneshot::channel();
     let (walk_tx, mut walk_rx) = tokio::sync::watch::channel(crate::router::RouteSignal::Pending);
-    let routing_task = tokio::spawn(async move {
+    // The Pimp scope (if any) moves with the routing task and its stream.
+    let routing_task = tokio::spawn(crate::provider::fault_inject::carry(async move {
         let cancel_row = Arc::clone(&handle);
         let result = tokio::select! {
             result = crate::router::with_route_signal(walk_tx, crate::router::with_request_cancel(
@@ -2826,13 +2834,13 @@ pub(crate) async fn anthropic_messages_from_bytes(
             }
             match resp {
                 ProviderResponse::Stream(s) => Box::pin(AnthropicSseAdapter::new(
-                    Box::pin(SniffStream::new(s, Arc::clone(&handle))),
+                    Box::pin(SniffStream::new(crate::provider::fault_inject::carry_stream(s), Arc::clone(&handle))),
                     info.model_key,
                 )) as crate::provider::SseStream,
             }
         });
         let _ = tx.send(stream_result);
-    });
+    }));
 
     // Headers wait only while the route resolves and, for a no-local cloud
     // walk, until it ends, so an exhausted walk answers 429/503 with

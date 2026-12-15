@@ -293,12 +293,18 @@ async fn handle(
                     &json!({"error": error}),
                 )));
             }
-            match app
-                .router
-                .route_tagged_role(request, session_id, String::new(), user_agent, &role)
-                .await
-            {
-                Ok((crate::provider::ProviderResponse::Stream(stream), _info)) => {
+            // A Pimp seat's identity rides along as on the primary listener.
+            let trace = crate::provider::fault_inject::PimpTrace::from_headers(&headers);
+            let routed = crate::provider::fault_inject::with_pimp_scope(trace, async {
+                app.router
+                    .route_tagged_role(request, session_id, String::new(), user_agent, &role)
+                    .await
+                    .map(|(crate::provider::ProviderResponse::Stream(stream), info)| {
+                        (crate::provider::fault_inject::carry_stream(stream), info)
+                    })
+            });
+            match routed.await {
+                Ok((stream, _info)) => {
                     let stream_body =
                         StreamBody::new(stream.map(|chunk| chunk.map(Frame::data)));
                     let response = Response::builder()
@@ -367,14 +373,18 @@ async fn handle(
                     &json!({"error": error}),
                 )));
             }
-            crate::server::anthropic_messages_from_bytes(
-                app,
-                bytes,
-                String::new(),
-                session_id,
-                user_agent,
-                peer,
-                role,
+            let trace = crate::provider::fault_inject::PimpTrace::from_headers(&headers);
+            crate::provider::fault_inject::with_pimp_scope(
+                trace,
+                crate::server::anthropic_messages_from_bytes(
+                    app,
+                    bytes,
+                    String::new(),
+                    session_id,
+                    user_agent,
+                    peer,
+                    role,
+                ),
             )
             .await
             .map_err(|error| {

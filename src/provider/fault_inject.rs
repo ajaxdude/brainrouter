@@ -14,9 +14,18 @@
 //! - `... session=<id>` / `... task=<id>`: only requests the review loop makes
 //!   for the review with that session id (or task id) count; every other
 //!   review passes untouched. `... review` is the default: any review.
-//!   Seat chat never consumes a drill, and a drilled attempt never moves the
-//!   provider's shared health. A repeated or unknown word disarms the file
-//!   rather than widening it.
+//! - `... row=<id> head=<hex>` (both) / `... seat=<id>`: only seat chat
+//!   requests whose Pimp headers (`X-Pimp-Review-Row` + `X-Pimp-Review-Head`,
+//!   or `X-Pimp-Seat`) match count. A dispatch drill there fails the hop and
+//!   the request walks its cloud chain; a `mid` drill reaches the seat as an
+//!   error after its first output (chat never fails over mid-stream).
+//!
+//! Seat chat never consumes a review drill, and a drilled attempt never moves
+//! the provider's shared health. A repeated or unknown word disarms the file
+//! rather than widening it.
+//!
+//! Drills apply to OpenAI-compatible cloud adapters (Synthetic, DeepInfra,
+//! ...), not the native Anthropic adapter.
 //!
 //! Arm with an atomic write (`echo "1 mid task=H3" > f.tmp && mv f.tmp f`).
 //! A consumer claims the file by renaming it and puts the remainder back
@@ -38,12 +47,124 @@ pub enum Injection {
     MidStream,
 }
 
-/// The review a request belongs to: (session id, task id).
-pub type ReviewScope = Option<(String, String)>;
+/// Pimp's identity for one seat request, from its `X-Pimp-*` headers.
+/// Values are kept verbatim when well-formed (printable ASCII without
+/// spaces, at most 128 bytes; a head is 40 or 64 hex) and recorded as
+/// `invalid` otherwise, which no drill selector can name.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct PimpTrace {
+    pub seat: Option<String>,
+    pub request_id: Option<String>,
+    pub row: Option<String>,
+    pub head: Option<String>,
+}
+
+pub const INVALID: &str = "invalid";
+
+fn valid_id(value: &str) -> bool {
+    !value.is_empty() && value.len() <= 128 && value.bytes().all(|b| b.is_ascii_graphic()) && value != INVALID
+}
+
+/// A model or provider id for the trace: verbatim when well-formed (model
+/// ids may hold `/` and `:`), else `invalid`; upstream text never lands raw.
+pub fn trace_id(value: &str) -> String {
+    if !value.is_empty() && value.len() <= 256 && value.bytes().all(|b| b.is_ascii_graphic()) {
+        value.to_string()
+    } else {
+        INVALID.to_string()
+    }
+}
+
+fn valid_head(value: &str) -> bool {
+    matches!(value.len(), 40 | 64) && value.bytes().all(|b| b.is_ascii_hexdigit())
+}
+
+impl PimpTrace {
+    /// `None` unless the request carries at least one `X-Pimp-*` header.
+    pub fn from_headers(headers: &hyper::HeaderMap) -> Option<Self> {
+        let read = |name: &str, head: bool| {
+            let value = headers.get(name)?;
+            let text = value.to_str().ok().map(str::trim).unwrap_or_default();
+            let ok = if head { valid_head(text) } else { valid_id(text) };
+            Some(if ok { if head { text.to_ascii_lowercase() } else { text.to_string() } } else { INVALID.to_string() })
+        };
+        let trace = PimpTrace {
+            seat: read("x-pimp-seat", false),
+            request_id: read("x-pimp-request-id", false),
+            row: read("x-pimp-review-row", false),
+            head: read("x-pimp-review-head", true),
+        };
+        (trace != PimpTrace::default()).then_some(trace)
+    }
+
+    fn joinable(&self) -> bool {
+        self.request_id.as_deref().is_some_and(|id| id != INVALID)
+    }
+
+    /// A field for the log: its value, or `-` when the header was absent.
+    pub fn field(value: &Option<String>) -> &str {
+        value.as_deref().unwrap_or("-")
+    }
+}
+
+/// `$XDG_STATE_HOME/brainrouter/pimp-trace.jsonl`: one JSON object per
+/// drill injection and per Pimp-tagged hop, for joining a review's failed
+/// and served hops offline. Never holds prompt or response text.
+pub fn trace_path() -> PathBuf {
+    crate::paths::brainrouter_state().join("pimp-trace.jsonl")
+}
+
+static TRACE_LOCK: Mutex<()> = Mutex::new(());
+
+/// Append `event` with the trace's ids and `extra` fields (best effort: a
+/// write failure is logged, never fails the request).
+pub fn record(event: &str, trace: Option<&PimpTrace>, extra: serde_json::Value) {
+    let mut line = serde_json::json!({
+        "ts": chrono::Local::now().to_rfc3339_opts(chrono::SecondsFormat::Millis, false),
+        "event": event,
+        "seat": trace.and_then(|t| t.seat.clone()),
+        "request_id": trace.and_then(|t| t.request_id.clone()),
+        "row": trace.and_then(|t| t.row.clone()),
+        "head": trace.and_then(|t| t.head.clone()),
+    });
+    if let (Some(line), serde_json::Value::Object(extra)) = (line.as_object_mut(), extra) {
+        line.extend(extra);
+    }
+    let path = trace_path();
+    let _guard = TRACE_LOCK.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+    let written = (|| {
+        use std::io::Write;
+        if let Some(dir) = path.parent() {
+            std::fs::create_dir_all(dir)?;
+        }
+        let mut options = std::fs::OpenOptions::new();
+        options.create(true).append(true);
+        #[cfg(unix)]
+        std::os::unix::fs::OpenOptionsExt::mode(&mut options, 0o600);
+        let mut file = options.open(&path)?;
+        file.write_all(format!("{line}\n").as_bytes())
+    })();
+    if let Err(error) = written {
+        tracing::warn!(file = %path.display(), %error, "pimp trace record not written");
+    }
+}
+
+/// What a request is, for drill matching and logs: a review-loop review
+/// (session id, task id) and/or a Pimp seat request.
+#[derive(Debug, Clone, Default)]
+pub struct Scope {
+    pub review: Option<(String, String)>,
+    pub pimp: Option<PimpTrace>,
+}
+
+pub type ReviewScope = Option<Scope>;
 
 struct ScopeState {
-    session_id: String,
-    task_id: String,
+    review: Option<(String, String)>,
+    pimp: Option<PimpTrace>,
+    /// Failed hops of a walk whose error does not carry them, in dial order
+    /// (logged once with the request's outcome).
+    failed_hops: Mutex<Option<Vec<FailedHop>>>,
     /// Providers whose latest dispatch in this review was drilled: that
     /// attempt's failures are the drill's, not the provider's, and stay out
     /// of shared health. The next dispatch to the provider clears the mark,
@@ -58,12 +179,93 @@ tokio::task_local! {
 /// Run a review loop with its identity in scope, so a scoped drill can match
 /// exactly that review's requests.
 pub async fn with_review_scope<F: std::future::Future>(session_id: String, task_id: String, f: F) -> F::Output {
-    let state = ScopeState { session_id, task_id, drilled: Mutex::new(Vec::new()) };
+    let state = ScopeState { review: Some((session_id, task_id)), pimp: None, failed_hops: Mutex::new(None), drilled: Mutex::new(Vec::new()) };
     REVIEW_SCOPE.scope(std::sync::Arc::new(state), f).await
 }
 
+/// Run a seat request with its Pimp identity in scope (nothing without one).
+pub async fn with_pimp_scope<F: std::future::Future>(trace: Option<PimpTrace>, f: F) -> F::Output {
+    match trace {
+        Some(trace) => {
+            let state = ScopeState { review: None, pimp: Some(trace), failed_hops: Mutex::new(None), drilled: Mutex::new(Vec::new()) };
+            REVIEW_SCOPE.scope(std::sync::Arc::new(state), f).await
+        }
+        None => f.await,
+    }
+}
+
+/// `f` with the current scope, for work moved onto a spawned task.
+pub fn carry<F: std::future::Future>(f: F) -> impl std::future::Future<Output = F::Output> {
+    let state = REVIEW_SCOPE.try_with(std::sync::Arc::clone).ok();
+    async move {
+        match state {
+            Some(state) => REVIEW_SCOPE.scope(state, f).await,
+            None => f.await,
+        }
+    }
+}
+
+/// `stream` polled in the current scope, so a mid-stream drill's failure
+/// stays out of shared health after the route returned it.
+pub fn carry_stream(stream: crate::provider::SseStream) -> crate::provider::SseStream {
+    match REVIEW_SCOPE.try_with(std::sync::Arc::clone) {
+        Ok(state) => Box::pin(Scoped { state, inner: stream }),
+        Err(_) => stream,
+    }
+}
+
+struct Scoped {
+    state: std::sync::Arc<ScopeState>,
+    inner: crate::provider::SseStream,
+}
+
+impl futures_util::Stream for Scoped {
+    type Item = anyhow::Result<bytes::Bytes>;
+
+    fn poll_next(self: std::pin::Pin<&mut Self>, cx: &mut std::task::Context<'_>) -> std::task::Poll<Option<Self::Item>> {
+        let this = self.get_mut();
+        let state = std::sync::Arc::clone(&this.state);
+        REVIEW_SCOPE.sync_scope(state, || this.inner.as_mut().poll_next(cx))
+    }
+}
+
 pub fn current_review_scope() -> ReviewScope {
-    REVIEW_SCOPE.try_with(|scope| (scope.session_id.clone(), scope.task_id.clone())).ok()
+    REVIEW_SCOPE.try_with(|scope| Scope { review: scope.review.clone(), pimp: scope.pimp.clone() }).ok()
+}
+
+/// A failed hop for the trace: (provider, model if known, error text).
+pub type FailedHop = (String, Option<String>, String);
+
+/// Keep a failed walk's hops for the outcome record (Pimp requests only).
+pub fn stash_failed_hops(hops: Vec<FailedHop>) {
+    let _ = REVIEW_SCOPE.try_with(|scope| {
+        if scope.pimp.is_some() {
+            if let Ok(mut slot) = scope.failed_hops.lock() {
+                *slot = Some(hops);
+            }
+        }
+    });
+}
+
+/// Put the walk's primary ahead of stashed hops; false if none are stashed.
+pub fn prepend_failed_hop(hop: FailedHop) -> bool {
+    REVIEW_SCOPE
+        .try_with(|scope| match scope.failed_hops.lock().ok().as_deref_mut() {
+            Some(Some(hops)) => {
+                hops.insert(0, hop);
+                true
+            }
+            _ => false,
+        })
+        .unwrap_or(false)
+}
+
+pub fn take_failed_hops() -> Option<Vec<FailedHop>> {
+    REVIEW_SCOPE.try_with(|scope| scope.failed_hops.lock().ok().and_then(|mut slot| slot.take())).ok().flatten()
+}
+
+pub fn current_pimp_trace() -> Option<PimpTrace> {
+    REVIEW_SCOPE.try_with(|scope| scope.pimp.clone()).ok().flatten()
 }
 
 /// True when the current review consumed a drill on `provider`: the
@@ -101,6 +303,8 @@ enum Target {
     AnyReview,
     Session(String),
     Task(String),
+    Row { row: String, head: String },
+    Seat(String),
 }
 
 struct Spec {
@@ -114,6 +318,7 @@ fn parse(text: &str) -> Option<Spec> {
     let count = words.next()?.parse::<u64>().ok()?;
     let mut spec = Spec { count, mid: false, target: Target::AnyReview };
     let mut scoped = false;
+    let (mut row, mut head) = (None, None);
     for word in words {
         let target = match word {
             "mid" if !spec.mid => {
@@ -124,6 +329,15 @@ fn parse(text: &str) -> Option<Spec> {
             _ => match word.split_once('=') {
                 Some(("session", id)) if !id.is_empty() => Target::Session(id.to_string()),
                 Some(("task", id)) if !id.is_empty() => Target::Task(id.to_string()),
+                Some(("seat", id)) if valid_id(id) => Target::Seat(id.to_string()),
+                Some(("row", id)) if valid_id(id) && row.is_none() => {
+                    row = Some(id.to_string());
+                    continue;
+                }
+                Some(("head", id)) if valid_head(id) && head.is_none() => {
+                    head = Some(id.to_ascii_lowercase());
+                    continue;
+                }
                 // Unknown or repeated: the operator meant something else.
                 _ => return None,
             },
@@ -134,15 +348,28 @@ fn parse(text: &str) -> Option<Spec> {
         scoped = true;
         spec.target = target;
     }
+    match (row, head) {
+        (Some(row), Some(head)) if !scoped => spec.target = Target::Row { row, head },
+        (None, None) => {}
+        _ => return None, // half a row/head pair, or with another scope
+    }
     Some(spec)
 }
 
 fn matches(spec: &Spec, scope: &ReviewScope) -> bool {
-    match (&spec.target, scope) {
-        (_, None) => false,
-        (Target::AnyReview, Some(_)) => true,
-        (Target::Session(id), Some((session, _))) => id == session,
-        (Target::Task(id), Some((_, task))) => id == task,
+    let Some(scope) = scope else { return false };
+    let review = scope.review.as_ref();
+    let pimp = scope.pimp.as_ref();
+    match &spec.target {
+        Target::AnyReview => review.is_some(),
+        Target::Session(id) => review.is_some_and(|(session, _)| id == session),
+        Target::Task(id) => review.is_some_and(|(_, task)| id == task),
+        // A Pimp drill spends only on a request its records can be joined
+        // on: a well-formed request id.
+        Target::Row { row, head } => pimp.is_some_and(|p| {
+            p.joinable() && p.row.as_ref() == Some(row) && p.head.as_ref() == Some(head)
+        }),
+        Target::Seat(id) => pimp.is_some_and(|p| p.joinable() && p.seat.as_ref() == Some(id)),
     }
 }
 
@@ -155,6 +382,8 @@ fn render(spec: &Spec) -> String {
         Target::AnyReview => {} // the default
         Target::Session(id) => text.push_str(&format!(" session={id}")),
         Target::Task(id) => text.push_str(&format!(" task={id}")),
+        Target::Row { row, head } => text.push_str(&format!(" row={row} head={head}")),
+        Target::Seat(id) => text.push_str(&format!(" seat={id}")),
     }
     text.push('\n');
     text
@@ -242,7 +471,7 @@ pub fn armed(provider: &str, base_url: &str) -> Option<(PathBuf, Injection, Revi
         .unwrap_or(false);
     let name = if synthetic { "synthetic" } else { provider };
     clear_drilled(provider);
-    // Drills only ever fire inside a review: other traffic never looks.
+    // Drills only fire inside a review or a Pimp-tagged seat request.
     let scope = current_review_scope();
     scope.as_ref()?;
     let path = config_dir().join(format!("inject-429-{name}"));
@@ -286,7 +515,9 @@ pub fn consume(path: &std::path::Path, provider: &str, expected: Injection, scop
     CLAIMS.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
     let Some(left) = injected else { return false };
     mark_drilled(provider);
-    let (session_id, task_id) = scope.clone().unwrap_or_default();
+    let scope = scope.clone().unwrap_or_default();
+    let (session_id, task_id) = scope.review.unwrap_or_default();
+    let pimp = scope.pimp.unwrap_or_default();
     tracing::warn!(
         provider,
         file = %path.display(),
@@ -294,7 +525,22 @@ pub fn consume(path: &std::path::Path, provider: &str, expected: Injection, scop
         mode = if expected == Injection::MidStream { "mid-stream" } else { "dispatch" },
         review_session_id = %session_id,
         review_task_id = %task_id,
+        seat = PimpTrace::field(&pimp.seat),
+        request_id = PimpTrace::field(&pimp.request_id),
+        row = PimpTrace::field(&pimp.row),
+        head = PimpTrace::field(&pimp.head),
         "FAULT INJECTION: operator drill, injecting a 429"
+    );
+    record(
+        "injected",
+        Some(&pimp),
+        serde_json::json!({
+            "provider": trace_id(provider),
+            "mode": if expected == Injection::MidStream { "mid-stream" } else { "dispatch" },
+            "remaining": left,
+            "review_session_id": (!session_id.is_empty()).then_some(&session_id),
+            "review_task_id": (!task_id.is_empty()).then_some(&task_id),
+        }),
     );
     true
 }
@@ -311,7 +557,7 @@ fn claim_and_spend(path: &std::path::Path, claim: &std::path::Path, expected: In
         return None;
     };
     let Some(mut spec) = parse(&text) else {
-        tracing::warn!(file = %path.display(), "fault injection file is not `N [mid] [review|session=<id>|task=<id>]`; ignored");
+        tracing::warn!(file = %path.display(), "fault injection file is not `N [mid] [review|session=<id>|task=<id>|row=<id> head=<hex>|seat=<id>]`; ignored");
         put_back(&claim, path);
         return None;
     };
@@ -436,6 +682,22 @@ pub const MID_STREAM_FRAME: &str = "data: {\"error\":{\"message\":\"You exceeded
 
 #[cfg(test)]
 mod tests {
+    fn review(session: &str, task: &str) -> ReviewScope {
+        Some(Scope { review: Some((session.to_string(), task.to_string())), pimp: None })
+    }
+
+    fn seat_req(seat: &str, row: Option<&str>, head: Option<&str>) -> ReviewScope {
+        Some(Scope {
+            review: None,
+            pimp: Some(PimpTrace {
+                seat: Some(seat.to_string()),
+                request_id: Some("req-1".to_string()),
+                row: row.map(str::to_string),
+                head: head.map(str::to_string),
+            }),
+        })
+    }
+
     use super::*;
 
     #[test]
@@ -444,7 +706,7 @@ mod tests {
         std::fs::create_dir_all(&dir).unwrap();
         let path = dir.join("inject-429-unit-a");
         let mid = Injection::MidStream;
-        let none = Some(("s-a".to_string(), "t-a".to_string()));
+        let none = review("s-a", "t-a");
         assert!(!consume(&path, "unit-a", mid, &none), "absent file: no injection");
         std::fs::write(&path, "2 mid\n").unwrap();
         assert!(!consume(&path, "unit-a", mid, &None), "a bare count is review-only: seat chat spends nothing");
@@ -465,10 +727,10 @@ mod tests {
         let path = dir.join("inject-429-unit-b");
         let mid = Injection::MidStream;
         let seat = None;
-        let other = Some(("s-other".to_string(), "t-other".to_string()));
-        let target = Some(("s-1".to_string(), "H3".to_string()));
+        let other = review("s-other", "t-other");
+        let target = review("s-1", "H3");
         // A review whose task id equals the target's session id.
-        let lookalike = Some(("s-2".to_string(), "s-1".to_string()));
+        let lookalike = review("s-2", "s-1");
         std::fs::write(&path, "2 mid task=H3\n").unwrap();
         assert!(!consume(&path, "unit-b", mid, &seat), "seat chat never spends a review drill");
         assert!(!consume(&path, "unit-b", mid, &other), "another review never spends it");
@@ -492,6 +754,70 @@ mod tests {
             assert_eq!(std::fs::read_to_string(&path).unwrap(), bad, "left for the operator to fix");
         }
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_pimp_scope_spends_only_on_that_seat_request() {
+        let dir = std::env::temp_dir().join(format!("br-inject-pimp-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("inject-429-unit-p");
+        let at = Injection::AtDispatch;
+        let h = "a".repeat(40);
+        let other_head = "b".repeat(40);
+        let ray = seat_req("ray", Some("R7"), Some(&h));
+        let ray_old = seat_req("ray", Some("R7"), Some(&other_head));
+        let dory = seat_req("dory", Some("R8"), Some(&h));
+        let plain = seat_req("ray", None, None);
+        let mut anonymous = seat_req("ray", Some("R7"), Some(&h));
+        anonymous.as_mut().unwrap().pimp.as_mut().unwrap().request_id = None;
+        let mut garbled = anonymous.clone();
+        garbled.as_mut().unwrap().pimp.as_mut().unwrap().request_id = Some(INVALID.to_string());
+        std::fs::write(&path, format!("1 row=R7 head={}\n", h.to_uppercase())).unwrap();
+        assert!(!consume(&path, "unit-p", at, &review("s", "t")), "a review never spends a seat drill");
+        assert!(!consume(&path, "unit-p", at, &ray_old), "another head of the same row");
+        assert!(!consume(&path, "unit-p", at, &dory) && !consume(&path, "unit-p", at, &plain));
+        assert!(!consume(&path, "unit-p", at, &anonymous) && !consume(&path, "unit-p", at, &garbled), "no joinable request id");
+        assert!(consume(&path, "unit-p", at, &ray), "row and head match (head case-insensitive)");
+        assert!(!path.exists());
+        std::fs::write(&path, "1 seat=ray\n").unwrap();
+        assert!(!consume(&path, "unit-p", at, &dory));
+        assert!(consume(&path, "unit-p", at, &plain), "seat drill needs no review row");
+        std::fs::write(&path, "1 review\n").unwrap();
+        assert!(!consume(&path, "unit-p", at, &ray), "seat chat never spends a review drill");
+        let invalid = seat_req(INVALID, Some(INVALID), Some(INVALID));
+        for bad in [
+            format!("1 row=R7\n"),
+            format!("1 head={h}\n"),
+            format!("1 row=R7 head={h} seat=ray\n"),
+            format!("1 row=R7 head=abc\n"),
+            format!("1 seat=invalid\n"),
+            format!("1 row=R7 row=R8 head={h}\n"),
+        ] {
+            std::fs::write(&path, &bad).unwrap();
+            assert!(!consume(&path, "unit-p", at, &ray) && !consume(&path, "unit-p", at, &invalid), "{bad:?} disarms");
+            assert_eq!(std::fs::read_to_string(&path).unwrap(), bad);
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn pimp_headers_are_kept_verbatim_or_marked_invalid() {
+        let mut headers = hyper::HeaderMap::new();
+        assert_eq!(PimpTrace::from_headers(&headers), None);
+        let h = "C".repeat(40);
+        headers.insert("x-pimp-seat", "ray".parse().unwrap());
+        headers.insert("x-pimp-request-id", "9f1c-uuid".parse().unwrap());
+        headers.insert("x-pimp-review-row", "has space".parse().unwrap());
+        headers.insert("x-pimp-review-head", h.parse().unwrap());
+        let trace = PimpTrace::from_headers(&headers).unwrap();
+        assert_eq!(trace.seat.as_deref(), Some("ray"));
+        assert_eq!(trace.request_id.as_deref(), Some("9f1c-uuid"));
+        assert_eq!(trace.row.as_deref(), Some(INVALID));
+        assert_eq!(trace.head.as_deref(), Some("c".repeat(40).as_str()));
+        headers.insert("x-pimp-review-head", "abc".parse().unwrap());
+        headers.insert("x-pimp-seat", "x".repeat(129).parse().unwrap());
+        let trace = PimpTrace::from_headers(&headers).unwrap();
+        assert_eq!((trace.seat.as_deref(), trace.head.as_deref()), (Some(INVALID), Some(INVALID)));
     }
 
     #[test]
@@ -524,7 +850,7 @@ mod tests {
         let dotted = dir.join("inject-429-vendor.next");
         std::fs::write(&vendor, "2\n").unwrap();
         std::fs::write(&dotted, "5\n").unwrap();
-        assert!(consume(&vendor, "vendor", Injection::AtDispatch, &Some(("s".into(), "t".into()))));
+        assert!(consume(&vendor, "vendor", Injection::AtDispatch, &review("s", "t")));
         assert_eq!(std::fs::read_to_string(&vendor).unwrap(), "1\n");
         assert_eq!(std::fs::read_to_string(&dotted).unwrap(), "5\n", "another provider's drill is untouched");
         let _ = std::fs::remove_dir_all(&dir);

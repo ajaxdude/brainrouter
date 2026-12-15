@@ -417,6 +417,7 @@ fn fleet_records(url: &str) -> Vec<ProviderRecord> {
         record("injnone", format!("{url}/syn/v1")),
         record("injscope", format!("{url}/syn/v1")),
         record("injscope2", format!("{url}/syn/v1")),
+        record("injpimp", format!("{url}/syn/v1")),
         record("injerr", format!("{url}/frame429/v1")),
         record("injrole", format!("{url}/rolequota/v1")),
         // An on-demand CPU fallback engine (slow first output).
@@ -2490,4 +2491,169 @@ async fn an_unpinned_review_pool_pick_skips_the_triage_model() {
         }
         eprintln!("{card}: status={:?} calls={review_calls:?}", result.status);
     }
+}
+
+#[derive(Clone, Default)]
+struct LogBuf(Arc<std::sync::Mutex<Vec<u8>>>);
+
+impl std::io::Write for LogBuf {
+    fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+        self.0.lock().unwrap().extend_from_slice(bytes);
+        Ok(bytes.len())
+    }
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
+impl<'a> tracing_subscriber::fmt::MakeWriter<'a> for LogBuf {
+    type Writer = LogBuf;
+    fn make_writer(&'a self) -> LogBuf {
+        self.clone()
+    }
+}
+
+fn pimp_trace(seat: &str, request_id: &str, row: &str, head: &str) -> brainrouter::provider::fault_inject::PimpTrace {
+    brainrouter::provider::fault_inject::PimpTrace {
+        seat: Some(seat.into()),
+        request_id: Some(request_id.into()),
+        row: Some(row.into()),
+        head: Some(head.into()),
+    }
+}
+
+/// The shakedown's mid-review hop is seat chat tagged with Pimp's headers.
+/// A `row=<id> head=<hex>` drill fails only that review's request at
+/// dispatch; it walks on to the chain, and the injection, the failed hop and
+/// the served hop all log the same seat, request id, row and head. Another
+/// head is untouched, and shared health never moves.
+#[tokio::test]
+async fn a_pimp_review_drill_fails_over_with_a_joinable_trail() {
+    use brainrouter::provider::fault_inject::{carry_stream, with_pimp_scope};
+    isolate_user_state();
+    let logs = LogBuf::default();
+    let subscriber = tracing_subscriber::fmt().with_writer(logs.clone()).with_ansi(false).finish();
+    let _guard = tracing::subscriber::set_default(subscriber);
+    let head = "0123456789abcdef0123456789abcdef01234567";
+    let file = drill_file("injpimp");
+    std::fs::write(&file, format!("1 row=R7 head={head}\n")).unwrap();
+    let health = Arc::new(HealthTracker::new());
+    let mock = MockFleet::start().await;
+    let router = proxy_router(&mock, format!("{}/down/v1", mock.url), &["cloud/deep/model-b"], false, Arc::clone(&health));
+
+    let other = pimp_trace("ray", "req-old", "R7", &"f".repeat(40));
+    let (_, info) = with_pimp_scope(Some(other), proxy_chat(&router, "cloud/injpimp/model-a")).await.expect("serves");
+    assert_eq!(info.model_key, "model-a", "another head of the row is untouched");
+    assert!(file.exists(), "nothing spent");
+
+    let target = pimp_trace("ray", "req-42", "R7", head);
+    let (_, info) = with_pimp_scope(Some(target), proxy_chat(&router, "cloud/injpimp/model-a")).await.expect("fails over");
+    assert_eq!(info.model_key, "model-b", "served by the chain");
+    assert_eq!(info.failed_attempts.len(), 1, "{:?}", info.failed_attempts.iter().map(|f| &f.error).collect::<Vec<_>>());
+    assert!(!file.exists(), "the drill is spent");
+    assert!(health.is_healthy("injpimp"), "{}", health.state("injpimp"));
+
+    let text = String::from_utf8(logs.0.lock().unwrap().clone()).unwrap();
+    let ids = format!("seat=\"ray\" request_id=\"req-42\" row=\"R7\" head=\"{head}\"");
+    let ids_plain = format!("seat=ray request_id=req-42 row=R7 head={head}");
+    let has = |needle: &str| text.lines().any(|line| line.contains(needle) && (line.contains(&ids) || line.contains(&ids_plain)));
+    assert!(has("FAULT INJECTION"), "injection carries the trace:\n{text}");
+    assert!(has("outcome=\"failed\"") || has("outcome=failed"), "the failed hop carries it:\n{text}");
+    assert!(has("outcome=\"served\"") || has("outcome=served"), "the served hop carries it:\n{text}");
+    assert!(text.lines().filter(|line| line.contains("pimp hop") && line.contains("model-b")).count() == 1, "{text}");
+    let records: Vec<Value> = std::fs::read_to_string(brainrouter::provider::fault_inject::trace_path())
+        .expect("trace file")
+        .lines()
+        .map(|line| serde_json::from_str(line).expect("one JSON object per line"))
+        .filter(|record: &Value| record["request_id"] == "req-42")
+        .collect();
+    let shape: Vec<(String, Value, String)> = records
+        .iter()
+        .map(|r| {
+            assert_eq!((&r["seat"], &r["row"], &r["head"]), (&json!("ray"), &json!("R7"), &json!(head)), "{r}");
+            (r["event"].as_str().unwrap().to_string(), r["hop"].clone(), r["provider"].as_str().unwrap().to_string())
+        })
+        .collect();
+    assert_eq!(
+        shape,
+        vec![
+            ("injected".into(), Value::Null, "injpimp".into()),
+            ("failed".into(), json!(0), "injpimp".into()),
+            ("served".into(), json!(1), "deep".into()),
+        ],
+        "{records:?}"
+    );
+
+    // `mid` on seat chat: the seat gets its first output, then the 429; the
+    // stream is polled in the request's scope, so health stays untouched.
+    std::fs::write(&file, "1 mid seat=ray\n").unwrap();
+    let seat = pimp_trace("ray", "req-43", "R7", head);
+    let stream = with_pimp_scope(Some(seat), async {
+        let (response, info) = proxy_chat(&router, "cloud/injpimp/model-a").await.expect("serves first output");
+        assert_eq!(info.model_key, "model-a");
+        let brainrouter::provider::ProviderResponse::Stream(stream) = response;
+        carry_stream(stream)
+    })
+    .await;
+    let body: Vec<u8> = futures_util::StreamExt::collect::<Vec<_>>(stream)
+        .await
+        .into_iter()
+        .filter_map(Result::ok)
+        .flat_map(|chunk| chunk.to_vec())
+        .collect();
+    assert!(String::from_utf8_lossy(&body).contains("429") || String::from_utf8_lossy(&body).to_lowercase().contains("quota"), "{}", String::from_utf8_lossy(&body));
+    assert!(!file.exists());
+    assert!(health.is_healthy("injpimp"), "{}", health.state("injpimp"));
+
+    // Every hop refused: each failed hop is recorded, then the outcome with
+    // the status the caller gets.
+    std::fs::write(&file, "1 seat=ray\n").unwrap();
+    let deep = drill_file("deep");
+    std::fs::write(&deep, "1 seat=ray\n").unwrap();
+    let all = pimp_trace("ray", "req-44", "R7", head);
+    assert!(with_pimp_scope(Some(all), proxy_chat(&router, "cloud/injpimp/model-a")).await.is_err());
+    let records: Vec<Value> = std::fs::read_to_string(brainrouter::provider::fault_inject::trace_path())
+        .unwrap()
+        .lines()
+        .map(|line| serde_json::from_str::<Value>(line).unwrap())
+        .filter(|record| record["request_id"] == "req-44" && record["event"] != "injected")
+        .collect();
+    let shape: Vec<_> = records.iter().map(|r| (r["event"].clone(), r["hop"].clone(), r["provider"].clone(), r["status"].clone())).collect();
+    assert_eq!(
+        shape,
+        vec![
+            (json!("failed"), json!(0), json!("injpimp"), json!(429)),
+            (json!("failed"), json!(1), json!("deep"), json!(429)),
+            (json!("error"), Value::Null, Value::Null, Value::Null),
+        ],
+        "{records:?}"
+    );
+    assert!(records.iter().all(|r| r.get("error").is_none()), "no upstream text: {records:?}");
+    assert_eq!((&records[2]["reason"], &records[2]["rate_limited"]), (&json!("exhausted"), &json!(true)));
+
+    // With a local hop that fails too, the trail still lists every hop once,
+    // in order, and the local hop is classified by its own cause.
+    let local = proxy_router(&mock, format!("{}/down/v1", mock.url), &["cloud/deep/model-b"], true, Arc::clone(&health));
+    std::fs::write(&file, "1 seat=ray\n").unwrap();
+    std::fs::write(&deep, "1 seat=ray\n").unwrap();
+    let all = pimp_trace("ray", "req-45", "R7", head);
+    assert!(with_pimp_scope(Some(all), proxy_chat(&local, "cloud/injpimp/model-a")).await.is_err());
+    let records: Vec<Value> = std::fs::read_to_string(brainrouter::provider::fault_inject::trace_path())
+        .unwrap()
+        .lines()
+        .map(|line| serde_json::from_str::<Value>(line).unwrap())
+        .filter(|record| record["request_id"] == "req-45" && record["event"] != "injected")
+        .collect();
+    let shape: Vec<_> = records.iter().map(|r| (r["event"].clone(), r["hop"].clone(), r["provider"].clone())).collect();
+    assert_eq!(
+        shape,
+        vec![
+            (json!("failed"), json!(0), json!("injpimp")),
+            (json!("failed"), json!(1), json!("deep")),
+            (json!("failed"), json!(2), json!("local")),
+            (json!("error"), Value::Null, Value::Null),
+        ],
+        "{records:?}"
+    );
+    assert_ne!(records[2]["reason"], json!("rate_limited"), "the local hop keeps its own cause: {records:?}");
 }

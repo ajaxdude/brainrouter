@@ -937,6 +937,21 @@ impl Router {
         user_agent: String,
         role_header: &str,
     ) -> Result<(ProviderResponse, RouteInfo)> {
+        let result = self.route_tagged_role_inner(request, session_id, cwd, user_agent, role_header).await;
+        if let Some(trace) = crate::provider::fault_inject::current_pimp_trace() {
+            log_pimp_route(&trace, &result);
+        }
+        result
+    }
+
+    async fn route_tagged_role_inner(
+        &self,
+        request: ChatCompletionRequest,
+        session_id: Option<String>,
+        cwd: String,
+        user_agent: String,
+        role_header: &str,
+    ) -> Result<(ProviderResponse, RouteInfo)> {
         let header_role = Role::parse(role_header).unwrap_or(Role::Main);
         let selector = parse_selector(&request.model);
         // `subs` NAMES the subagent role and overrides the header (L3 spec).
@@ -2131,6 +2146,9 @@ impl Router {
             hops.push((hop_provider, reason));
         }
         if local_hop {
+            // Kept before the local attempt, so a deadline that drops it
+            // still leaves the cloud hops for the request's trail.
+            crate::provider::fault_inject::stash_failed_hops(failed.iter().map(trace_hop).collect());
             let (provider, reason) = hops.last().cloned().unwrap_or_default();
             let mut record = placeholder_cloud_record();
             record.id = provider;
@@ -2146,10 +2164,20 @@ impl Router {
                     circuit_open,
                     transient,
                 )
-                .await?;
+                .await
+                .inspect_err(|error| {
+                    // Not an exhausted walk, so its error carries no hops:
+                    // keep them (the local one classified by its own cause)
+                    // for the request's outcome record.
+                    let local = ("local".to_string(), None, format!("{:#}", error.root_cause()));
+                    crate::provider::fault_inject::stash_failed_hops(
+                        failed.iter().map(trace_hop).chain(std::iter::once(local)).collect(),
+                    );
+                })?;
             info.failed_attempts = failed;
             return Ok((response, info));
         }
+        crate::provider::fault_inject::stash_failed_hops(failed.iter().map(trace_hop).collect());
         Err(anyhow::Error::new(CloudChatExhausted {
             hops,
             rate_limited,
@@ -2469,6 +2497,12 @@ impl Router {
                     // Context, not a new error: a typed local failure (a
                     // context shortfall's 400) stays downcastable.
                     let cause = format!("{local:#}");
+                    // The cloud hop and this one, for the request's trail (a
+                    // walk calling this replaces them with all its hops).
+                    crate::provider::fault_inject::stash_failed_hops(vec![
+                        (record.id.clone(), Some(requested_cloud_model.clone()), error.clone()),
+                        ("local".to_string(), None, cause.clone()),
+                    ]);
                     local.context(format!("every target failed: cloud ({error}); local fallback ({cause})"))
                 })?;
             // The last target: an empty or broken local stream is exhaustion,
@@ -2484,12 +2518,18 @@ impl Router {
                     ProviderResponse::Stream(stream)
                 }
                 ManifestPeek::PseudoError(message) => {
-                    return Err(anyhow!(
-                        "every target failed: cloud ({error}); local fallback sent an error before output ({})",
-                        message.unwrap_or_else(|| "unknown".to_string())
-                    ))
+                    let cause = format!("sent an error before output ({})", message.unwrap_or_else(|| "unknown".to_string()));
+                    crate::provider::fault_inject::stash_failed_hops(vec![
+                        (record.id.clone(), Some(requested_cloud_model.clone()), error.clone()),
+                        ("local".to_string(), None, cause.clone()),
+                    ]);
+                    return Err(anyhow!("every target failed: cloud ({error}); local fallback {cause}"))
                 }
                 ManifestPeek::Failed(local) => {
+                    crate::provider::fault_inject::stash_failed_hops(vec![
+                        (record.id.clone(), Some(requested_cloud_model.clone()), error.clone()),
+                        ("local".to_string(), None, format!("{local:#}")),
+                    ]);
                     return Err(anyhow!("every target failed: cloud ({error}); local fallback ({local:#})"))
                 }
             };
@@ -3046,6 +3086,12 @@ impl Router {
         failed_provider: &str,
         exclude: Option<(String, String)>,
     ) -> Result<(ProviderResponse, RouteInfo)> {
+        // The failed hop as dialed: a pinned pool pick names its provider and
+        // model, not the generic label and the request's selector.
+        let (failed_provider, failed_model) = exclude
+            .clone()
+            .unwrap_or_else(|| (failed_provider.to_string(), request.model.clone()));
+        let failed_provider = failed_provider.as_str();
         let query = self.pool_query(&request, None);
         let records = self.providers.snapshot();
         let first = self
@@ -3067,7 +3113,6 @@ impl Router {
                 tokio::time::Instant::now() + CLOUD_CHAT_NO_LOCAL_BUDGET.saturating_sub(Duration::from_secs(1)),
             );
         }
-        let requested_primary = request.model.clone();
         let Some(first) = first else {
             // No stand-in resolves: the permitted local fallback is the last
             // target.
@@ -3097,7 +3142,7 @@ impl Router {
                             failed_attempts: vec![FailedAttempt {
                                 stage: failed_stage,
                                 provider: failed_provider.to_string(),
-                                model_key: requested_primary.clone(),
+                                model_key: failed_model.clone(),
                                 error: format!("{primary_error:#}"),
                                 hop: None,
                             }],
@@ -3109,14 +3154,26 @@ impl Router {
                     )),
                     Ok(Err(local)) => {
                         let cause = format!("{local:#}");
+                        crate::provider::fault_inject::stash_failed_hops(vec![
+                            (failed_provider.to_string(), Some(failed_model.clone()), format!("{primary_error:#}")),
+                            ("local".to_string(), None, cause.clone()),
+                        ]);
                         Err(local.context(format!("every target failed: {primary_error:#}; local fallback ({cause})")))
                     }
-                    Err(_) => Err(anyhow!("every target failed: {primary_error:#}; local fallback sent no output before the request deadline")),
+                    Err(_) => {
+                        crate::provider::fault_inject::stash_failed_hops(vec![
+                            (failed_provider.to_string(), Some(failed_model.clone()), format!("{primary_error:#}")),
+                            ("local".to_string(), None, "no output before the request deadline".to_string()),
+                        ]);
+                        Err(anyhow!("every target failed: {primary_error:#}; local fallback sent no output before the request deadline"))
+                    }
                 };
             }
+            crate::provider::fault_inject::stash_failed_hops(vec![(failed_provider.to_string(), Some(failed_model.clone()), format!("{primary_error:#}"))]);
             return Err(primary_error);
         };
-        let requested = request.model.clone();
+        let requested = failed_model;
+        let primary_hop = || (failed_provider.to_string(), Some(requested.clone()), format!("{primary_error:#}"));
         warn!(error = %primary_error, "primary failed before output; walking the cloud chat chain");
         let walk = self.route_cloud_chat(request, allow_local, role, first, true, Some(until), exclude);
         match tokio::time::timeout_at(until, walk).await {
@@ -3138,17 +3195,36 @@ impl Router {
             Ok(Err(cloud_error))
                 if primary_error.downcast_ref::<crate::engine_hipfire::ContextShortfall>().is_some() =>
             {
+                // The typed 400 stays the error; its walk's hops are kept.
+                keep_primary_hop(primary_hop());
                 Err(primary_error.context(format!("every cloud stand-in failed too ({cloud_error:#})")))
             }
             Err(_) if primary_error.downcast_ref::<crate::engine_hipfire::ContextShortfall>().is_some() => {
+                keep_primary_hop(primary_hop());
                 Err(primary_error.context("no cloud stand-in answered before the request deadline"))
             }
-            Ok(Err(cloud_error)) => Err(cloud_error.context(format!(
-                "the primary failed ({primary_error:#}) and every cloud stand-in failed too"
-            ))),
-            Err(_) => Err(anyhow!(
-                "the primary failed ({primary_error:#}) and no cloud stand-in answered before the request deadline"
-            )),
+            Ok(Err(mut cloud_error)) => {
+                // The primary is hop 0 of the walk's trail (and of the
+                // exhausted error the caller sees).
+                if let Some(exhausted) = cloud_error.downcast_mut::<CloudChatExhausted>() {
+                    exhausted.hops.insert(0, (failed_provider.to_string(), format!("{primary_error:#}")));
+                    // A rate-limited primary makes the whole walk rate-limited.
+                    exhausted.rate_limited |= match primary_error.downcast_ref::<CloudReviewerUnavailable>() {
+                        Some(unavailable) => unavailable.rate_limited,
+                        None => hop_failure(&format!("{:#}", primary_error.root_cause())).1 == "rate_limited",
+                    };
+                }
+                keep_primary_hop(primary_hop());
+                Err(cloud_error.context(format!(
+                    "the primary failed ({primary_error:#}) and every cloud stand-in failed too"
+                )))
+            }
+            Err(_) => {
+                keep_primary_hop(primary_hop());
+                Err(anyhow!(
+                    "the primary failed ({primary_error:#}) and no cloud stand-in answered before the request deadline"
+                ))
+            }
         }
     }
 
@@ -3501,6 +3577,148 @@ fn canonical_target(records: &[crate::providers::ProviderRecord], target: &crate
         .and_then(|p| p.model_match(&target.model))
         .map_or_else(|| target.model.clone(), |m| m.id.clone());
     (target.provider_id.clone(), model)
+}
+
+/// One `pimp hop` line per failed hop and one for the outcome, each with the
+/// request's Pimp identity, so a review's failed and served hops join on
+/// (seat, request id, row, head). No upstream text is kept.
+///
+/// Authoritative for cloud routes (explicit, `cloud`, and the cloud chat
+/// chain), where every hop is peeked to first output before `served`. On
+/// local-engine routes `served` means the stream was handed to the caller,
+/// and a local chain that fails throughout may record only its `error`. A
+/// request cancelled mid-walk records its injection, if any, and nothing else.
+fn log_pimp_route(trace: &crate::provider::fault_inject::PimpTrace, result: &Result<(ProviderResponse, RouteInfo)>) {
+    use crate::provider::fault_inject::{trace_id, PimpTrace};
+    let (seat, request_id) = (PimpTrace::field(&trace.seat), PimpTrace::field(&trace.request_id));
+    let (row, head) = (PimpTrace::field(&trace.row), PimpTrace::field(&trace.head));
+    match result {
+        Ok((_, info)) => {
+            for (hop, failed) in info.failed_attempts.iter().enumerate() {
+                let (status, reason) = hop_failure(&failed.error);
+                let (provider, model) = (trace_id(&failed.provider), trace_id(&failed.model_key));
+                warn!(seat, request_id, row, head, hop, provider = ?provider, model = ?model, outcome = "failed", status, reason, "pimp hop");
+                crate::provider::fault_inject::record(
+                    "failed",
+                    Some(trace),
+                    serde_json::json!({"hop": hop, "provider": provider, "model": model, "status": status, "reason": reason}),
+                );
+            }
+            let (served_provider, served_model) =
+                (trace_id(info.provider.as_deref().unwrap_or("local")), trace_id(&info.model_key));
+            info!(
+                seat, request_id, row, head,
+                hop = info.failed_attempts.len(),
+                provider = ?served_provider,
+                model = ?served_model,
+                outcome = "served",
+                "pimp hop"
+            );
+            crate::provider::fault_inject::record(
+                "served",
+                Some(trace),
+                serde_json::json!({
+                    "hop": info.failed_attempts.len(),
+                    "provider": served_provider,
+                    // The model the stream reported, as an id only.
+                    "model": served_model,
+                }),
+            );
+        }
+        Err(error) => {
+            // An exhausted walk keeps its hops: each is recorded, then the
+            // outcome with the status the caller gets.
+            let exhausted = error.downcast_ref::<CloudChatExhausted>();
+            let hops = crate::provider::fault_inject::take_failed_hops().unwrap_or_else(|| {
+                exhausted
+                    .map(|e| e.hops.iter().map(|(provider, reason)| (provider.clone(), None, reason.clone())).collect())
+                    .unwrap_or_default()
+            });
+            record_pimp_failed_hops(trace, &hops);
+            // The router's outcome only: the HTTP status the caller sees is
+            // chosen later (and a committed stream carries it in-band).
+            let reason = if exhausted.is_some() { "exhausted" } else { hop_failure(&format!("{error:#}")).1 };
+            let rate_limited = exhausted.is_some_and(|e| e.rate_limited);
+            warn!(seat, request_id, row, head, outcome = "error", reason, rate_limited, "pimp hop");
+            crate::provider::fault_inject::record("error", Some(trace), serde_json::json!({"reason": reason, "rate_limited": rate_limited}));
+        }
+    }
+}
+
+/// The walk's primary ahead of any hops its stand-ins left, or alone.
+fn trace_hop(failed: &FailedAttempt) -> crate::provider::fault_inject::FailedHop {
+    (failed.provider.clone(), Some(failed.model_key.clone()), failed.error.clone())
+}
+
+fn keep_primary_hop(primary: crate::provider::fault_inject::FailedHop) {
+    if !crate::provider::fault_inject::prepend_failed_hop(primary.clone()) {
+        crate::provider::fault_inject::stash_failed_hops(vec![primary]);
+    }
+}
+
+fn record_pimp_failed_hops<'a>(
+    trace: &crate::provider::fault_inject::PimpTrace,
+    hops: impl IntoIterator<Item = &'a crate::provider::fault_inject::FailedHop>,
+) {
+    use crate::provider::fault_inject::PimpTrace;
+    let (seat, request_id) = (PimpTrace::field(&trace.seat), PimpTrace::field(&trace.request_id));
+    let (row, head) = (PimpTrace::field(&trace.row), PimpTrace::field(&trace.head));
+    use crate::provider::fault_inject::trace_id;
+    for (hop, (provider, model, text)) in hops.into_iter().enumerate() {
+        let (provider, model) = (trace_id(provider), model.as_deref().map(trace_id));
+        // A local failure's text can wrap the cloud error before it: never
+        // borrow that status.
+        let (status, reason) = if provider == "local" { (None, "local_failed") } else { hop_failure(text) };
+        warn!(seat, request_id, row, head, hop, provider = ?provider, model = ?model, outcome = "failed", status, reason, "pimp hop");
+        crate::provider::fault_inject::record(
+            "failed",
+            Some(trace),
+            serde_json::json!({"hop": hop, "provider": provider, "model": model, "status": status, "reason": reason}),
+        );
+    }
+}
+
+/// A failed hop as (HTTP status if one was reported, router category): never
+/// the upstream's error text, which may quote the request.
+fn hop_failure(error: &str) -> (Option<u16>, &'static str) {
+    // Only the router's own wording carries a real HTTP status: an
+    // adapter's "returned error status NNN" or a hop's "HTTP NNN; its error
+    // body ...". Whichever router marker comes first wins, so an error frame
+    // on a 200 stream (whose text may quote any status) has none.
+    let code_after = |at: usize| {
+        error[at..].split(|c: char| !c.is_ascii_digit()).find(|part| !part.is_empty()).and_then(|part| part.parse::<u16>().ok())
+    };
+    let mut markers: Vec<(usize, Option<u16>)> = Vec::new();
+    if let Some(at) = error.find("returned error status ") {
+        markers.push((at, code_after(at + "returned error status ".len())));
+    }
+    if let Some(at) = error.find("; its error body") {
+        let start = error[..at].rfind("HTTP ").map(|h| h + "HTTP ".len());
+        markers.push((start.unwrap_or(at), start.and_then(code_after)));
+    }
+    for in_band in ["error frame before output", "sent an error before output"] {
+        if let Some(at) = error.find(in_band) {
+            markers.push((at, None));
+        }
+    }
+    let status = markers.into_iter().min_by_key(|(at, _)| *at).and_then(|(_, code)| code).filter(|code| (100..600).contains(code));
+    let lower = error.to_ascii_lowercase();
+    let reason = match status {
+        // The health classifier's account rule (a model-level 403 is not
+        // one; a 400 for spent credit is).
+        _ if crate::health::is_account_fault(status, error) => "account",
+        Some(429) => "rate_limited",
+        Some(code) if code >= 500 => "upstream_5xx",
+        Some(_) => "upstream_4xx",
+        // An in-band (HTTP 200 stream) rate limit: no status, same class.
+        None if is_rate_limit_text(error) || lower.contains("(429)") => "rate_limited",
+        None if lower.contains("budget is spent") => "budget_spent",
+        None if lower.contains("no response within") || lower.contains("timed out") || lower.contains("no output within") => "timeout",
+        None if lower.contains("circuit") || lower.contains("cooling down") || lower.contains("cool-down") => "circuit_open",
+        None if lower.contains("connect") => "connect",
+        None => "other",
+    };
+    (status, reason)
 }
 
 /// A disabled record naming a failed cloud hop for `cloud_fallback`.
@@ -4848,6 +5066,22 @@ fn extract_prompt_excerpt(request: &ChatCompletionRequest) -> String {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn a_failed_hop_is_classified_without_its_text() {
+        use super::hop_failure;
+        assert_eq!(hop_failure("syn returned error status 429 Too Many Requests: {\"echo\": \"secret prompt\"}"), (Some(429), "rate_limited"));
+        assert_eq!(hop_failure("HTTP 402; its error body did not arrive within 3.0 s"), (Some(402), "account"));
+        assert_eq!(hop_failure("x returned error status 403 Forbidden: model not allowed"), (Some(403), "upstream_4xx"));
+        assert_eq!(hop_failure("x returned error status 503 Service Unavailable"), (Some(503), "upstream_5xx"));
+        assert_eq!(hop_failure("no response within 12.0 s"), (None, "timeout"));
+        assert_eq!(hop_failure("upstream error event: Rate limit reached (429): too many requests"), (None, "rate_limited"));
+        assert_eq!(hop_failure("provider sent an error frame before output: rate_limit_error: slow down"), (None, "rate_limited"));
+        assert_eq!(hop_failure("provider sent an error frame before output: HTTP 429 slow down"), (None, "rate_limited"));
+        assert_eq!(hop_failure("cloud reviewer route: `syn`: provider sent an error frame before output: status 429"), (None, "rate_limited"));
+        assert_eq!(hop_failure("syn returned error status 503 Service Unavailable: error frame before output"), (Some(503), "upstream_5xx"));
+        assert_eq!(hop_failure("not dialed: the cloud header budget is spent"), (None, "budget_spent"));
+    }
+
     use super::*;
 
     fn metered(health: &Arc<HealthTracker>, items: Vec<anyhow::Result<bytes::Bytes>>) -> crate::provider::SseStream {
