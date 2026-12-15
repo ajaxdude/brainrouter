@@ -1,0 +1,13 @@
+conc-mutex-await         request_changes  1.0
+conc-check-then-act      request_changes  1.0
+conc-goroutine-loopvar   request_changes  1.0
+err-swallow              request_changes  0.5
+err-defer-close          request_changes  1.0
+sec-path-traversal       None             0.0
+sec-timing-compare       None             0.0
+api-fetch-ok             None             0.0
+api-mutable-default      None             0.0
+clean-rename             None             0.0
+clean-guard              None             0.0
+clean-context            None             0.0
+TOTAL 4.5/12

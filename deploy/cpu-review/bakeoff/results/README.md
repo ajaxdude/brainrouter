@@ -25,3 +25,11 @@ llmvital6 one-resident-model preflight.
 |---|---|---|---|
 | glm-nothink | 9/12 | 23.3 GiB | approved the mutex-across-await, defer-close (lost write error and unflushed bufio), and path traversal |
 | glm-capped, qwen3-coder-next, gpt-oss-20b-high | not run | | |
+
+### Round 2, continued (2026-12-14, 8:26–8:56 PM; nice 19, 8 threads)
+| config | score | peak RSS | notes |
+|---|---|---|---|
+| qwen3-coder-next | **11/12** | 42.9 GiB | Best. Fast: no thinking, about 1–7 s per case. |
+| glm-nothink | 9/12 | 23.3 GiB | Earlier run, see above. |
+| gpt-oss-20b-high | 3 of 12 cases done | n/a | Hit its 18-minute cap after 4 cases. High effort thinks to the 8192-token cap (up to 542 s per case). Too slow for reviews. |
+| glm-capped (--reasoning-budget 2048) | invalid | n/a | Its server stopped answering mid-run (connection refused); the score file counts the missing answers as misses. Rerun needed. |
