@@ -430,6 +430,25 @@ pub struct PoolQuery {
     pub tier: Option<ModelTier>,
     /// Providers excluded because a `stop`-mode budget is exhausted.
     pub over_budget: HashSet<String>,
+    /// (provider, model id) a pool or gateway-`auto` pick must never land
+    /// on (the triage model, for review traffic). A gateway whose `auto`
+    /// could answer with one is skipped for the pool instead.
+    pub never: Vec<(String, String)>,
+}
+
+impl PoolQuery {
+    fn never_hosts(&self, provider_id: &str) -> bool {
+        self.never.iter().any(|(id, _)| id == provider_id)
+    }
+
+    /// A never-listed model, or a gateway's `auto` that could answer with one.
+    fn never_picks(&self, provider: &ProviderRecord, model_id: &str) -> bool {
+        // Canonicalized like the dispatch guard: an ID that is also an
+        // earlier model's alias dials that model.
+        let canonical = provider.model_match(model_id).map_or(model_id, |m| m.id.as_str());
+        self.never.iter().any(|(id, never)| *id == provider.id && never == canonical)
+            || (provider.kind == ProviderKind::Manifest && model_id == "auto" && self.never_hosts(&provider.id))
+    }
 }
 
 /// The concrete provider+model a `cloud` selector resolved to.
@@ -483,7 +502,7 @@ pub fn resolve_cloud_target(
     let Some(rest) = cloud_model else {
         if let Some(manifest) = enabled
             .iter()
-            .find(|p| p.kind == ProviderKind::Manifest && p.auto)
+            .find(|p| p.kind == ProviderKind::Manifest && p.auto && !query.never_hosts(&p.id))
         {
             return Ok(target(manifest, "auto".to_string()));
         }
@@ -561,6 +580,9 @@ fn pool_top(enabled: &[&ProviderRecord], query: &PoolQuery) -> Option<CloudTarge
             continue;
         }
         for (model_index, model) in provider.models.iter().enumerate() {
+            if query.never_picks(provider, &model.id) {
+                continue;
+            }
             if query.needs_tools && !model.tools {
                 continue;
             }
@@ -592,6 +614,37 @@ pub fn resolve_bare_model(records: &[ProviderRecord], key: &str) -> Option<(Stri
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn a_never_listed_model_is_skipped_by_the_pool_and_gateway_auto() {
+        let rec = |id: &str, kind: ProviderKind, auto: bool, models: &[&str]| -> ProviderRecord {
+            serde_json::from_value(serde_json::json!({
+                "id": id, "kind": kind, "base_url": "http://x/v1", "auto": auto,
+                "models": models.iter().map(|m| serde_json::json!({"id": m})).collect::<Vec<_>>()
+            }))
+            .unwrap()
+        };
+        let records = vec![
+            rec("syn", ProviderKind::Manifest, false, &["gpt-oss-120b", "deepseek-1017"]),
+            rec("deep", ProviderKind::OpenaiCompatible, false, &["deepseek-1017"]),
+        ];
+        let open = PoolQuery::default();
+        assert_eq!(resolve_cloud_target(&records, None, &open).unwrap().model, "gpt-oss-120b");
+        let review = PoolQuery { never: vec![("syn".into(), "gpt-oss-120b".into())], ..Default::default() };
+        let pick = resolve_cloud_target(&records, None, &review).unwrap();
+        assert_eq!((pick.provider_id.as_str(), pick.model.as_str()), ("syn", "deepseek-1017"));
+        let listed_auto = vec![rec("syn", ProviderKind::Manifest, false, &["auto", "gpt-oss-120b"]), records[1].clone()];
+        let pick = resolve_cloud_target(&listed_auto, None, &review).unwrap();
+        assert_eq!((pick.provider_id.as_str(), pick.model.as_str()), ("deep", "deepseek-1017"), "listed auto skipped");
+        let mut aliased = vec![rec("syn", ProviderKind::Manifest, false, &["gpt-oss-120b", "oss", "deepseek-1017"]), records[1].clone()];
+        aliased[0].models[0].alias = Some("oss".into());
+        let pick = resolve_cloud_target(&aliased, None, &review).unwrap();
+        assert_eq!((pick.provider_id.as_str(), pick.model.as_str()), ("syn", "deepseek-1017"), "alias collision skipped");
+        let auto = vec![rec("syn", ProviderKind::Manifest, true, &["gpt-oss-120b"]), records[1].clone()];
+        assert_eq!(resolve_cloud_target(&auto, None, &open).unwrap().model, "auto");
+        let pick = resolve_cloud_target(&auto, None, &review).unwrap();
+        assert_eq!((pick.provider_id.as_str(), pick.model.as_str()), ("deep", "deepseek-1017"), "gateway auto skipped");
+    }
+
     use super::*;
 
     fn provider(id: &str, kind: ProviderKind, models: Vec<ProviderModel>) -> ProviderRecord {

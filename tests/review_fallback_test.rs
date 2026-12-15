@@ -2430,3 +2430,64 @@ async fn a_review_chain_or_subs_card_never_lands_on_the_triage_model() {
     assert!(error.to_string().contains("never serves reviews"), "{error}");
     assert!(chat_as(&router, "subs", "main").await.is_ok(), "subs without the tag may opt in");
 }
+
+/// A review card left unset (`auto`) or reset to bare `cloud` picks from the
+/// pool: even with the triage model listed first, a review lands on the next
+/// real reviewer and never dials the triage model. Seat chat keeps the order.
+#[tokio::test]
+async fn an_unpinned_review_pool_pick_skips_the_triage_model() {
+    isolate_user_state();
+    for card in ["cloud", "auto"] {
+        let mock = MockFleet::start().await;
+        let mut records = fleet_records(&mock.url);
+        let deep = records.iter_mut().find(|r| r.id == "deep").unwrap();
+        deep.models = vec![
+            serde_json::from_value(json!({"id": "triage-model"})).unwrap(),
+            serde_json::from_value(json!({"id": "model-b"})).unwrap(),
+        ];
+        // `deep` first, so the pool's top pick is the triage model.
+        records.sort_by_key(|r| r.id != "deep");
+        let cards = Arc::new(RoleCardStore::memory(Default::default()));
+        if card != "auto" {
+            cards.set_assignment(GLOBAL_SCOPE, Role::Review, card).unwrap();
+        }
+        let mut router = build_router(&mock.url, cards.clone(), Arc::new(HealthTracker::new()), Arc::new(ProviderStore::in_memory_with(records.clone())));
+        router.install_cloud_chat(brainrouter::config::CloudChatConfig {
+            triage_model: Some("cloud/deep/triage-model".into()),
+            ..Default::default()
+        });
+        let router = Arc::new(router);
+        let info = chat_as(&router, "cloud", "main").await.expect("seat chat serves");
+        assert_eq!(info.model_key, "triage-model", "seat chat pool order unchanged");
+        let preview: brainrouter::types::ChatCompletionRequest =
+            serde_json::from_value(json!({"model": "cloud", "messages": [{"role": "user", "content": "hi"}]})).unwrap();
+        let seen = router.expose_candidates(&preview, "review", "").await;
+        assert!(seen.contains(&"model-b".to_string()) && !seen.contains(&"triage-model".to_string()), "LAN review preview: {seen:?}");
+        let sessions = Arc::new(SessionManager::new());
+        let (_dir, cwd) = Dir::new();
+        let service = Arc::new(ReviewService::new(
+            Arc::clone(&router),
+            sessions.clone(),
+            cards,
+            Default::default(),
+            Default::default(),
+            Arc::new(ProviderStore::in_memory_with(records)),
+            "default-local".to_string(),
+        ));
+        let before = mock.calls().len();
+        let result = tokio::time::timeout(
+            std::time::Duration::from_secs(30),
+            service.start_review("fb-test".into(), "pool guard".into(), None, vec![], cwd.to_str().unwrap().into()),
+        )
+        .await
+        .expect("review finishes")
+        .unwrap();
+        let review_calls = mock.calls()[before..].to_vec();
+        assert!(!review_calls.iter().any(|(_, model)| model == "triage-model"), "{card}: {review_calls:?}");
+        if card == "cloud" {
+            assert_eq!(result.status, ReviewStatus::Approved, "{:?}", result.feedback);
+            assert_eq!(review_calls, vec![("/deep/v1/chat/completions".to_string(), "model-b".into())], "{card}");
+        }
+        eprintln!("{card}: status={:?} calls={review_calls:?}", result.status);
+    }
+}

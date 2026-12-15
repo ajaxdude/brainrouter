@@ -2544,6 +2544,8 @@ impl Router {
             needs_tools,
             tier: tier.and_then(crate::providers::ModelTier::parse),
             over_budget: self.budget.stop_excluded(&records),
+            // A review's pool pick never lands on the triage model.
+            never: if review_traffic() { self.triage_identity().into_iter().collect() } else { Vec::new() },
         }
     }
 
@@ -2747,6 +2749,22 @@ impl Router {
         role_header: &str,
         cwd: &str,
     ) -> Vec<String> {
+        // Previewed under the same review scope dispatch uses, so pool picks
+        // match (a review never resolves to the triage model).
+        let preview = self.expose_candidates_inner(request, role_header, cwd);
+        if matches!(Role::parse(role_header), Ok(Role::Review)) && !review_traffic() {
+            REVIEW_TRAFFIC.scope((), preview).await
+        } else {
+            preview.await
+        }
+    }
+
+    async fn expose_candidates_inner(
+        &self,
+        request: &ChatCompletionRequest,
+        role_header: &str,
+        cwd: &str,
+    ) -> Vec<String> {
         let mut out: Vec<String> = Vec::new();
         let header_role = Role::parse(role_header).unwrap_or(Role::Main);
         let selector = parse_selector(&request.model);
@@ -2792,7 +2810,7 @@ impl Router {
             let records = self.providers.snapshot();
             for member in self.cloud_chat.fallback_chain.iter().filter_map(|sel| cloud_chain_member(sel)) {
                 if let Ok(resolved) = crate::providers::resolve_cloud_target(&records, member.as_deref(), &query) {
-                    self.push_expose_candidate(&mut out, &resolved.model);
+                    self.push_cloud_candidate(&mut out, &resolved);
                 }
             }
         }
@@ -2818,7 +2836,7 @@ impl Router {
                     if let Ok(resolved) =
                         crate::providers::resolve_cloud_target(&records, target.as_deref(), &query)
                     {
-                        self.push_expose_candidate(&mut out, &resolved.model);
+                        self.push_cloud_candidate(&mut out, &resolved);
                     }
                 }
                 if !review_strict && (!policy.is_active() || policy.local_fallback) {
@@ -2853,7 +2871,7 @@ impl Router {
                             None,
                             &query,
                         ) {
-                            self.push_expose_candidate(&mut out, &resolved.model);
+                            self.push_cloud_candidate(&mut out, &resolved);
                         }
                         // route_slot always allows the managed fallback.
                         self.push_expose_candidate(&mut out, &self.fallback_model);
@@ -2876,6 +2894,18 @@ impl Router {
     /// Add a dispatchable model plus its alias-resolved forms (swap catalog
     /// alias, provider id/alias), so the LAN check covers the POST-alias wire
     /// value, not just the selector spelling.
+    /// A resolved cloud target: its wire model and that provider's canonical
+    /// id only (an alias is never re-resolved across other providers).
+    fn push_cloud_candidate(&self, out: &mut Vec<String>, target: &crate::providers::CloudTarget) {
+        let records = self.providers.snapshot();
+        let (_, canonical) = canonical_target(&records, target);
+        for variant in [target.model.clone(), canonical] {
+            if !variant.is_empty() && !out.contains(&variant) {
+                out.push(variant);
+            }
+        }
+    }
+
     fn push_expose_candidate(&self, out: &mut Vec<String>, model: &str) {
         if model.is_empty() {
             return;
