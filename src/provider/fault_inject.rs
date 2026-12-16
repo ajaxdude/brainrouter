@@ -194,6 +194,9 @@ struct ScopeState {
     /// Set once the router has admitted an attested review: its dials must
     /// not follow redirects ([`attested_dispatch`]).
     attested: std::sync::atomic::AtomicBool,
+    /// The LAN lane's expose list, set by the LAN handler for an attested
+    /// review: every hop it dispatches must be listed ([`egress_expose`]).
+    expose: Mutex<Option<std::collections::HashSet<String>>>,
     /// Providers whose latest dispatch in this review was drilled: that
     /// attempt's failures are the drill's, not the provider's, and stay out
     /// of shared health. The next dispatch to the provider clears the mark,
@@ -208,7 +211,7 @@ tokio::task_local! {
 /// Run a review loop with its identity in scope, so a scoped drill can match
 /// exactly that review's requests.
 pub async fn with_review_scope<F: std::future::Future>(session_id: String, task_id: String, f: F) -> F::Output {
-    let state = ScopeState { review: Some((session_id, task_id)), pimp: None, failed_hops: Mutex::new(None), payload: Mutex::new(None), attested: Default::default(), drilled: Mutex::new(Vec::new()) };
+    let state = ScopeState { review: Some((session_id, task_id)), pimp: None, failed_hops: Mutex::new(None), payload: Mutex::new(None), attested: Default::default(), expose: Mutex::new(None), drilled: Mutex::new(Vec::new()) };
     REVIEW_SCOPE.scope(std::sync::Arc::new(state), f).await
 }
 
@@ -216,7 +219,7 @@ pub async fn with_review_scope<F: std::future::Future>(session_id: String, task_
 pub async fn with_pimp_scope<F: std::future::Future>(trace: Option<PimpTrace>, f: F) -> F::Output {
     match trace {
         Some(trace) => {
-            let state = ScopeState { review: None, pimp: Some(trace), failed_hops: Mutex::new(None), payload: Mutex::new(None), attested: Default::default(), drilled: Mutex::new(Vec::new()) };
+            let state = ScopeState { review: None, pimp: Some(trace), failed_hops: Mutex::new(None), payload: Mutex::new(None), attested: Default::default(), expose: Mutex::new(None), drilled: Mutex::new(Vec::new()) };
             REVIEW_SCOPE.scope(std::sync::Arc::new(state), f).await
         }
         None => f.await,
@@ -314,6 +317,20 @@ pub fn bound_payload() -> Option<(String, bool)> {
 /// Mark this scope's request as an admitted attested review.
 pub fn mark_attested() {
     let _ = REVIEW_SCOPE.try_with(|scope| scope.attested.store(true, std::sync::atomic::Ordering::Relaxed));
+}
+
+/// Limit this scope's dispatch to the LAN lane's expose list.
+pub fn limit_egress(expose: std::collections::HashSet<String>) {
+    let _ = REVIEW_SCOPE.try_with(|scope| {
+        if let Ok(mut slot) = scope.expose.lock() {
+            *slot = Some(expose);
+        }
+    });
+}
+
+/// What [`limit_egress`] set in this scope, if anything.
+pub fn egress_expose() -> Option<std::collections::HashSet<String>> {
+    REVIEW_SCOPE.try_with(|scope| scope.expose.lock().ok().and_then(|slot| slot.clone())).ok().flatten()
 }
 
 /// True inside an admitted attested review: an upstream redirect would be a
@@ -857,6 +874,19 @@ mod tests {
             assert_eq!(std::fs::read_to_string(&path).unwrap(), bad);
         }
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn the_lan_egress_limit_lives_only_in_its_scope() {
+        assert_eq!(egress_expose(), None);
+        let limited = with_pimp_scope(Some(PimpTrace { seat: Some("s".into()), ..Default::default() }), async {
+            let before = egress_expose();
+            limit_egress(["m".to_string()].into_iter().collect());
+            (before, egress_expose())
+        })
+        .await;
+        assert_eq!(limited, (None, Some(["m".to_string()].into_iter().collect())));
+        assert_eq!(egress_expose(), None);
     }
 
     #[test]

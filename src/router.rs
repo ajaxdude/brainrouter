@@ -3039,8 +3039,9 @@ impl Router {
     fn push_cloud_candidate(&self, out: &mut Vec<String>, target: &crate::providers::CloudTarget) {
         // An attested review never dials these hops, so they need no exposure.
         let records = self.providers.snapshot();
-        // shortcut: dispatch re-reads providers, so a live edit between this
-        // preview and the dial is not re-checked (as for every LAN route).
+        // Dispatch re-checks each attested LAN hop against the lane's expose
+        // list on the record it dials (`payload_unsafe`), so a provider edit
+        // after this preview cannot widen what is reached.
         if self.attested_review()
             && (target.lan_peer
                 || target.kind == crate::providers::ProviderKind::Anthropic
@@ -3903,7 +3904,13 @@ impl Router {
         if record.kind == crate::providers::ProviderKind::Anthropic {
             return Some(format!("{ROUTE_UNFIT} `{}/{model}` converts the attested payload", record.id));
         }
-        record.lan_peer.then(|| format!("{ROUTE_UNFIT} `{}/{model}` is a federation peer that may rewrite the attested payload", record.id))
+        if record.lan_peer {
+            return Some(format!("{ROUTE_UNFIT} `{}/{model}` is a federation peer that may rewrite the attested payload", record.id));
+        }
+        // A LAN review dials only what its lane exposes, judged on the record
+        // this hop dispatches (the expose preview read an earlier snapshot).
+        let expose = crate::provider::fault_inject::egress_expose()?;
+        unexposed(&expose, record, model).then(|| format!("{ROUTE_UNFIT} `{}/{model}` is not in the LAN expose list", record.id))
     }
 
     /// The attestation policy holds for this request: its hops must not
@@ -3950,6 +3957,13 @@ pub(crate) fn attestation_failure(trace: &crate::provider::fault_inject::PimpTra
     }
 }
 
+/// The LAN expose rule at dispatch: the hop's model and its declared wire id
+/// (both names the expose preview lists) must each be exposed.
+fn unexposed(expose: &std::collections::HashSet<String>, record: &crate::providers::ProviderRecord, model: &str) -> bool {
+    let canonical = record.model_match(model).map_or_else(|| model.to_string(), |m| m.id.clone());
+    !expose.contains(model) || !expose.contains(&canonical)
+}
+
 /// True when `request`, as parsed from `body`, serializes back to the same
 /// JSON apart from `model` and `stream` (the only fields a cloud hop
 /// rewrites): a field the parse drops or normalizes (a `null` that becomes
@@ -3990,8 +4004,8 @@ fn same_json(a: &serde_json::Value, b: &serde_json::Value) -> bool {
 }
 
 /// Deserializes only JSON a parse keeps intact: no repeated key in any
-/// object (a parse keeps the last) and no integer past f64 precision (a
-/// parse rounds it, so the route would get another number).
+/// object (a parse keeps the last) and no decimal or exponent number (its
+/// literal may not survive the parse). Integers serde holds as i64/u64 pass.
 struct Lossless;
 
 impl<'de> serde::Deserialize<'de> for Lossless {
@@ -4005,13 +4019,10 @@ impl<'de> serde::Deserialize<'de> for Lossless {
             fn visit_bool<E>(self, _: bool) -> Result<Self::Value, E> { Ok(Lossless) }
             fn visit_i64<E>(self, _: i64) -> Result<Self::Value, E> { Ok(Lossless) }
             fn visit_u64<E>(self, _: u64) -> Result<Self::Value, E> { Ok(Lossless) }
-            fn visit_f64<E: serde::de::Error>(self, value: f64) -> Result<Self::Value, E> {
-                // shortcut: decimals are compared as f64 values, not as text.
-                // `>=`: 2^53 itself may be a rounded 2^53 + 1 literal.
-                if value.fract() == 0.0 && value.abs() >= 9_007_199_254_740_992.0 {
-                    return Err(E::custom("integer beyond f64 precision"));
-                }
-                Ok(Lossless)
+            // Any decimal or exponent literal: its text is gone once parsed,
+            // so whether the route gets the same number cannot be shown.
+            fn visit_f64<E: serde::de::Error>(self, _: f64) -> Result<Self::Value, E> {
+                Err(E::custom("decimal number"))
             }
             fn visit_str<E>(self, _: &str) -> Result<Self::Value, E> { Ok(Lossless) }
             fn visit_unit<E>(self) -> Result<Self::Value, E> { Ok(Lossless) }
@@ -5464,6 +5475,42 @@ fn extract_prompt_excerpt(request: &ChatCompletionRequest) -> String {
 
 #[cfg(test)]
 mod tests {
+
+    #[test]
+    fn an_attested_body_with_any_decimal_number_is_not_preserved() {
+        let preserved = |body: &str| {
+            let request: crate::types::ChatCompletionRequest = serde_json::from_str(body).unwrap();
+            super::preserves_payload(body.as_bytes(), &request)
+        };
+        let with = |extra: &str| format!(r#"{{"model":"cloud/x/m","stream":true,"messages":[{{"role":"user","content":"r"}}]{extra}}}"#);
+        assert!(preserved(&with("")));
+        assert!(preserved(&with(r#","max_tokens":4096"#)));
+        // Integers serde holds exactly, at the edges of i64 and u64.
+        assert!(preserved(&with(r#","metadata":{"a":9007199254740993,"b":-9223372036854775808,"c":18446744073709551615}"#)));
+        // Every decimal or exponent literal fails closed, exact or not.
+        for literal in ["0.7", "0.5", "1.0", "1e2", "1E-3", "-0.0", "0.1000000000000000055511151231257827", "9007199254740993.0", "123456789012345678901234567890"] {
+            assert!(!preserved(&with(&format!(r#","metadata":{{"n":{literal}}}"#))), "{literal}");
+        }
+    }
+
+    #[test]
+    fn a_lan_attested_hop_must_be_exposed_under_both_of_its_names() {
+        let record: crate::providers::ProviderRecord = serde_json::from_value(serde_json::json!({
+            "id": "deep", "kind": "openai-compatible", "base_url": "http://127.0.0.1:9/v1",
+            "models": [{"id": "deepseek-ai/V4", "alias": "v4", "ctx": 100000}]
+        }))
+        .unwrap();
+        let expose = |names: &[&str]| names.iter().map(|name| name.to_string()).collect::<std::collections::HashSet<_>>();
+        assert!(!super::unexposed(&expose(&["deepseek-ai/V4"]), &record, "deepseek-ai/V4"));
+        // By alias: the alias and the wire id it dispatches as.
+        assert!(!super::unexposed(&expose(&["v4", "deepseek-ai/V4"]), &record, "v4"));
+        assert!(super::unexposed(&expose(&["v4"]), &record, "v4"));
+        assert!(super::unexposed(&expose(&["deepseek-ai/V4"]), &record, "v4"));
+        assert!(super::unexposed(&expose(&[]), &record, "deepseek-ai/V4"));
+        // An undeclared model is judged by its own name only.
+        assert!(super::unexposed(&expose(&["deepseek-ai/V4"]), &record, "other"));
+    }
+
     #[test]
     fn a_route_fits_only_with_declared_room_for_the_output_reserve() {
         let record = |kind: crate::providers::ProviderKind, ctx: u64| crate::providers::ProviderRecord {

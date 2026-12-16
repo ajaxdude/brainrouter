@@ -318,6 +318,7 @@ async fn handle(
             let routed = crate::provider::fault_inject::with_pimp_scope(trace, async {
                 if app.router.attested_review() {
                     crate::provider::fault_inject::bind_payload(&bytes, crate::router::preserves_payload(&bytes, &request));
+                    crate::provider::fault_inject::limit_egress(lane.expose.clone());
                 }
                 if let Some(refused) = app.router.review_unattested(&request) {
                     return Err(refused.recorded());

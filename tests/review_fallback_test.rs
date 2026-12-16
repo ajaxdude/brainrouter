@@ -3141,6 +3141,35 @@ async fn an_opted_in_review_is_dialed_only_with_a_payload_bound_count() {
     let _ = send(&router, review("att-redirect-off", Some(digest(&now)), Some(900)), Some(&now), &now).await;
     assert!(mock.all_paths().iter().any(|p| p.starts_with("/hopped/")), "{:?}", mock.all_paths());
 
+    // Under a LAN lane's expose list, a hop it does not list is skipped
+    // before its dial and the listed chain member serves.
+    let mock = MockFleet::start().await;
+    let router = router_for(&mock, "syn", true);
+    let exposed: std::collections::HashSet<String> = ["cloud/attsyn/model-a", "model-b"].iter().map(|name| name.to_string()).collect();
+    let request: brainrouter::types::ChatCompletionRequest = serde_json::from_slice(&now).unwrap();
+    let (_, info) = with_pimp_scope(Some(review("att-lan", Some(digest(&now)), Some(900))), async {
+        bind_payload(&now, brainrouter::router::preserves_payload(&now, &request));
+        brainrouter::provider::fault_inject::limit_egress(exposed);
+        router.route_tagged_role(request, None, String::new(), "test".into(), "main").await
+    })
+    .await
+    .expect("the exposed chain member serves");
+    assert_eq!(info.effective_provider.as_deref(), Some("deep"));
+    assert!(info.failed_attempts[0].error.contains("not in the LAN expose list"), "{}", info.failed_attempts[0].error);
+    assert_eq!(mock.all_paths(), vec!["/deep/v1/chat/completions".to_string()]);
+
+    // A decimal sampling value cannot be shown to reach the route as sent.
+    let decimal = serde_json::to_vec(&json!({
+        "model": "cloud/attsyn/model-a", "stream": true, "temperature": 0.5,
+        "messages": [{"role": "user", "content": "review"}],
+    }))
+    .unwrap();
+    let mock = MockFleet::start().await;
+    let router = router_for(&mock, "syn", true);
+    let error = send(&router, review("att-decimal", Some(digest(&decimal)), Some(900)), Some(&decimal), &decimal).await.err().expect("decimal refused");
+    assert_eq!(refusal(error), Some("payload_not_preserved"));
+    assert!(mock.all_paths().is_empty(), "{:?}", mock.all_paths());
+
     // Routes that would rewrite the payload, or dial before routing, are
     // refused even with a good attestation: local, auto, and the triage model.
     for (request_id, model, want) in [

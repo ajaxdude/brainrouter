@@ -181,15 +181,19 @@ it needs a valid row and head, `X-Pimp-Prompt-Tokens`, and
 bytes sent to `/v1/chat/completions`, and must name an explicit `cloud` or
 `cloud/<id>` route. A missing, malformed, stale or mismatched value, a
 `/v1/messages` request (converted before routing), a body the parse would not
-carry unchanged (dropped, repeated or rounded fields, or one that does not
-parse), a local, `auto` or bare selector, or the triage route or its model
+carry unchanged (dropped or repeated fields, any decimal or exponent
+number such as `"temperature": 0.7`, whose literal a parse may not keep, or one
+that does not parse), a local, `auto` or bare selector, or the triage route or its model
 answers 422 `review_unattested` with its `reason`, `retryable: false` and
-nothing dialed (on the LAN listener, before its expose preview). Attested
+nothing dialed (on the LAN listener, before its expose preview). On the LAN
+listener each attested hop is also checked, on the record it dials, against
+the lane's expose list, and skipped as `route_unfit` if not listed. Attested
 dispatch does not follow redirects. An Anthropic-kind
 hop, which would convert the payload, and a federation peer (`--lan-peer`,
 which may rewrite it) are skipped as `route_unfit`, so under this policy the
 on-demand CPU peer does not serve attested reviews. The digest binds the count to the payload; it does not show who
-measured it (the listener does not authenticate callers).
+measured it (the listener does not authenticate callers), and nothing here
+verifies the count against any route's tokenizer.
 
 Federation peers (`--lan-peer`, e.g. a second box serving one pinned model) are
 reachable only by explicit selector and are never pooled as cloud; budgets and
