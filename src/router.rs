@@ -561,26 +561,28 @@ impl Router {
             resolution.target = parse_selector(model);
             return Ok(resolution);
         }
-        if !review {
-            return Ok(resolution);
-        }
-        let requested = match &resolution.target {
-            Selector::Cloud => None,
-            Selector::CloudId(id) => Some(id.clone()),
-            _ => return Ok(resolution),
-        };
-        let records = self.providers.snapshot();
-        let query = self.pool_query(request, None);
-        let Some(triage) = self.triage_identity() else { return Ok(resolution) };
-        let same = match crate::providers::resolve_cloud_target(&records, requested.as_deref(), &query) {
-            Ok(target) => canonical_target(&records, &target) == triage,
-            // Unresolvable: the dispatch fails anyway; refuse the spelled-out model.
-            Err(_) => requested.is_some_and(|id| self.cloud_chat.is_triage(&format!("cloud/{id}"))),
-        };
-        if same {
+        if review && self.resolves_to_triage(request, &resolution.target) {
             return Err(refused());
         }
         Ok(resolution)
+    }
+
+    /// The cloud `target` lands on the configured triage model (an alias or
+    /// a pool pick counts).
+    fn resolves_to_triage(&self, request: &ChatCompletionRequest, target: &Selector) -> bool {
+        let requested = match target {
+            Selector::Cloud => None,
+            Selector::CloudId(id) => Some(id.clone()),
+            _ => return false,
+        };
+        let records = self.providers.snapshot();
+        let query = self.pool_query(request, None);
+        let Some(triage) = self.triage_identity() else { return false };
+        match crate::providers::resolve_cloud_target(&records, requested.as_deref(), &query) {
+            Ok(target) => canonical_target(&records, &target) == triage,
+            // Unresolvable: the dispatch fails anyway; refuse the spelled-out model.
+            Err(_) => requested.is_some_and(|id| self.cloud_chat.is_triage(&format!("cloud/{id}"))),
+        }
     }
 
     pub fn install_cloud_chat(&mut self, cloud_chat: crate::config::CloudChatConfig) {
@@ -937,6 +939,12 @@ impl Router {
         user_agent: String,
         role_header: &str,
     ) -> Result<(ProviderResponse, RouteInfo)> {
+        if let Some(refused) = self.review_unattested(&request) {
+            return Err(refused.recorded());
+        }
+        if self.attested_review() {
+            crate::provider::fault_inject::mark_attested();
+        }
         let result = self.route_tagged_role_inner(request, session_id, cwd, user_agent, role_header).await;
         if let Some(trace) = crate::provider::fault_inject::current_pimp_trace() {
             log_pimp_route(&trace, &result);
@@ -1069,7 +1077,13 @@ impl Router {
         apply_local_rewrite: bool,
         source: Option<String>,
     ) -> Result<(ProviderResponse, RouteInfo)> {
-        let review = resolution.review_tagged || resolution.role == Role::Review;
+        // An attested Pimp review is a review: it never reaches the triage
+        // model, and only an explicit cloud route keeps its payload as bound.
+        let attested = self.attested_review();
+        if attested && !matches!(resolution.target, Selector::Cloud | Selector::CloudId(_)) {
+            return Err(ReviewUnattested { reason: "route_rewrites_payload" }.recorded());
+        }
+        let review = resolution.review_tagged || resolution.role == Role::Review || attested;
         let routed = self.route_resolved_inner(request, session_id, cwd, user_agent, resolution, allow_local_fallback, apply_local_rewrite, source);
         if review && !review_traffic() {
             REVIEW_TRAFFIC.scope((), routed).await
@@ -1954,8 +1968,8 @@ impl Router {
         let mut unresolved: Vec<usize> = Vec::new();
         let counted = fit_prompt_tokens();
         let unfit = |provider: &str, model: &str| {
-            let prompt = counted?;
-            route_unfit(records.iter().find(|record| record.id == provider)?, model, prompt, &request)
+            let record = records.iter().find(|record| record.id == provider)?;
+            self.payload_unsafe(record, model).or_else(|| route_unfit(record, model, counted?, &request))
         };
         let unresolved_reason = |label: &str| format!("{ROUTE_UNFIT} `{label}` does not resolve to a declared route");
         let mut dialed: Vec<(String, String)> = exclude.into_iter().collect();
@@ -2347,7 +2361,7 @@ impl Router {
         };
         // Checked against the exact record and model this hop dispatches,
         // before budget or breaker state is consulted.
-        if let Some(reason) = fit_prompt_tokens().and_then(|prompt| route_unfit(&record, &resolved.model, prompt, &request)) {
+        if let Some(reason) = self.payload_unsafe(&record, &resolved.model).or_else(|| fit_prompt_tokens().and_then(|prompt| route_unfit(&record, &resolved.model, prompt, &request))) {
             warn!(provider = %record.id, model = %resolved.model, reason = %reason, "cloud hop refused before dialing");
             return Err(anyhow::Error::new(CloudReviewerUnavailable {
                 provider: record.id.clone(),
@@ -2878,7 +2892,7 @@ impl Router {
         // Previewed under the same review scope dispatch uses, so pool picks
         // match (a review never resolves to the triage model).
         let preview = self.expose_candidates_inner(request, role_header, cwd);
-        if matches!(Role::parse(role_header), Ok(Role::Review)) && !review_traffic() {
+        if (matches!(Role::parse(role_header), Ok(Role::Review)) || self.attested_review()) && !review_traffic() {
             REVIEW_TRAFFIC.scope((), preview).await
         } else {
             preview.await
@@ -2965,7 +2979,7 @@ impl Router {
                         self.push_cloud_candidate(&mut out, &resolved);
                     }
                 }
-                if !review_strict && (!policy.is_active() || policy.local_fallback) {
+                if !review_strict && !self.attested_review() && (!policy.is_active() || policy.local_fallback) {
                     self.push_expose_candidate(&mut out, &self.fallback_model);
                 }
             }
@@ -3023,7 +3037,17 @@ impl Router {
     /// A resolved cloud target: its wire model and that provider's canonical
     /// id only (an alias is never re-resolved across other providers).
     fn push_cloud_candidate(&self, out: &mut Vec<String>, target: &crate::providers::CloudTarget) {
+        // An attested review never dials these hops, so they need no exposure.
         let records = self.providers.snapshot();
+        // shortcut: dispatch re-reads providers, so a live edit between this
+        // preview and the dial is not re-checked (as for every LAN route).
+        if self.attested_review()
+            && (target.lan_peer
+                || target.kind == crate::providers::ProviderKind::Anthropic
+                || records.iter().any(|r| r.id == target.provider_id && self.is_triage_dial(r, &target.model)))
+        {
+            return;
+        }
         let (_, canonical) = canonical_target(&records, target);
         for variant in [target.model.clone(), canonical] {
             if !variant.is_empty() && !out.contains(&variant) {
@@ -3818,6 +3842,201 @@ fn hop_failure(error: &str) -> (Option<u16>, &'static str) {
 
 /// The reason prefix of a hop refused before dialing by [`route_unfit`].
 const ROUTE_UNFIT: &str = "not dialed: route does not fit:";
+
+/// A Pimp review refused before any dial under
+/// `cloud.require_review_attestation`: deterministic, so not worth a retry.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ReviewUnattested {
+    pub reason: &'static str,
+}
+
+impl std::fmt::Display for ReviewUnattested {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "review not attested ({}); nothing was dialed", self.reason)
+    }
+}
+
+impl std::error::Error for ReviewUnattested {}
+
+impl ReviewUnattested {
+    /// Log and trace the refusal, as the error the caller gets.
+    pub fn recorded(self) -> anyhow::Error {
+        let trace = crate::provider::fault_inject::current_pimp_trace();
+        warn!(reason = self.reason, "review refused before dialing: attestation");
+        crate::provider::fault_inject::record("refused", trace.as_ref(), serde_json::json!({"reason": self.reason}));
+        anyhow::Error::new(self)
+    }
+}
+
+impl Router {
+    /// Under the attestation policy, a qualifying review (one that names a
+    /// row or head) whose count is not bound to the exact payload received,
+    /// or that does not name an explicit cloud route (any other route can
+    /// rewrite the prompt or dial before routing). Checked before anything,
+    /// including a LAN exposure preview, is dialed.
+    pub fn review_unattested(&self, request: &ChatCompletionRequest) -> Option<ReviewUnattested> {
+        if !self.attested_review() {
+            return None;
+        }
+        let trace = crate::provider::fault_inject::current_pimp_trace()?;
+        let selector = crate::roles::parse_selector(&request.model);
+        let reason = attestation_failure(&trace, crate::provider::fault_inject::bound_payload())
+            .or_else(|| (!matches!(selector, Selector::Cloud | Selector::CloudId(_))).then_some("route_rewrites_payload"))
+            // Refused here, not at dispatch, so a LAN expose preview of its
+            // fallbacks cannot answer first.
+            .or_else(|| {
+                (selector == parse_selector(crate::config::TRIAGE_SELECTOR)
+                    || self.cloud_chat.is_triage(&request.model)
+                    || self.resolves_to_triage(request, &selector))
+                    .then_some("triage_never_reviews")
+            });
+        reason.map(|reason| ReviewUnattested { reason })
+    }
+
+    /// Under the attestation policy, why `record` cannot carry the attested
+    /// payload unchanged: an Anthropic-kind route converts it, and a
+    /// federation peer may rewrite or convert it before its own dial.
+    fn payload_unsafe(&self, record: &crate::providers::ProviderRecord, model: &str) -> Option<String> {
+        if !self.attested_review() {
+            return None;
+        }
+        if record.kind == crate::providers::ProviderKind::Anthropic {
+            return Some(format!("{ROUTE_UNFIT} `{}/{model}` converts the attested payload", record.id));
+        }
+        record.lan_peer.then(|| format!("{ROUTE_UNFIT} `{}/{model}` is a federation peer that may rewrite the attested payload", record.id))
+    }
+
+    /// The attestation policy holds for this request: its hops must not
+    /// convert the payload the count was bound to. Handlers bind the body
+    /// only then, so an opted-out daemon never hashes it.
+    /// An attested review whose body the typed parse rejected: it cannot be
+    /// routed as received, so it gets the attestation refusal (structured,
+    /// not retryable) rather than a parse error.
+    pub fn unparsed_review(&self) -> Option<ReviewUnattested> {
+        self.attested_review().then_some(ReviewUnattested { reason: "payload_not_preserved" })
+    }
+
+    pub fn attested_review(&self) -> bool {
+        self.cloud_chat.require_review_attestation
+            && crate::provider::fault_inject::current_pimp_trace().is_some_and(|t| t.row.is_some() || t.head.is_some())
+    }
+}
+
+/// Why a qualifying review's attestation fails, in check order, or `None`.
+/// `bound` is the received body's digest, `None` where the body is converted.
+pub(crate) fn attestation_failure(trace: &crate::provider::fault_inject::PimpTrace, bound: Option<(String, bool)>) -> Option<&'static str> {
+    use crate::provider::fault_inject::INVALID;
+    let valid = |value: &Option<String>| value.as_deref().is_some_and(|v| v != INVALID);
+    if !valid(&trace.row) || !valid(&trace.head) {
+        return Some("review_identity_invalid");
+    }
+    match trace.prompt_tokens {
+        None => return Some("count_missing"),
+        Some(u64::MAX) => return Some("count_invalid"),
+        Some(_) => {}
+    }
+    let Some(digest) = trace.prompt_digest.as_deref() else { return Some("digest_missing") };
+    let well_formed = digest
+        .strip_prefix("sha256:")
+        .is_some_and(|hex| hex.len() == 64 && hex.bytes().all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b)));
+    if !well_formed {
+        return Some("digest_invalid");
+    }
+    match bound {
+        None => Some("payload_unbound"),
+        Some((bound, _)) if bound != digest => Some("payload_mismatch"),
+        Some((_, false)) => Some("payload_not_preserved"),
+        Some(_) => None,
+    }
+}
+
+/// True when `request`, as parsed from `body`, serializes back to the same
+/// JSON apart from `model` and `stream` (the only fields a cloud hop
+/// rewrites): a field the parse drops or normalizes (a `null` that becomes
+/// absent) would reach the route other than as counted.
+pub fn preserves_payload(body: &[u8], request: &ChatCompletionRequest) -> bool {
+    let strip = |value: serde_json::Value| match value {
+        serde_json::Value::Object(mut map) => {
+            map.remove("model");
+            map.remove("stream");
+            Some(serde_json::Value::Object(map))
+        }
+        _ => None,
+    };
+    if !lossless(body) {
+        return false;
+    }
+    let received = serde_json::from_slice::<serde_json::Value>(body).ok().and_then(strip);
+    let routed = serde_json::to_value(request).ok().and_then(strip);
+    received.is_some() && routed.is_some() && same_json(received.as_ref().unwrap(), routed.as_ref().unwrap())
+}
+
+/// JSON equality where an integer equals the float that holds it exactly
+/// (`0` and `0.0` are the same temperature).
+fn same_json(a: &serde_json::Value, b: &serde_json::Value) -> bool {
+    use serde_json::Value::*;
+    match (a, b) {
+        (Number(x), Number(y)) if x.is_f64() == y.is_f64() => x == y,
+        // An integer and a float agree only where f64 holds the integer exactly.
+        (Number(x), Number(y)) => {
+            let int = if x.is_f64() { y } else { x };
+            int.as_i64().map_or(int.as_u64().is_some_and(|u| u <= 1 << 53), |i| i.unsigned_abs() <= 1 << 53)
+                && x.as_f64() == y.as_f64()
+        }
+        (Array(x), Array(y)) => x.len() == y.len() && x.iter().zip(y).all(|(x, y)| same_json(x, y)),
+        (Object(x), Object(y)) => x.len() == y.len() && x.iter().all(|(k, v)| y.get(k).is_some_and(|w| same_json(v, w))),
+        _ => a == b,
+    }
+}
+
+/// Deserializes only JSON a parse keeps intact: no repeated key in any
+/// object (a parse keeps the last) and no integer past f64 precision (a
+/// parse rounds it, so the route would get another number).
+struct Lossless;
+
+impl<'de> serde::Deserialize<'de> for Lossless {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        struct Visit;
+        impl<'de> serde::de::Visitor<'de> for Visit {
+            type Value = Lossless;
+            fn expecting(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+                f.write_str("JSON without duplicate keys")
+            }
+            fn visit_bool<E>(self, _: bool) -> Result<Self::Value, E> { Ok(Lossless) }
+            fn visit_i64<E>(self, _: i64) -> Result<Self::Value, E> { Ok(Lossless) }
+            fn visit_u64<E>(self, _: u64) -> Result<Self::Value, E> { Ok(Lossless) }
+            fn visit_f64<E: serde::de::Error>(self, value: f64) -> Result<Self::Value, E> {
+                // shortcut: decimals are compared as f64 values, not as text.
+                // `>=`: 2^53 itself may be a rounded 2^53 + 1 literal.
+                if value.fract() == 0.0 && value.abs() >= 9_007_199_254_740_992.0 {
+                    return Err(E::custom("integer beyond f64 precision"));
+                }
+                Ok(Lossless)
+            }
+            fn visit_str<E>(self, _: &str) -> Result<Self::Value, E> { Ok(Lossless) }
+            fn visit_unit<E>(self) -> Result<Self::Value, E> { Ok(Lossless) }
+            fn visit_seq<A: serde::de::SeqAccess<'de>>(self, mut seq: A) -> Result<Self::Value, A::Error> {
+                while seq.next_element::<Lossless>()?.is_some() {}
+                Ok(Lossless)
+            }
+            fn visit_map<A: serde::de::MapAccess<'de>>(self, mut map: A) -> Result<Self::Value, A::Error> {
+                let mut keys = std::collections::HashSet::new();
+                while let Some(key) = map.next_key::<String>()? {
+                    if !keys.insert(key) {
+                        return Err(serde::de::Error::custom("duplicate key"));
+                    }
+                    map.next_value::<Lossless>()?;
+                }
+                Ok(Lossless)
+            }
+        }
+        deserializer.deserialize_any(Visit)
+    }
+}
+
+fn lossless(body: &[u8]) -> bool {
+    serde_json::from_slice::<Lossless>(body).is_ok()
+}
 
 /// Output tokens every fit-checked request keeps, whatever its `max_tokens`.
 pub const MIN_OUTPUT_TOKENS: u64 = 2048;

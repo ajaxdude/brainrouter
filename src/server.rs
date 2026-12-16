@@ -343,6 +343,42 @@ pub(crate) fn cloud_exhausted_response(exhausted: &crate::router::CloudChatExhau
     response
 }
 
+/// A review refused under `cloud.require_review_attestation`: 422, not
+/// retryable (the same request is refused again), no `Retry-After`.
+pub(crate) fn review_unattested_response(refused: &crate::router::ReviewUnattested) -> Response<Full<Bytes>> {
+    let mut response = json_response(
+        StatusCode::UNPROCESSABLE_ENTITY,
+        &serde_json::json!({
+            "error": {
+                "message": refused.to_string(),
+                "type": "invalid_request_error",
+                "code": "review_unattested",
+                "reason": refused.reason,
+                "retryable": false,
+            }
+        }),
+    );
+    response.headers_mut().insert("x-brainrouter-error", hyper::header::HeaderValue::from_static("review_unattested"));
+    response
+}
+
+/// [`review_unattested_response`] in the Anthropic Messages error shape.
+pub(crate) fn anthropic_review_unattested_response(refused: &crate::router::ReviewUnattested) -> Response<Full<Bytes>> {
+    let mut response = review_unattested_response(refused);
+    let body = serde_json::json!({
+        "type": "error",
+        "error": {
+            "type": "invalid_request_error",
+            "message": refused.to_string(),
+            "code": "review_unattested",
+            "reason": refused.reason,
+            "retryable": false,
+        },
+    });
+    *response.body_mut() = Full::new(Bytes::from(body.to_string()));
+    response
+}
+
 /// [`cloud_exhausted_response`] in the Anthropic Messages error shape.
 pub(crate) fn anthropic_cloud_exhausted_response(
     exhausted: &crate::router::CloudChatExhausted,
@@ -2517,7 +2553,24 @@ async fn handle_chat_completion(
             return Ok(into_unsync(json_response(status, &ErrorResponse { error })))
         }
     };
-    let mut request: ChatCompletionRequest = serde_json::from_slice(&body_bytes)?;
+    let mut request: ChatCompletionRequest = match serde_json::from_slice(&body_bytes) {
+        Ok(request) => request,
+        Err(error) => match state.router.unparsed_review() {
+            Some(refused) => {
+                let _ = refused.clone().recorded();
+                return Ok(into_unsync(review_unattested_response(&refused)));
+            }
+            None => return Err(error.into()),
+        },
+    };
+    if state.router.attested_review() {
+        crate::provider::fault_inject::bind_payload(&body_bytes, crate::router::preserves_payload(&body_bytes, &request));
+        // Before the routing task, so the refusal is the response status.
+        if let Some(refused) = state.router.review_unattested(&request) {
+            let _ = refused.clone().recorded();
+            return Ok(into_unsync(review_unattested_response(&refused)));
+        }
+    }
     // FR-D: inject the PR-generation guideline before the fingerprint/registry so
     // in-flight and routing fingerprints see identical messages.
     maybe_inject_pr_guidelines(
@@ -2618,6 +2671,9 @@ async fn handle_chat_completion(
                 )));
             }
             // Typed first: a hop's error text may mention the swap queue.
+            if let Some(refused) = error.downcast_ref::<crate::router::ReviewUnattested>() {
+                return Ok(into_unsync(review_unattested_response(refused)));
+            }
             if let Some(exhausted) = error.downcast_ref::<crate::router::CloudChatExhausted>() {
                 return Ok(into_unsync(cloud_exhausted_response(exhausted)));
             }
@@ -2797,8 +2853,21 @@ pub(crate) async fn anthropic_messages_from_bytes(
     peer_addr: SocketAddr,
     role: String,
 ) -> Result<Response<UnsyncBoxBody<Bytes, anyhow::Error>>, anyhow::Error> {
-    let anthropic_req: AnthropicMessagesRequest = serde_json::from_slice(&body_bytes)?;
+    let anthropic_req: AnthropicMessagesRequest = match serde_json::from_slice(&body_bytes) {
+        Ok(request) => request,
+        Err(error) => match state.router.unparsed_review() {
+            Some(refused) => {
+                let _ = refused.clone().recorded();
+                return Ok(into_unsync(anthropic_review_unattested_response(&refused)));
+            }
+            None => return Err(error.into()),
+        },
+    };
     let mut oai_request = anthropic_to_openai(anthropic_req);
+    if let Some(refused) = state.router.review_unattested(&oai_request) {
+        let _ = refused.clone().recorded();
+        return Ok(into_unsync(anthropic_review_unattested_response(&refused)));
+    }
     // FR-D: inject before the in-flight fingerprint (same rationale as OpenAI).
     maybe_inject_pr_guidelines(
         &mut oai_request,
@@ -2857,6 +2926,10 @@ pub(crate) async fn anthropic_messages_from_bytes(
                 .downcast_ref::<crate::router::CloudChatExhausted>()
                 .expect("matched above");
             return Ok(into_unsync(anthropic_cloud_exhausted_response(exhausted)));
+        }
+        Ok(Ok(Err(error))) if error.downcast_ref::<crate::router::ReviewUnattested>().is_some() => {
+            let refused = error.downcast_ref::<crate::router::ReviewUnattested>().expect("matched above");
+            return Ok(into_unsync(anthropic_review_unattested_response(refused)));
         }
         Ok(outcome) => {
             let (ready_tx, ready_rx) = tokio::sync::oneshot::channel();

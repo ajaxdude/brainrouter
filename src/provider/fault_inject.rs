@@ -64,6 +64,11 @@ pub struct PimpTrace {
     /// must fit it plus the output reserve before it is dialed; a malformed
     /// value is `u64::MAX`, which fits no route.
     pub prompt_tokens: Option<u64>,
+    /// `X-Pimp-Prompt-Digest`: `sha256:` and the lowercase hex SHA-256 of the
+    /// exact request body bytes the count was measured on, verbatim (checked
+    /// against the received bytes only under `cloud.require_review_attestation`).
+    /// It binds the count to that payload; it does not show who counted.
+    pub prompt_digest: Option<String>,
 }
 
 pub const INVALID: &str = "invalid";
@@ -104,8 +109,12 @@ impl PimpTrace {
             prompt_tokens: headers.get("x-pimp-prompt-tokens").map(|value| {
                 value.to_str().ok().and_then(|text| text.trim().parse::<u64>().ok()).unwrap_or(u64::MAX)
             }),
+            prompt_digest: headers
+                .get("x-pimp-prompt-digest")
+                .map(|value| value.to_str().map(|text| text.trim().to_string()).unwrap_or_else(|_| INVALID.to_string())),
         };
-        (trace != PimpTrace::default()).then_some(trace)
+        // A digest alone is not a Pimp request: it only binds one that is.
+        (PimpTrace { prompt_digest: None, ..trace.clone() } != PimpTrace::default()).then_some(trace)
     }
 
     fn joinable(&self) -> bool {
@@ -178,6 +187,13 @@ struct ScopeState {
     /// Failed hops of a walk whose error does not carry them, in dial order
     /// (logged once with the request's outcome).
     failed_hops: Mutex<Option<Vec<FailedHop>>>,
+    /// `sha256:<hex>` of the request body bytes as received, and whether the
+    /// parsed request routes them unchanged, set once the handler has read
+    /// them ([`bind_payload`]); `None` on a path that converts the body.
+    payload: Mutex<Option<(String, bool)>>,
+    /// Set once the router has admitted an attested review: its dials must
+    /// not follow redirects ([`attested_dispatch`]).
+    attested: std::sync::atomic::AtomicBool,
     /// Providers whose latest dispatch in this review was drilled: that
     /// attempt's failures are the drill's, not the provider's, and stay out
     /// of shared health. The next dispatch to the provider clears the mark,
@@ -192,7 +208,7 @@ tokio::task_local! {
 /// Run a review loop with its identity in scope, so a scoped drill can match
 /// exactly that review's requests.
 pub async fn with_review_scope<F: std::future::Future>(session_id: String, task_id: String, f: F) -> F::Output {
-    let state = ScopeState { review: Some((session_id, task_id)), pimp: None, failed_hops: Mutex::new(None), drilled: Mutex::new(Vec::new()) };
+    let state = ScopeState { review: Some((session_id, task_id)), pimp: None, failed_hops: Mutex::new(None), payload: Mutex::new(None), attested: Default::default(), drilled: Mutex::new(Vec::new()) };
     REVIEW_SCOPE.scope(std::sync::Arc::new(state), f).await
 }
 
@@ -200,7 +216,7 @@ pub async fn with_review_scope<F: std::future::Future>(session_id: String, task_
 pub async fn with_pimp_scope<F: std::future::Future>(trace: Option<PimpTrace>, f: F) -> F::Output {
     match trace {
         Some(trace) => {
-            let state = ScopeState { review: None, pimp: Some(trace), failed_hops: Mutex::new(None), drilled: Mutex::new(Vec::new()) };
+            let state = ScopeState { review: None, pimp: Some(trace), failed_hops: Mutex::new(None), payload: Mutex::new(None), attested: Default::default(), drilled: Mutex::new(Vec::new()) };
             REVIEW_SCOPE.scope(std::sync::Arc::new(state), f).await
         }
         None => f.await,
@@ -275,6 +291,35 @@ pub fn prepend_failed_hop(hop: FailedHop) -> bool {
 
 pub fn take_failed_hops() -> Option<Vec<FailedHop>> {
     REVIEW_SCOPE.try_with(|scope| scope.failed_hops.lock().ok().and_then(|mut slot| slot.take())).ok().flatten()
+}
+
+/// Record the digest of the request body exactly as received, and whether
+/// the parsed request preserves it, for the review attestation check. Call
+/// it only where those bytes are routed unconverted (OpenAI chat); other
+/// paths leave the payload unbound.
+pub fn bind_payload(body: &[u8], preserved: bool) {
+    use sha2::{Digest, Sha256};
+    let _ = REVIEW_SCOPE.try_with(|scope| {
+        if let Ok(mut slot) = scope.payload.lock() {
+            *slot = Some((format!("sha256:{:x}", Sha256::digest(body)), preserved));
+        }
+    });
+}
+
+/// What [`bind_payload`] recorded in this scope, if anything.
+pub fn bound_payload() -> Option<(String, bool)> {
+    REVIEW_SCOPE.try_with(|scope| scope.payload.lock().ok().and_then(|slot| slot.clone())).ok().flatten()
+}
+
+/// Mark this scope's request as an admitted attested review.
+pub fn mark_attested() {
+    let _ = REVIEW_SCOPE.try_with(|scope| scope.attested.store(true, std::sync::atomic::Ordering::Relaxed));
+}
+
+/// True inside an admitted attested review: an upstream redirect would be a
+/// dial no route-fit or attestation check has seen.
+pub fn attested_dispatch() -> bool {
+    REVIEW_SCOPE.try_with(|scope| scope.attested.load(std::sync::atomic::Ordering::Relaxed)).unwrap_or(false)
 }
 
 pub fn current_pimp_trace() -> Option<PimpTrace> {
@@ -842,6 +887,10 @@ mod tests {
             headers.insert("x-pimp-prompt-tokens", bad.parse().unwrap());
             assert_eq!(PimpTrace::from_headers(&headers).unwrap().prompt_tokens, Some(u64::MAX), "{bad:?}");
         }
+        // A digest alone does not make a request Pimp-traced.
+        let mut digest_only = hyper::HeaderMap::new();
+        digest_only.insert("x-pimp-prompt-digest", "sha256:00".parse().unwrap());
+        assert_eq!(PimpTrace::from_headers(&digest_only), None);
     }
 
     #[test]

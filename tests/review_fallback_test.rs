@@ -285,6 +285,9 @@ impl MockFleet {
                                         (200, "data: {\"choices\":[{\"delta\":{\"role\":\"assistant\"}}]}\n\ndata: [DONE]\n\n".to_string())
                                     } else if path.contains("/empty") {
                                         (200, String::new())
+                                    } else if path.contains("/redirect") {
+                                        // Sends the POST on to a path no route names.
+                                        (307, String::new())
                                     } else if path.contains("/slow") {
                                         tokio::time::sleep(std::time::Duration::from_millis(500)).await;
                                         (200, approved_sse(&body["model"]))
@@ -310,9 +313,11 @@ impl MockFleet {
                                     } else {
                                         Full::new(Bytes::from(text)).boxed()
                                     };
-                                    Ok::<_, Infallible>(
-                                        Response::builder().status(status).body(body).unwrap(),
-                                    )
+                                    let mut response = Response::builder().status(status);
+                                    if status == 307 {
+                                        response = response.header("location", "/hopped/v1/chat/completions");
+                                    }
+                                    Ok::<_, Infallible>(response.body(body).unwrap())
                                 }
                             });
                             // The router drops a connection it abandons (a
@@ -331,6 +336,11 @@ impl MockFleet {
 
     fn calls(&self) -> Vec<(String, String)> {
         self.bodies().into_iter().map(|(path, model, _)| (path, model)).collect()
+    }
+
+    /// Every request path the fleet received, chat or not, in order.
+    fn all_paths(&self) -> Vec<String> {
+        self.seen.lock().unwrap().iter().map(|(path, _, _)| path.clone()).collect()
     }
 
     /// Every chat dial with the exact JSON body the upstream received.
@@ -2309,6 +2319,7 @@ fn triage_policy() -> brainrouter::config::CloudChatConfig {
         fallback_chain: vec!["cloud/deep/model-b".into()],
         local_fallback: false,
         triage_model: Some("cloud/deep/triage-model".into()),
+        ..Default::default()
     }
 }
 
@@ -2427,6 +2438,7 @@ async fn a_review_chain_or_subs_card_never_lands_on_the_triage_model() {
         fallback_chain: vec!["cloud/deep/oss".into(), "cloud/deep/model-b".into()],
         local_fallback: false,
         triage_model: Some("cloud/deep/triage-model".into()),
+        ..Default::default()
     });
     let info = chat_as(&router, "cloud/down/model-a", "review").await.expect("review completes on the chain");
     assert_eq!(info.model_key, "model-b");
@@ -2968,4 +2980,242 @@ async fn refused_hops_neither_shorten_the_cpu_wait_nor_vanish() {
     let failed: Vec<String> = info.failed_attempts.iter().map(|f| f.provider.clone()).collect();
     assert_eq!(failed.len(), 2, "{failed:?}");
     assert!(info.failed_attempts[1].error.contains("does not resolve"), "{}", info.failed_attempts[1].error);
+}
+
+/// `cloud.require_review_attestation`: a Pimp review's count must be bound,
+/// by `X-Pimp-Prompt-Digest`, to the exact body bytes Brainrouter received and
+/// routes. A missing, stale or mismatched attestation is refused before any
+/// upstream is dialed; the same bytes with a matching digest are dialed. A
+/// hop that would convert the payload (Anthropic kind) is skipped unseen.
+/// Without the policy, or for traffic that is not review work, nothing
+/// changes.
+#[tokio::test]
+async fn an_opted_in_review_is_dialed_only_with_a_payload_bound_count() {
+    use brainrouter::provider::fault_inject::{bind_payload, with_pimp_scope, PimpTrace};
+    use sha2::{Digest, Sha256};
+    isolate_user_state();
+    let head = "0011223344556677889900112233445566778899";
+    let body = |turn: &str| {
+        serde_json::to_vec(&json!({
+            "model": "cloud/attsyn/model-a", "stream": true, "max_tokens": 4096,
+            "messages": [{"role": "user", "content": format!("review turn {turn}")}],
+        }))
+        .unwrap()
+    };
+    let digest = |bytes: &[u8]| format!("sha256:{:x}", Sha256::digest(bytes));
+    let review = |request_id: &str, digest: Option<String>, tokens: Option<u64>| PimpTrace {
+        prompt_tokens: tokens,
+        prompt_digest: digest,
+        ..pimp_trace("dory", request_id, "R21", head)
+    };
+    let declare = |model: &str| -> brainrouter::providers::ProviderModel {
+        serde_json::from_value(json!({"id": model, "ctx": 200_000})).unwrap()
+    };
+    let router_for = |mock: &MockFleet, primary_path: &str, policy: bool| {
+        let mut syn = record("attsyn", format!("{}/{primary_path}/v1", mock.url));
+        syn.models = vec![declare("model-a")];
+        let mut anthro = record("attanthro", format!("{}/anthro/v1", mock.url));
+        anthro.kind = ProviderKind::Anthropic;
+        anthro.models = vec![declare("model-x")];
+        let mut peer = record_with("attcpu", format!("{}/attcpu/v1", mock.url), true);
+        peer.models = vec![declare("cpu-review")];
+        let mut deep = record("deep", format!("{}/deep/v1", mock.url));
+        deep.models = vec![declare("model-b"), declare("triage-model")];
+        let providers = Arc::new(ProviderStore::in_memory_with(vec![syn, anthro, peer, deep]));
+        let mut router =
+            build_router(&mock.url, Arc::new(RoleCardStore::memory(Default::default())), Arc::new(HealthTracker::new()), providers);
+        router.install_cloud_chat(brainrouter::config::CloudChatConfig {
+            fallback_chain: vec!["cloud/attanthro/model-x".into(), "cloud/attcpu/cpu-review".into(), "cloud/deep/model-b".into()],
+            triage_model: Some("cloud/deep/triage-model".into()),
+            require_review_attestation: policy,
+            ..Default::default()
+        });
+        router
+    };
+    // What the server handler does: bind the received bytes, then route them.
+    async fn send(router: &Router, trace: PimpTrace, received: Option<&[u8]>, bytes: &[u8]) -> anyhow::Result<brainrouter::router::RouteInfo> {
+        let request: brainrouter::types::ChatCompletionRequest = serde_json::from_slice(bytes).unwrap();
+        with_pimp_scope(Some(trace), async {
+            let request = request;
+            if let Some(received) = received {
+                bind_payload(received, brainrouter::router::preserves_payload(received, &request));
+            }
+            let (response, info) = router.route_tagged_role(request, None, String::new(), "test".into(), "main").await?;
+            let brainrouter::provider::ProviderResponse::Stream(stream) = response;
+            let _: Vec<_> = futures_util::StreamExt::collect(stream).await;
+            Ok(info)
+        })
+        .await
+    }
+    let refusal = |error: anyhow::Error| error.downcast_ref::<brainrouter::router::ReviewUnattested>().map(|r| r.reason);
+    let syn_call = "/syn/v1/chat/completions".to_string();
+    let (now, earlier) = (body("2"), body("1"));
+
+    // Bound to exactly these bytes: dialed, and served by the primary.
+    let mock = MockFleet::start().await;
+    let router = router_for(&mock, "syn", true);
+    let info = send(&router, review("att-ok", Some(digest(&now)), Some(900)), Some(&now), &now).await.expect("attested review serves");
+    assert_eq!(info.effective_provider.as_deref(), Some("attsyn"));
+    assert_eq!(mock.all_paths(), vec![syn_call.clone()]);
+    // The routed payload is the attested one: only `model` and `stream` may differ.
+    let strip = |mut v: Value| {
+        v.as_object_mut().unwrap().retain(|key, _| key != "model" && key != "stream");
+        v
+    };
+    let (_, _, sent) = mock.bodies().remove(0);
+    assert_eq!(strip(sent), strip(serde_json::from_slice(&now).unwrap()));
+
+    // Each broken attestation is refused with nothing dialed.
+    for (request_id, trace, received, want) in [
+        ("att-stale", review("att-stale", Some(digest(&earlier)), Some(900)), Some(&now), "payload_mismatch"),
+        ("att-nodigest", review("att-nodigest", None, Some(900)), Some(&now), "digest_missing"),
+        ("att-baddigest", review("att-baddigest", Some(digest(&now).to_uppercase()), Some(900)), Some(&now), "digest_invalid"),
+        ("att-nocount", review("att-nocount", Some(digest(&now)), None), Some(&now), "count_missing"),
+        ("att-badcount", review("att-badcount", Some(digest(&now)), Some(u64::MAX)), Some(&now), "count_invalid"),
+        ("att-unbound", review("att-unbound", Some(digest(&now)), Some(900)), None, "payload_unbound"),
+        (
+            "att-nohead",
+            PimpTrace { head: None, ..review("att-nohead", Some(digest(&now)), Some(900)) },
+            Some(&now),
+            "review_identity_invalid",
+        ),
+    ] {
+        let mock = MockFleet::start().await;
+        let router = router_for(&mock, "syn", true);
+        let error = send(&router, trace, received.map(Vec::as_slice), &now).await.err().expect(request_id);
+        assert_eq!(refusal(error), Some(want), "{request_id}");
+        assert!(mock.all_paths().is_empty(), "{request_id} dialed {:?}", mock.all_paths());
+        let records: Vec<Value> = std::fs::read_to_string(brainrouter::provider::fault_inject::trace_path())
+            .unwrap()
+            .lines()
+            .map(|line| serde_json::from_str::<Value>(line).unwrap())
+            .filter(|record| record["request_id"] == request_id)
+            .collect();
+        let events: Vec<(&Value, &Value)> = records.iter().map(|r| (&r["event"], &r["reason"])).collect();
+        assert_eq!(events, vec![(&json!("refused"), &json!(want))], "{request_id}");
+    }
+
+    // A field the parse would drop (a tool-call turn's `content: null`)
+    // means the routed payload is not the attested one.
+    let lossy = serde_json::to_vec(&json!({
+        "model": "cloud/attsyn/model-a", "stream": true,
+        "messages": [
+            {"role": "user", "content": "review"},
+            {"role": "assistant", "content": null, "tool_calls": [{"id": "c1", "type": "function", "function": {"name": "f", "arguments": "{}"}}]},
+            {"role": "tool", "tool_call_id": "c1", "content": "ok"},
+        ],
+    }))
+    .unwrap();
+    let mock = MockFleet::start().await;
+    let router = router_for(&mock, "syn", true);
+    let error = send(&router, review("att-lossy", Some(digest(&lossy)), Some(900)), Some(&lossy), &lossy).await.err().expect("lossy refused");
+    assert_eq!(refusal(error), Some("payload_not_preserved"));
+    assert!(mock.all_paths().is_empty(), "{:?}", mock.all_paths());
+
+    // A repeated key in a free-form object is a field the parse keeps once.
+    let doubled = br#"{"model":"cloud/attsyn/model-a","stream":true,"messages":[{"role":"user","content":"review"}],"tools":[{"type":"function","function":{"name":"f","parameters":{"type":"object","type":"array"}}}]}"#.to_vec();
+    let mock = MockFleet::start().await;
+    let router = router_for(&mock, "syn", true);
+    let error = send(&router, review("att-dup", Some(digest(&doubled)), Some(900)), Some(&doubled), &doubled).await.err().expect("duplicate refused");
+    assert_eq!(refusal(error), Some("payload_not_preserved"));
+    assert!(mock.all_paths().is_empty(), "{:?}", mock.all_paths());
+
+    // An integer a parse would round is not the attested number.
+    let big = br#"{"model":"cloud/attsyn/model-a","stream":true,"messages":[{"role":"user","content":"review"}],"tools":[{"type":"function","function":{"name":"f","parameters":{"maximum":123456789012345678901234567890}}}]}"#.to_vec();
+    let mock = MockFleet::start().await;
+    let router = router_for(&mock, "syn", true);
+    let error = send(&router, review("att-big", Some(digest(&big)), Some(900)), Some(&big), &big).await.err().expect("rounded integer refused");
+    assert_eq!(refusal(error), Some("payload_not_preserved"));
+    assert!(mock.all_paths().is_empty(), "{:?}", mock.all_paths());
+
+    // An admitted review never follows an upstream redirect (a dial no check
+    // saw): the redirecting primary is a failed hop and the chain serves.
+    let mock = MockFleet::start().await;
+    let router = router_for(&mock, "redirect", true);
+    let info = send(&router, review("att-redirect", Some(digest(&now)), Some(900)), Some(&now), &now).await.expect("the chain serves");
+    assert_eq!(info.effective_provider.as_deref(), Some("deep"));
+    assert!(!mock.all_paths().iter().any(|p| p.starts_with("/hopped/")), "{:?}", mock.all_paths());
+    // Not opted in, the same redirect is followed as before.
+    let mock = MockFleet::start().await;
+    let router = router_for(&mock, "redirect", false);
+    let _ = send(&router, review("att-redirect-off", Some(digest(&now)), Some(900)), Some(&now), &now).await;
+    assert!(mock.all_paths().iter().any(|p| p.starts_with("/hopped/")), "{:?}", mock.all_paths());
+
+    // Routes that would rewrite the payload, or dial before routing, are
+    // refused even with a good attestation: local, auto, and the triage model.
+    for (request_id, model, want) in [
+        ("att-local", "local", "route_rewrites_payload"),
+        ("att-auto", "auto", "route_rewrites_payload"),
+        ("att-bare", "some-local-key", "route_rewrites_payload"),
+    ] {
+        let bytes = serde_json::to_vec(&json!({"model": model, "stream": true, "messages": [{"role": "user", "content": "review"}]})).unwrap();
+        let mock = MockFleet::start().await;
+        let router = router_for(&mock, "syn", true);
+        let error = send(&router, review(request_id, Some(digest(&bytes)), Some(900)), Some(&bytes), &bytes).await.err().expect(request_id);
+        assert_eq!(refusal(error), Some(want), "{request_id}");
+        assert!(mock.all_paths().is_empty(), "{request_id} dialed {:?}", mock.all_paths());
+    }
+    let triage = serde_json::to_vec(&json!({"model": "cloud/triage", "stream": true, "messages": [{"role": "user", "content": "review"}]})).unwrap();
+    // The triage route, by name or by its model, is refused as attestation
+    // (before any LAN preview of its fallbacks).
+    for (request_id, model) in [("att-triage", "cloud/triage"), ("att-triage-model", "cloud/deep/triage-model")] {
+        let named = serde_json::to_vec(&json!({"model": model, "stream": true, "messages": [{"role": "user", "content": "review"}]})).unwrap();
+        let mock = MockFleet::start().await;
+        let router = router_for(&mock, "syn", true);
+        let error = send(&router, review(request_id, Some(digest(&named)), Some(900)), Some(&named), &named).await.err().expect(request_id);
+        assert_eq!(refusal(error), Some("triage_never_reviews"), "{request_id}");
+        assert!(mock.all_paths().is_empty(), "{:?}", mock.all_paths());
+    }
+
+    // An integer a float field rounds is not the attested number.
+    let rounded = br#"{"model":"cloud/attsyn/model-a","stream":true,"temperature":9007199254740993,"messages":[{"role":"user","content":"review"}]}"#.to_vec();
+    let mock = MockFleet::start().await;
+    let router = router_for(&mock, "syn", true);
+    let error = send(&router, review("att-rounded", Some(digest(&rounded)), Some(900)), Some(&rounded), &rounded).await.err().expect("rounded refused");
+    assert_eq!(refusal(error), Some("payload_not_preserved"));
+    assert!(mock.all_paths().is_empty(), "{:?}", mock.all_paths());
+
+    // An integer temperature parses to the same value: still preserved.
+    let cold = serde_json::to_vec(&json!({"model": "cloud/attsyn/model-a", "stream": true, "temperature": 0, "messages": [{"role": "user", "content": "review"}]})).unwrap();
+    let mock = MockFleet::start().await;
+    let router = router_for(&mock, "syn", true);
+    send(&router, review("att-cold", Some(digest(&cold)), Some(900)), Some(&cold), &cold).await.expect("temperature 0 is dialed");
+    assert_eq!(mock.calls().len(), 1);
+
+    // Payload-converting hops are skipped before they are dialed: the primary
+    // fails, the Anthropic-kind and federation-peer stand-ins are refused,
+    // DeepInfra serves.
+    let mock = MockFleet::start().await;
+    let router = router_for(&mock, "down", true);
+    let info = send(&router, review("att-walk", Some(digest(&now)), Some(900)), Some(&now), &now).await.expect("DeepInfra serves");
+    assert_eq!(info.effective_provider.as_deref(), Some("deep"));
+    let failed: Vec<&str> = info.failed_attempts.iter().map(|f| f.provider.as_str()).collect();
+    assert_eq!(failed, vec!["attsyn", "attanthro", "attcpu"]);
+    assert!(info.failed_attempts[1].error.contains("converts the attested payload"), "{:?}", info.failed_attempts[1].error);
+    assert!(info.failed_attempts[2].error.contains("federation peer"), "{:?}", info.failed_attempts[2].error);
+    assert_eq!(mock.all_paths(), vec!["/down/v1/chat/completions".to_string(), "/deep/v1/chat/completions".to_string()]);
+
+    // Not opted in: the same stale attestation is dialed as before, the
+    // converting stand-ins are dialed too, and cloud/triage still serves
+    // non-review chat.
+    let mock = MockFleet::start().await;
+    let router = router_for(&mock, "syn", false);
+    send(&router, review("att-off", Some(digest(&earlier)), Some(900)), Some(&now), &now).await.expect("served as before");
+    assert_eq!(mock.all_paths(), vec![syn_call.clone()]);
+    let mock = MockFleet::start().await;
+    let router = router_for(&mock, "down", false);
+    let _ = send(&router, review("att-off-walk", None, Some(900)), Some(&now), &now).await;
+    let paths = mock.all_paths();
+    assert!(paths.iter().any(|p| p.starts_with("/anthro/")) && paths.iter().any(|p| p.starts_with("/attcpu/")), "{paths:?}");
+    let mock = MockFleet::start().await;
+    let router = router_for(&mock, "syn", false);
+    let info = send(&router, review("att-off-triage", None, None), Some(&triage), &triage).await.expect("triage serves when not opted in");
+    assert_eq!(info.model_key, "triage-model");
+
+    // Opted in, seat traffic that is not review work is not checked.
+    let mock = MockFleet::start().await;
+    let router = router_for(&mock, "syn", true);
+    let seat = PimpTrace { row: None, head: None, ..review("att-seat", None, None) };
+    send(&router, seat, Some(&now), &now).await.expect("seat chat serves");
+    assert_eq!(mock.all_paths(), vec![syn_call]);
 }

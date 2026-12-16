@@ -174,6 +174,23 @@ local engine or gets the PR-guideline message. This checks context headroom only
 against the window the record declares: a LAN peer that routes onward itself (a
 chained Brainrouter) is not sent the count, so declare its own fit window.
 
+`cloud.require_review_attestation: true` (off by default) makes Pimp review
+traffic (a request with `X-Pimp-Review-Row` or `-Head`) qualify before any dial:
+it needs a valid row and head, `X-Pimp-Prompt-Tokens`, and
+`X-Pimp-Prompt-Digest: sha256:<hex>` equal to the SHA-256 of the exact body
+bytes sent to `/v1/chat/completions`, and must name an explicit `cloud` or
+`cloud/<id>` route. A missing, malformed, stale or mismatched value, a
+`/v1/messages` request (converted before routing), a body the parse would not
+carry unchanged (dropped, repeated or rounded fields, or one that does not
+parse), a local, `auto` or bare selector, or the triage route or its model
+answers 422 `review_unattested` with its `reason`, `retryable: false` and
+nothing dialed (on the LAN listener, before its expose preview). Attested
+dispatch does not follow redirects. An Anthropic-kind
+hop, which would convert the payload, and a federation peer (`--lan-peer`,
+which may rewrite it) are skipped as `route_unfit`, so under this policy the
+on-demand CPU peer does not serve attested reviews. The digest binds the count to the payload; it does not show who
+measured it (the listener does not authenticate callers).
+
 Federation peers (`--lan-peer`, e.g. a second box serving one pinned model) are
 reachable only by explicit selector and are never pooled as cloud; budgets and
 limits set via `--monthly-budget-usd` / `--budget-mode warn|stop`. Manifest-kind

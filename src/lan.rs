@@ -135,6 +135,18 @@ pub async fn serve(listener: LanListener, app: Arc<AppState>) -> Result<()> {
     }
 }
 
+/// A LAN expose violation raised inside the routing scope.
+#[derive(Debug)]
+struct LanExposeError(String);
+
+impl std::fmt::Display for LanExposeError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+impl std::error::Error for LanExposeError {}
+
 fn json_response(status: StatusCode, value: &Value) -> Response<Full<Bytes>> {
     Response::builder()
         .status(status)
@@ -266,6 +278,16 @@ async fn handle(
                 match serde_json::from_slice(&bytes) {
                     Ok(request) => request,
                     Err(error) => {
+                        let trace = crate::provider::fault_inject::PimpTrace::from_headers(&headers);
+                        let unparsed = crate::provider::fault_inject::with_pimp_scope(trace, async {
+                            app.router.unparsed_review().map(|refused| {
+                                let _ = refused.clone().recorded();
+                                refused
+                            })
+                        });
+                        if let Some(refused) = unparsed.await {
+                            return Ok(into_unsync(crate::server::review_unattested_response(&refused)));
+                        }
                         return Ok(into_unsync(json_response(
                             StatusCode::BAD_REQUEST,
                             &json!({"error": format!("invalid JSON: {error}")}),
@@ -287,15 +309,22 @@ async fn handle(
                 .unwrap_or("main")
                 .trim()
                 .to_string();
-            if let Err(error) = enforce_expose(&app, &lane, &request, &role).await {
-                return Ok(into_unsync(json_response(
-                    StatusCode::BAD_REQUEST,
-                    &json!({"error": error}),
-                )));
-            }
             // A Pimp seat's identity rides along as on the primary listener.
+            // One scope for the attestation check, the expose preview and the
+            // dispatch, so all three see the same review (and its bytes, bound
+            // once and only when the policy applies). An unattested review is
+            // refused before the preview, which can dial.
             let trace = crate::provider::fault_inject::PimpTrace::from_headers(&headers);
             let routed = crate::provider::fault_inject::with_pimp_scope(trace, async {
+                if app.router.attested_review() {
+                    crate::provider::fault_inject::bind_payload(&bytes, crate::router::preserves_payload(&bytes, &request));
+                }
+                if let Some(refused) = app.router.review_unattested(&request) {
+                    return Err(refused.recorded());
+                }
+                if let Err(error) = enforce_expose(&app, &lane, &request, &role).await {
+                    return Err(anyhow::Error::new(LanExposeError(error)));
+                }
                 app.router
                     .route_tagged_role(request, session_id, String::new(), user_agent, &role)
                     .await
@@ -316,6 +345,12 @@ async fn handle(
                     Ok(response)
                 }
                 Err(error) => {
+                    if let Some(LanExposeError(error)) = error.downcast_ref::<LanExposeError>() {
+                        return Ok(into_unsync(json_response(StatusCode::BAD_REQUEST, &json!({"error": error}))));
+                    }
+                    if let Some(refused) = error.downcast_ref::<crate::router::ReviewUnattested>() {
+                        return Ok(into_unsync(crate::server::review_unattested_response(refused)));
+                    }
                     if let Some(exhausted) =
                         error.downcast_ref::<crate::router::CloudChatExhausted>()
                     {
@@ -345,6 +380,16 @@ async fn handle(
                 match serde_json::from_slice(&bytes) {
                     Ok(parsed) => parsed,
                     Err(error) => {
+                        let trace = crate::provider::fault_inject::PimpTrace::from_headers(&headers);
+                        let unparsed = crate::provider::fault_inject::with_pimp_scope(trace, async {
+                            app.router.unparsed_review().map(|refused| {
+                                let _ = refused.clone().recorded();
+                                refused
+                            })
+                        });
+                        if let Some(refused) = unparsed.await {
+                            return Ok(into_unsync(crate::server::anthropic_review_unattested_response(&refused)));
+                        }
                         return Ok(into_unsync(json_response(
                             StatusCode::BAD_REQUEST,
                             &json!({"error": format!("invalid JSON: {error}")}),
@@ -367,13 +412,22 @@ async fn handle(
                 .unwrap_or("main")
                 .trim()
                 .to_string();
+            let trace = crate::provider::fault_inject::PimpTrace::from_headers(&headers);
+            // A converted body is never bound: under the attestation policy a
+            // review is always refused here, before the expose preview can dial.
+            let refused = crate::provider::fault_inject::with_pimp_scope(trace.clone(), async {
+                app.router.review_unattested(&preview_request).map(|refused| (refused.clone(), refused.recorded()))
+            })
+            .await;
+            if let Some((refused, _)) = refused {
+                return Ok(into_unsync(crate::server::anthropic_review_unattested_response(&refused)));
+            }
             if let Err(error) = enforce_expose(&app, &lane, &preview_request, &role).await {
                 return Ok(into_unsync(json_response(
                     StatusCode::BAD_REQUEST,
                     &json!({"error": error}),
                 )));
             }
-            let trace = crate::provider::fault_inject::PimpTrace::from_headers(&headers);
             crate::provider::fault_inject::with_pimp_scope(
                 trace,
                 crate::server::anthropic_messages_from_bytes(

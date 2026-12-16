@@ -11,6 +11,7 @@ const RESPONSE_HEADER_TIMEOUT: Duration = Duration::from_secs(600);
 /// Handles OpenAI, GitHub Copilot, Mistral, llama-swap, and other OpenAI-compatible APIs.
 pub struct OpenAiProvider {
     client: reqwest::Client,
+    no_redirect: reqwest::Client,
     base_url: String,
     api_key: Option<String>,
     name: String,
@@ -57,12 +58,21 @@ impl OpenAiProvider {
             .connect_timeout(Duration::from_secs(30))
             .build()
             .expect("Failed to build reqwest client");
+        // For attested reviews: a redirect is a dial no route check has seen.
+        let no_redirect = reqwest::Client::builder()
+            .pool_max_idle_per_host(10)
+            .pool_idle_timeout(Duration::from_secs(90))
+            .connect_timeout(Duration::from_secs(30))
+            .redirect(reqwest::redirect::Policy::none())
+            .build()
+            .expect("Failed to build reqwest client");
 
         // Trim trailing slash from base_url
         let base_url = base_url.trim_end_matches('/').to_string();
 
         Self {
             client,
+            no_redirect,
             base_url,
             api_key,
             name,
@@ -115,8 +125,8 @@ impl OpenAiProvider {
                 "Sending chat completion request"
             );
 
-            let mut req_builder = self
-                .client
+            let client = if drill::attested_dispatch() { &self.no_redirect } else { &self.client };
+            let mut req_builder = client
                 .post(&url)
                 .header("Content-Type", "application/json");
 

@@ -78,6 +78,15 @@ pub struct CloudChatConfig {
     /// refused.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub triage_model: Option<String>,
+    /// Opt-in qualification policy for Pimp review traffic. On: a request
+    /// tagged as review work (`X-Pimp-Review-Row` or `-Head`) is refused
+    /// before any dial unless it carries a valid row and head, a prompt count
+    /// and an `X-Pimp-Prompt-Digest` equal to the SHA-256 of the body bytes as
+    /// received on OpenAI chat, and no hop may convert that payload (an
+    /// Anthropic-kind route). The digest binds the count to the payload; it
+    /// does not authenticate the sender. Off (the default): nothing changes.
+    #[serde(default)]
+    pub require_review_attestation: bool,
 }
 
 /// The explicit opt-in selector for the triage model (`cloud.triage_model`).
@@ -93,6 +102,7 @@ impl Default for CloudChatConfig {
             fallback_chain: Vec::new(),
             local_fallback: default_cloud_local_fallback(),
             triage_model: None,
+            require_review_attestation: false,
         }
     }
 }
