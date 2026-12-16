@@ -163,6 +163,17 @@ brainrouter cli provider add NAME --kind openai-compatible \
   --base-url https://gateway.example/v1 --credential NAME --model some/model
 ```
 
+Declare each model's context window with `--ctx N` (tokens; the default `0` means
+unknown). A request carrying `X-Pimp-Prompt-Tokens: N` (the prompt size its
+caller measured) is route-fit checked: every cloud hop, primary or fallback, is
+dialed only when its record declares that model with room for the prompt plus
+the output limit its adapter sends, and never less than 2,048 output tokens. An
+undeclared, ambiguous, `auto` or unknown-window route is refused before it is
+dialed (`route_unfit` in the Pimp trace), and the request never falls back to a
+local engine or gets the PR-guideline message. This checks context headroom only,
+against the window the record declares: a LAN peer that routes onward itself (a
+chained Brainrouter) is not sent the count, so declare its own fit window.
+
 Federation peers (`--lan-peer`, e.g. a second box serving one pinned model) are
 reachable only by explicit selector and are never pooled as cloud; budgets and
 limits set via `--monthly-budget-usd` / `--budget-mode warn|stop`. Manifest-kind

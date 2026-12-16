@@ -1663,11 +1663,16 @@ impl Router {
         candidates: Vec<String>,
         until: tokio::time::Instant,
     ) -> Result<(ProviderResponse, RouteInfo)> {
-        let candidates = if candidates.is_empty() {
+        let mut candidates = if candidates.is_empty() {
             vec![self.fallback_model.clone()]
         } else {
             candidates
         };
+        // A prompt-counted request is not handed on to another local engine:
+        // none declares a context window to check it against.
+        if fit_prompt_tokens().is_some() {
+            candidates.truncate(1);
+        }
         let mut failed: Vec<FailedAttempt> = Vec::new();
         let mut last_error = None;
         for (index, key) in candidates.iter().enumerate() {
@@ -1927,7 +1932,9 @@ impl Router {
         let policy = &self.cloud_chat;
         // The v1 shortcut (single hop, then local) only when a local hop is
         // actually allowed: a strict caller walks the no-local path instead.
-        if !use_chain || (!policy.is_active() && allow_local_fallback) {
+        // A prompt-counted request walks the chain even then: it never runs
+        // locally, and the walk records each refused hop.
+        if !use_chain || (!policy.is_active() && allow_local_fallback && fit_prompt_tokens().is_none()) {
             publish_route_signal(RouteSignal::Other);
             return self
                 .route_cloud(request, allow_local_fallback, role, cloud_model, None)
@@ -1940,6 +1947,17 @@ impl Router {
         // (selector, pinned target, provider id, model) per hop.
         type Hop = (Option<String>, Option<crate::providers::CloudTarget>, String, String);
         let mut plan: Vec<Hop> = Vec::new();
+        // Hops a counted request refuses, decided here and never dispatched
+        // (hop index, reason): recorded in order, with no time share.
+        let mut refused: Vec<(usize, String)> = Vec::new();
+        // Of those, the selectors that do not resolve.
+        let mut unresolved: Vec<usize> = Vec::new();
+        let counted = fit_prompt_tokens();
+        let unfit = |provider: &str, model: &str| {
+            let prompt = counted?;
+            route_unfit(records.iter().find(|record| record.id == provider)?, model, prompt, &request)
+        };
+        let unresolved_reason = |label: &str| format!("{ROUTE_UNFIT} `{label}` does not resolve to a declared route");
         let mut dialed: Vec<(String, String)> = exclude.into_iter().collect();
         // A review never dials the triage model, whichever hop names it.
         let triage = if review_traffic() { self.triage_identity() } else { None };
@@ -1957,11 +1975,18 @@ impl Router {
                 warn!(provider = %resolved.provider_id, model = %resolved.model, "skipping a target that already failed this request");
             }
             Some(resolved) => {
+                if let Some(reason) = unfit(&resolved.provider_id, &resolved.model) {
+                    refused.push((plan.len(), reason));
+                }
                 dialed.push((resolved.provider_id.clone(), resolved.model.clone()));
-                plan.push((cloud_model, None, resolved.provider_id.clone(), resolved.model.clone()));
+                plan.push((cloud_model, Some(resolved.clone()), resolved.provider_id.clone(), resolved.model.clone()));
             }
             None => {
                 let label = cloud_model.clone().unwrap_or_else(|| "auto".to_string());
+                if counted.is_some() {
+                    refused.push((plan.len(), unresolved_reason(&label)));
+                    unresolved.push(plan.len());
+                }
                 plan.push((cloud_model, None, label.clone(), label));
             }
         }
@@ -1973,12 +1998,22 @@ impl Router {
                     if !dialed.contains(&key) {
                         dialed.push(key);
                         let (provider, model) = (resolved.provider_id.clone(), resolved.model.clone());
+                        if let Some(reason) = unfit(&provider, &model) {
+                            refused.push((plan.len(), reason));
+                        }
                         plan.push((None, Some(resolved), provider, model));
                     }
                 }
                 Err(error) => {
-                    let label = member.unwrap_or_else(|| "auto".to_string());
+                    let label = member.clone().unwrap_or_else(|| "auto".to_string());
                     warn!(member = %label, error = %error, "cloud.fallback_chain member does not resolve");
+                    // A counted request records it as a refused hop (once).
+                    let seen = plan.iter().enumerate().any(|(hop, (target, ..))| unresolved.contains(&hop) && *target == member);
+                    if counted.is_some() && !seen {
+                        refused.push((plan.len(), unresolved_reason(&label)));
+                        unresolved.push(plan.len());
+                        plan.push((member, None, label.clone(), label));
+                    }
                 }
             }
         }
@@ -1989,7 +2024,9 @@ impl Router {
         let mut hops: Vec<(String, String)> = Vec::new();
         let (mut rate_limited, mut circuit_open, mut transient) = (false, false, false);
         let mut last_label = String::new();
-        let last = plan.len() - 1;
+        let len = plan.len();
+        let is_refused = |hop: usize| refused.iter().any(|(index, _)| *index == hop);
+        let last = (0..len).rev().find(|&hop| !is_refused(hop)).unwrap_or(len - 1);
         // A LAN-peer member (an on-demand local engine: a CPU fallback) loads
         // and prefills for minutes: as the final target it gets the walk's
         // whole first-output budget; anywhere else it is an ordinary hop.
@@ -1997,7 +2034,9 @@ impl Router {
             .iter()
             .map(|(_, _, provider, _)| self.providers.get(provider).is_some_and(|record| record.lan_peer))
             .collect();
-        let local_hop = allow_local_fallback && policy.local_fallback;
+        // The local engine declares no context window: a fit-checked
+        // request never runs there.
+        let local_hop = allow_local_fallback && policy.local_fallback && fit_prompt_tokens().is_none();
         // No local hop: the whole walk shares one header budget, split over
         // the hops still to dial, so exhaustion is a real status code.
         let walk_started = tokio::time::Instant::now();
@@ -2019,7 +2058,9 @@ impl Router {
             // it keeps its share so a fast hop cannot spend its time.
             let terminal_slow = |hop: usize| slow[hop] && hop == last && !local_hop;
             let slow_here = terminal_slow(index);
-            let fast_left = (index..=last).filter(|&hop| !(terminal_slow(hop) && walk_until.is_none())).count();
+            let fast_left = (index..=last)
+                .filter(|&hop| !is_refused(hop) && !(terminal_slow(hop) && walk_until.is_none()))
+                .count();
             let hop_budget = match deadline {
                 // A slow (LAN-peer) member: past the header budget the handler
                 // streams keepalives while it loads; it has until the caller's
@@ -2063,7 +2104,17 @@ impl Router {
             };
             // Every cloud hop is bounded, so a stalled hop leaves the rest of
             // the chain (and the local hop, if allowed) time to answer.
-            let outcome = if hop_budget.is_zero() {
+            let refusal = refused.iter().find(|(hop, _)| *hop == index).map(|(_, reason)| reason.clone());
+            let outcome = if let Some(reason) = refusal {
+                warn!(%provider, %model, %reason, "cloud hop refused before dialing");
+                Err(anyhow::Error::new(CloudReviewerUnavailable {
+                    provider: provider.clone(),
+                    reason,
+                    circuit_open: false,
+                    transient: false,
+                    rate_limited: false,
+                }))
+            } else if hop_budget.is_zero() {
                 Err(anyhow::Error::new(CloudReviewerUnavailable {
                     provider: provider.clone(),
                     reason: "not dialed: the cloud header budget is spent".to_string(),
@@ -2221,6 +2272,19 @@ impl Router {
         };
         let resolved = match resolution {
             Ok(resolved) => resolved,
+            // A counted request treats a selector that no longer resolves as
+            // one more unfit route, so the walk moves on to a fitting one.
+            Err(error) if fit_prompt_tokens().is_some() => {
+                let label = cloud_model.unwrap_or_else(|| "auto".to_string());
+                warn!(selector = %label, %error, "cloud hop refused before dialing");
+                return Err(anyhow::Error::new(CloudReviewerUnavailable {
+                    provider: label.clone(),
+                    reason: format!("{ROUTE_UNFIT} `{label}` does not resolve to a declared route"),
+                    circuit_open: false,
+                    transient: false,
+                    rate_limited: false,
+                }));
+            }
             Err(error) => {
                 // v1 parity: no usable cloud target is a MANAGED PRIMARY
                 // failure (the `fallback_model` hop fires; a reviewer
@@ -2266,11 +2330,33 @@ impl Router {
             .find(|p| p.id == resolved.provider_id && p.enabled)
             .cloned()
         else {
+            // A counted walk moves on to the next hop that fits.
+            if fit_prompt_tokens().is_some() {
+                return Err(anyhow::Error::new(CloudReviewerUnavailable {
+                    provider: resolved.provider_id.clone(),
+                    reason: format!("{ROUTE_UNFIT} `{}` is no longer enabled", resolved.provider_id),
+                    circuit_open: false,
+                    transient: false,
+                    rate_limited: false,
+                }));
+            }
             anyhow::bail!(
                 "provider `{}` is no longer enabled",
                 resolved.provider_id
             );
         };
+        // Checked against the exact record and model this hop dispatches,
+        // before budget or breaker state is consulted.
+        if let Some(reason) = fit_prompt_tokens().and_then(|prompt| route_unfit(&record, &resolved.model, prompt, &request)) {
+            warn!(provider = %record.id, model = %resolved.model, reason = %reason, "cloud hop refused before dialing");
+            return Err(anyhow::Error::new(CloudReviewerUnavailable {
+                provider: record.id.clone(),
+                reason,
+                circuit_open: false,
+                transient: false,
+                rate_limited: false,
+            }));
+        }
         let requested_cloud_model = resolved.model.clone();
         let hop = hop_of(&record.base_url, record.kind);
         let price = record
@@ -2479,7 +2565,7 @@ impl Router {
         // `review.allow_local_fallback`; the served backend is recorded in
         // RouteInfo provenance either way.
         {
-            if !allow_local_fallback {
+            if !allow_local_fallback || fit_prompt_tokens().is_some() {
                 return Err(anyhow::Error::new(CloudReviewerUnavailable {
                     provider: record.id.clone(),
                     reason: error,
@@ -3094,16 +3180,18 @@ impl Router {
         let failed_provider = failed_provider.as_str();
         let query = self.pool_query(&request, None);
         let records = self.providers.snapshot();
-        let first = self
-            .cloud_chat
-            .fallback_chain
-            .iter()
-            .filter_map(|sel| cloud_chain_member(sel))
-            .find(|member| {
+        let mut members = self.cloud_chat.fallback_chain.iter().filter_map(|sel| cloud_chain_member(sel));
+        // A counted request walks from the first member, so every refusal
+        // (stale, unfit or unresolved) is on record.
+        let first = if fit_prompt_tokens().is_some() {
+            members.next()
+        } else {
+            members.find(|member| {
                 crate::providers::resolve_cloud_target(&records, member.as_deref(), &query).is_ok_and(|target| {
                     exclude.as_ref() != Some(&(target.provider_id.clone(), target.model.clone()))
                 })
-            });
+            })
+        };
         let mut until = tokio::time::Instant::from_std(started) + TTFT_TIMEOUT;
         if primary_error.downcast_ref::<crate::engine_hipfire::ContextShortfall>().is_some() {
             // The handler holds headers only for the cloud walk's published
@@ -3116,7 +3204,7 @@ impl Router {
         let Some(first) = first else {
             // No stand-in resolves: the permitted local fallback is the last
             // target.
-            if allow_local && self.cloud_chat.local_fallback {
+            if allow_local && self.cloud_chat.local_fallback && fit_prompt_tokens().is_none() {
                 let mut local_request = request;
                 local_request.model = self.fallback_model.clone();
                 let attempt = async {
@@ -3213,6 +3301,9 @@ impl Router {
                         Some(unavailable) => unavailable.rate_limited,
                         None => hop_failure(&format!("{:#}", primary_error.root_cause())).1 == "rate_limited",
                     };
+                } else if is_fit_refusal(&primary_error) {
+                    // No distinct stand-in was left to walk.
+                    return Err(refusal_as_exhausted(primary_error));
                 }
                 keep_primary_hop(primary_hop());
                 Err(cloud_error.context(format!(
@@ -3277,7 +3368,7 @@ impl Router {
         tier: &str,
     ) -> Result<(ProviderResponse, RouteInfo)> {
         if matches!(role, Role::Review) || !self.has_cloud_stand_in() {
-            return self.route_cloud(request, true, role.as_str(), None, Some(tier)).await;
+            return self.route_cloud(request, true, role.as_str(), None, Some(tier)).await.map_err(refusal_as_exhausted);
         }
         // The pick gets the first-output deadline minus a reserve for the walk.
         let until = tokio::time::Instant::from_std(started) + TTFT_TIMEOUT.saturating_sub(LOCAL_TO_CLOUD_RESERVE);
@@ -3681,6 +3772,10 @@ fn record_pimp_failed_hops<'a>(
 /// A failed hop as (HTTP status if one was reported, router category): never
 /// the upstream's error text, which may quote the request.
 fn hop_failure(error: &str) -> (Option<u16>, &'static str) {
+    // Refused before any dial: its token counts are not statuses.
+    if error.contains(ROUTE_UNFIT) {
+        return (None, "route_unfit");
+    }
     // Only the router's own wording carries a real HTTP status: an
     // adapter's "returned error status NNN" or a hop's "HTTP NNN; its error
     // body ...". Whichever router marker comes first wins, so an error frame
@@ -3719,6 +3814,90 @@ fn hop_failure(error: &str) -> (Option<u16>, &'static str) {
         None => "other",
     };
     (status, reason)
+}
+
+/// The reason prefix of a hop refused before dialing by [`route_unfit`].
+const ROUTE_UNFIT: &str = "not dialed: route does not fit:";
+
+/// Output tokens every fit-checked request keeps, whatever its `max_tokens`.
+pub const MIN_OUTPUT_TOKENS: u64 = 2048;
+
+/// The prompt token count Pimp declared for this request, if any: when
+/// present, every hop must pass [`route_unfit`] before it is dialed.
+/// A counted request's single-hop fit refusal, as the retryable exhausted
+/// walk a chain gives, with its hop on record.
+fn is_fit_refusal(error: &anyhow::Error) -> bool {
+    fit_prompt_tokens().is_some()
+        && error.downcast_ref::<CloudReviewerUnavailable>().is_some_and(|refused| refused.reason.starts_with(ROUTE_UNFIT))
+}
+
+fn refusal_as_exhausted(error: anyhow::Error) -> anyhow::Error {
+    match error.downcast_ref::<CloudReviewerUnavailable>() {
+        Some(refused) if is_fit_refusal(&error) => {
+            let hop = (refused.provider.clone(), refused.reason.clone());
+            crate::provider::fault_inject::stash_failed_hops(vec![(hop.0.clone(), None, hop.1.clone())]);
+            anyhow::Error::new(CloudChatExhausted { hops: vec![hop], rate_limited: false, retry_after_secs: 30 })
+        }
+        _ => error,
+    }
+}
+
+pub(crate) fn fit_prompt_tokens() -> Option<u64> {
+    crate::provider::fault_inject::current_pimp_trace().and_then(|trace| trace.prompt_tokens)
+}
+
+/// Why `model` on `record` lacks the context headroom for a request of
+/// `prompt_tokens` (as counted by the caller) plus its output reserve: the
+/// output limit the record's adapter actually sends, and never less than
+/// [`MIN_OUTPUT_TOKENS`]. An undeclared (stale) or ambiguous model, a
+/// gateway `auto` pick, or an unknown (0) window is unfit, never assumed to
+/// fit. This is context headroom only: a provider's own output cap is not
+/// declared, so it is not checked.
+fn route_unfit(
+    record: &crate::providers::ProviderRecord,
+    model: &str,
+    prompt_tokens: u64,
+    request: &ChatCompletionRequest,
+) -> Option<String> {
+    let label = format!("{}/{model}", record.id);
+    if model == "auto" {
+        return Some(format!("{ROUTE_UNFIT} `{label}` lets the gateway pick the model, so its context is unknown"));
+    }
+    // Exactly one entry answers to the model (by wire id or alias), and none
+    // of its names is another entry's: a selector resolved through a
+    // shadowed or shared name may not be the window declared here.
+    let names = |entry: &'_ crate::providers::ProviderModel| {
+        std::iter::once(entry.id.clone()).chain(entry.alias.clone()).collect::<Vec<_>>()
+    };
+    let matching: Vec<_> = record.models.iter().filter(|entry| names(entry).iter().any(|name| name == model)).collect();
+    let declared = match matching.as_slice() {
+        [one] if !record.models.iter().any(|other| {
+            !std::ptr::eq(other, *one) && names(other).iter().any(|name| names(one).contains(name))
+        }) =>
+        {
+            Some(*one)
+        }
+        _ => None,
+    };
+    let ctx = declared.map_or(0, |declared| declared.ctx);
+    if ctx == 0 {
+        return Some(format!("{ROUTE_UNFIT} `{label}` declares no context window"));
+    }
+    // What the adapter sends: the Anthropic one sends max_tokens (4096 when
+    // unset) and drops max_completion_tokens; the others forward both.
+    let output = if record.kind == crate::providers::ProviderKind::Anthropic {
+        request.max_tokens.map_or(4096, u64::from)
+    } else {
+        let completion = request.extra.get("max_completion_tokens").and_then(serde_json::Value::as_u64);
+        request.max_tokens.map(u64::from).max(completion).unwrap_or(0)
+    };
+    let reserve = output.max(MIN_OUTPUT_TOKENS);
+    match prompt_tokens.checked_add(reserve) {
+        Some(need) if need <= ctx => None,
+        _ => Some(format!(
+            "{ROUTE_UNFIT} {prompt_tokens} prompt + {reserve} output tokens exceed the {ctx}-token context of `{label}`"
+        )),
+    }
 }
 
 /// A disabled record naming a failed cloud hop for `cloud_fallback`.
@@ -5067,6 +5246,58 @@ fn extract_prompt_excerpt(request: &ChatCompletionRequest) -> String {
 #[cfg(test)]
 mod tests {
     #[test]
+    fn a_route_fits_only_with_declared_room_for_the_output_reserve() {
+        let record = |kind: crate::providers::ProviderKind, ctx: u64| crate::providers::ProviderRecord {
+            kind,
+            models: vec![serde_json::from_value(serde_json::json!({"id": "m", "ctx": ctx})).unwrap()],
+            ..placeholder_cloud_record()
+        };
+        let request = |extra: serde_json::Value| -> ChatCompletionRequest {
+            let mut body = serde_json::json!({"model": "m", "messages": []});
+            body.as_object_mut().unwrap().extend(extra.as_object().unwrap().clone());
+            serde_json::from_value(body).unwrap()
+        };
+        let openai = record(crate::providers::ProviderKind::OpenaiCompatible, 10_000);
+        // The 2,048 floor, whatever max_tokens asks for.
+        assert!(route_unfit(&openai, "m", 7_952, &request(serde_json::json!({"max_tokens": 16}))).is_none());
+        assert!(route_unfit(&openai, "m", 7_953, &request(serde_json::json!({"max_tokens": 16}))).is_some());
+        // The larger of max_tokens and max_completion_tokens.
+        let both = request(serde_json::json!({"max_tokens": 3000, "max_completion_tokens": 5000}));
+        assert!(route_unfit(&openai, "m", 5_000, &both).is_none());
+        assert!(route_unfit(&openai, "m", 5_001, &both).is_some());
+        // The Anthropic adapter sends max_tokens, 4096 when unset, and
+        // drops max_completion_tokens.
+        let anthropic = record(crate::providers::ProviderKind::Anthropic, 10_000);
+        for extra in [serde_json::json!({}), serde_json::json!({"max_completion_tokens": 3072})] {
+            assert!(route_unfit(&anthropic, "m", 5_904, &request(extra.clone())).is_none());
+            assert!(route_unfit(&anthropic, "m", 5_905, &request(extra)).is_some());
+        }
+        // A name another entry also answers to (an alias shadowing a wire
+        // id, or a shared alias) is refused under either name.
+        let mut shadowed = record(crate::providers::ProviderKind::OpenaiCompatible, 4_000);
+        shadowed.models.insert(0, serde_json::from_value(serde_json::json!({"id": "big", "alias": "m", "ctx": 100_000})).unwrap());
+        assert!(route_unfit(&shadowed, "m", 1, &request(serde_json::json!({}))).is_some());
+        assert!(route_unfit(&shadowed, "big", 1, &request(serde_json::json!({}))).is_some());
+        let mut twins = record(crate::providers::ProviderKind::OpenaiCompatible, 0);
+        twins.models = ["a", "b"]
+            .iter()
+            .map(|id| serde_json::from_value(serde_json::json!({"id": id, "alias": "x", "ctx": 100_000})).unwrap())
+            .collect();
+        assert!(route_unfit(&twins, "x", 1, &request(serde_json::json!({}))).is_some());
+        assert!(route_unfit(&twins, "a", 1, &request(serde_json::json!({}))).is_some(), "resolved wire id of a shared alias");
+        let mut duplicate = record(crate::providers::ProviderKind::OpenaiCompatible, 100_000);
+        duplicate.models.push(serde_json::from_value(serde_json::json!({"id": "m", "ctx": 1_000})).unwrap());
+        assert!(route_unfit(&duplicate, "m", 1, &request(serde_json::json!({}))).is_some(), "conflicting declarations");
+        // Unknown: a gateway pick, an undeclared model, no window, an
+        // unreadable count even against the largest window.
+        assert!(route_unfit(&openai, "auto", 1, &request(serde_json::json!({}))).is_some());
+        assert!(route_unfit(&openai, "other", 1, &request(serde_json::json!({}))).is_some());
+        assert!(route_unfit(&record(crate::providers::ProviderKind::OpenaiCompatible, 0), "m", 1, &request(serde_json::json!({}))).is_some());
+        let huge = record(crate::providers::ProviderKind::OpenaiCompatible, u64::MAX);
+        assert!(route_unfit(&huge, "m", u64::MAX, &request(serde_json::json!({}))).is_some());
+    }
+
+    #[test]
     fn a_failed_hop_is_classified_without_its_text() {
         use super::hop_failure;
         assert_eq!(hop_failure("syn returned error status 429 Too Many Requests: {\"echo\": \"secret prompt\"}"), (Some(429), "rate_limited"));
@@ -5074,6 +5305,8 @@ mod tests {
         assert_eq!(hop_failure("x returned error status 403 Forbidden: model not allowed"), (Some(403), "upstream_4xx"));
         assert_eq!(hop_failure("x returned error status 503 Service Unavailable"), (Some(503), "upstream_5xx"));
         assert_eq!(hop_failure("no response within 12.0 s"), (None, "timeout"));
+        let unfit = format!("{} 42900 prompt + 2048 output tokens exceed the 4290-token context of `x/m`", super::ROUTE_UNFIT);
+        assert_eq!(hop_failure(&unfit), (None, "route_unfit"), "counts are not statuses");
         assert_eq!(hop_failure("upstream error event: Rate limit reached (429): too many requests"), (None, "rate_limited"));
         assert_eq!(hop_failure("provider sent an error frame before output: rate_limit_error: slow down"), (None, "rate_limited"));
         assert_eq!(hop_failure("provider sent an error frame before output: HTTP 429 slow down"), (None, "rate_limited"));
@@ -6334,6 +6567,54 @@ mod tests {
             llama_swap_config_path: swap_ctx_file.map(std::path::PathBuf::from),
             serving_identities: None,
         })
+    }
+
+    #[tokio::test]
+    async fn a_counted_request_is_not_handed_to_another_local_engine() {
+        use crate::provider::fault_inject::{with_pimp_scope, PimpTrace};
+        // Local engines that accept and drop every connection, counted.
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base = format!("http://{}/v1", listener.local_addr().unwrap());
+        let dials = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let counter = Arc::clone(&dials);
+        let server = tokio::spawn(async move {
+            while let Ok((socket, _)) = listener.accept().await {
+                counter.fetch_add(1, Ordering::SeqCst);
+                drop(socket);
+            }
+        });
+        let mut router = chain_router(None);
+        router.llama_swap = Arc::new(crate::provider::openai::OpenAiProvider::new("test-shim".into(), base, None));
+        let request: ChatCompletionRequest =
+            serde_json::from_value(serde_json::json!({"model": "local", "stream": true, "messages": []})).unwrap();
+        let candidates = vec!["big-model".to_string(), "lfm3-1.7b".to_string()];
+        let until = || tokio::time::Instant::now() + Duration::from_secs(5);
+        assert!(router.route_chain(request.clone(), candidates.clone(), until()).await.is_err());
+        let uncounted = dials.swap(0, Ordering::SeqCst);
+        assert!(uncounted >= 2, "both local engines are tried: {uncounted}");
+        let counted = PimpTrace { prompt_tokens: Some(10), ..Default::default() };
+        assert!(with_pimp_scope(Some(counted), router.route_chain(request, candidates, until())).await.is_err());
+        assert_eq!(dials.load(Ordering::SeqCst) * 2, uncounted, "only the first local engine is tried");
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn a_counted_single_hop_refusal_is_a_retryable_exhausted_walk() {
+        use crate::provider::fault_inject::{with_pimp_scope, PimpTrace};
+        let refusal = || {
+            anyhow::Error::new(CloudReviewerUnavailable {
+                provider: "deep".into(),
+                reason: format!("{ROUTE_UNFIT} too big"),
+                circuit_open: false,
+                transient: false,
+                rate_limited: false,
+            })
+        };
+        assert!(refusal_as_exhausted(refusal()).downcast_ref::<CloudChatExhausted>().is_none(), "uncounted: unchanged");
+        let counted = PimpTrace { prompt_tokens: Some(10), ..Default::default() };
+        let error = with_pimp_scope(Some(counted), async { refusal_as_exhausted(refusal()) }).await;
+        let exhausted = error.downcast_ref::<CloudChatExhausted>().expect("exhausted");
+        assert_eq!(exhausted.hops, vec![("deep".to_string(), format!("{ROUTE_UNFIT} too big"))]);
     }
 
     #[tokio::test]

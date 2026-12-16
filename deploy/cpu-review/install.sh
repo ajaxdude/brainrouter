@@ -80,12 +80,20 @@ for n in $(seq 1 720); do
 done
 [ -n "$ok" ] || { echo "no quiet window in 60 min; nothing changed in Brainrouter"; exit 1; }
 echo "quiet at $(date +%r)"
-# New gateway code takes effect now, with nothing in flight.
-systemctl --user restart cpu-review-gateway.service
+# New gateway code takes effect now, with nothing in flight. The engine stops
+# while no gateway can relaunch it, so its next on-demand start uses the
+# configured ctx registered below.
+CPU_UNIT=$(python3 -c 'import json,os; print(json.load(open(os.path.expanduser("~/.config/cpu-review/config.json"))).get("unit", "cpu-review-llm"))')
+systemctl --user stop cpu-review-gateway.service
+if systemctl --user is-active --quiet "$CPU_UNIT"; then systemctl --user stop "$CPU_UNIT"; fi
+systemctl --user start cpu-review-gateway.service
 sleep 1
 curl -sf -m2 127.0.0.1:8740/v1/models >/dev/null || { echo "gateway not answering after restart"; exit 1; }
 # 4. Provider record (via the running daemon) and the chains.
-"$LIVE_BIN" cli provider add cpu --base-url http://127.0.0.1:8740/v1 --lan-peer --model cpu-review
+# Declare the gateway's context window so prompt-counted reviews can fit it.
+CPU_CTX=$(python3 -c 'import json,os; print(int(json.load(open(os.path.expanduser("~/.config/cpu-review/config.json"))).get("ctx", 32768)))')
+# The new binary's CLI (it knows --ctx) against the running daemon.
+"$NEW_BIN" cli provider add cpu --base-url http://127.0.0.1:8740/v1 --lan-peer --model cpu-review --ctx "$CPU_CTX"
 python3 "$HERE/apply_brainrouter_config.py" cpu-review "$CFG/brainrouter.yaml" "$CFG/brainrouter-headless.yaml"
 
 # 5. Binary + restart, with automatic rollback.

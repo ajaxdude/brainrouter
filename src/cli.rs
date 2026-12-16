@@ -315,6 +315,10 @@ pub enum ProviderAction {
         /// Model id served by this provider (repeatable)
         #[arg(long = "model")]
         models: Vec<String>,
+        /// Context window (tokens) of every `--model`; 0 = unknown, which a
+        /// prompt-counted (route-fit checked) request never dials
+        #[arg(long, default_value_t = 0)]
+        ctx: u64,
         /// Register the provider as disabled (enabled is the default)
         #[arg(long)]
         disabled: bool,
@@ -1108,6 +1112,7 @@ async fn run_provider(client: &DaemonClient, action: ProviderAction) -> Result<(
             auto,
             lan_peer,
             models,
+            ctx,
             disabled,
             monthly_budget_usd,
             budget_mode,
@@ -1116,7 +1121,7 @@ async fn run_provider(client: &DaemonClient, action: ProviderAction) -> Result<(
             let models: Vec<Value> = models
                 .into_iter()
                 .map(|model| {
-                    json!({"id": model, "ctx": 0, "tools": true, "tier": "balanced"})
+                    json!({"id": model, "ctx": ctx, "tools": true, "tier": "balanced"})
                 })
                 .collect();
             let mut record = json!({

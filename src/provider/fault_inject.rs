@@ -57,6 +57,13 @@ pub struct PimpTrace {
     pub request_id: Option<String>,
     pub row: Option<String>,
     pub head: Option<String>,
+    /// The review's base commit (`X-Pimp-Review-Base`, 40 or 64 hex).
+    pub base: Option<String>,
+    /// The prompt (messages and tools) token count Pimp measured for this
+    /// exact request (`X-Pimp-Prompt-Tokens`). When present, every cloud hop
+    /// must fit it plus the output reserve before it is dialed; a malformed
+    /// value is `u64::MAX`, which fits no route.
+    pub prompt_tokens: Option<u64>,
 }
 
 pub const INVALID: &str = "invalid";
@@ -93,6 +100,10 @@ impl PimpTrace {
             request_id: read("x-pimp-request-id", false),
             row: read("x-pimp-review-row", false),
             head: read("x-pimp-review-head", true),
+            base: read("x-pimp-review-base", true),
+            prompt_tokens: headers.get("x-pimp-prompt-tokens").map(|value| {
+                value.to_str().ok().and_then(|text| text.trim().parse::<u64>().ok()).unwrap_or(u64::MAX)
+            }),
         };
         (trace != PimpTrace::default()).then_some(trace)
     }
@@ -126,6 +137,8 @@ pub fn record(event: &str, trace: Option<&PimpTrace>, extra: serde_json::Value) 
         "request_id": trace.and_then(|t| t.request_id.clone()),
         "row": trace.and_then(|t| t.row.clone()),
         "head": trace.and_then(|t| t.head.clone()),
+        "base": trace.and_then(|t| t.base.clone()),
+        "prompt_tokens": trace.and_then(|t| t.prompt_tokens),
     });
     if let (Some(line), serde_json::Value::Object(extra)) = (line.as_object_mut(), extra) {
         line.extend(extra);
@@ -694,6 +707,7 @@ mod tests {
                 request_id: Some("req-1".to_string()),
                 row: row.map(str::to_string),
                 head: head.map(str::to_string),
+                ..Default::default()
             }),
         })
     }
@@ -818,6 +832,16 @@ mod tests {
         headers.insert("x-pimp-seat", "x".repeat(129).parse().unwrap());
         let trace = PimpTrace::from_headers(&headers).unwrap();
         assert_eq!((trace.seat.as_deref(), trace.head.as_deref()), (Some(INVALID), Some(INVALID)));
+        assert_eq!((trace.base.as_deref(), trace.prompt_tokens), (None, None));
+        headers.insert("x-pimp-review-base", h.parse().unwrap());
+        headers.insert("x-pimp-prompt-tokens", " 1200 ".parse().unwrap());
+        let trace = PimpTrace::from_headers(&headers).unwrap();
+        assert_eq!((trace.base.as_deref(), trace.prompt_tokens), (Some("c".repeat(40).as_str()), Some(1200)));
+        // An unreadable count fits no route rather than skipping the check.
+        for bad in ["-1", "12k", ""] {
+            headers.insert("x-pimp-prompt-tokens", bad.parse().unwrap());
+            assert_eq!(PimpTrace::from_headers(&headers).unwrap().prompt_tokens, Some(u64::MAX), "{bad:?}");
+        }
     }
 
     #[test]

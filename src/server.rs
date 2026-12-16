@@ -2446,7 +2446,9 @@ When you create a pull request or a sequence of commits, follow these rules:
 /// carries the marker in string content. No-op when disabled ⇒ the request is
 /// unchanged from the pre-FR-D path.
 fn maybe_inject_pr_guidelines(request: &mut ChatCompletionRequest, enabled: bool) {
-    if !enabled {
+    // A request whose prompt Pimp already counted must reach its route as
+    // counted, or the route-fit check would be checking a smaller prompt.
+    if !enabled || crate::router::fit_prompt_tokens().is_some() {
         return;
     }
     let already_present = request.messages.iter().any(|m| {
@@ -6498,6 +6500,18 @@ mod tests {
 
     fn marker_present(m: &crate::types::ChatMessage) -> bool {
         m.content.as_ref().and_then(serde_json::Value::as_str).is_some_and(|s| s.contains(PR_GUIDELINE_MARKER))
+    }
+
+    #[tokio::test]
+    async fn pr_guidelines_skip_a_request_pimp_already_counted() {
+        use crate::provider::fault_inject::{with_pimp_scope, PimpTrace};
+        let counted = PimpTrace { prompt_tokens: Some(10), ..Default::default() };
+        let mut r = req(serde_json::json!([{"role": "user", "content": "hi"}]));
+        with_pimp_scope(Some(counted), async { maybe_inject_pr_guidelines(&mut r, true) }).await;
+        assert_eq!(r.messages.len(), 1, "the counted prompt is sent as counted");
+        let uncounted = PimpTrace { seat: Some("ray".into()), ..Default::default() };
+        with_pimp_scope(Some(uncounted), async { maybe_inject_pr_guidelines(&mut r, true) }).await;
+        assert_eq!(r.messages.len(), 2);
     }
 
     #[test]

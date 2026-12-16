@@ -122,7 +122,7 @@ static FLAKY_FAILED: AtomicBool = AtomicBool::new(false);
 /// everything else returns the approved-review SSE.
 struct MockFleet {
     url: String,
-    seen: Arc<Mutex<Vec<(String, String)>>>,
+    seen: Arc<Mutex<Vec<(String, String, Value)>>>,
     task: JoinHandle<()>,
 }
 
@@ -154,6 +154,7 @@ impl MockFleet {
                                     captured.lock().unwrap().push((
                                         path.clone(),
                                         body["model"].as_str().unwrap_or_default().to_string(),
+                                        body.clone(),
                                     ));
                                     let started = |model: &Value| {
                                         let chunk = json!({
@@ -329,11 +330,16 @@ impl MockFleet {
     }
 
     fn calls(&self) -> Vec<(String, String)> {
+        self.bodies().into_iter().map(|(path, model, _)| (path, model)).collect()
+    }
+
+    /// Every chat dial with the exact JSON body the upstream received.
+    fn bodies(&self) -> Vec<(String, String, Value)> {
         self.seen
             .lock()
             .unwrap()
             .iter()
-            .filter(|(path, _)| path.ends_with("/chat/completions"))
+            .filter(|(path, _, _)| path.ends_with("/chat/completions"))
             .cloned()
             .collect()
     }
@@ -2519,6 +2525,7 @@ fn pimp_trace(seat: &str, request_id: &str, row: &str, head: &str) -> brainroute
         request_id: Some(request_id.into()),
         row: Some(row.into()),
         head: Some(head.into()),
+        ..Default::default()
     }
 }
 
@@ -2656,4 +2663,309 @@ async fn a_pimp_review_drill_fails_over_with_a_joinable_trail() {
         "{records:?}"
     );
     assert_ne!(records[2]["reason"], json!("rate_limited"), "the local hop keeps its own cause: {records:?}");
+}
+
+/// Fleet providers for the route-fit walk: a Synthetic-style primary the
+/// drill can fail, then DeepInfra, then the CPU engine (a LAN peer), each
+/// declaring `(model, ctx)`.
+fn fit_router(mock: &MockFleet, deep: (&str, u64), cpu_ctx: u64, local_fallback: bool) -> Router {
+    fit_router_at(mock, "injfit", deep, cpu_ctx, local_fallback, "cpu", "local")
+}
+
+/// [`fit_router`] with its own primary id (and drill file), and the CPU and
+/// local engines at other fleet paths.
+fn fit_router_at(mock: &MockFleet, primary: &str, deep: (&str, u64), cpu_ctx: u64, local_fallback: bool, cpu_path: &str, local_path: &str) -> Router {
+    let declare = |model: &str, ctx: u64| -> brainrouter::providers::ProviderModel {
+        serde_json::from_value(json!({"id": model, "ctx": ctx})).unwrap()
+    };
+    let mut syn = record(primary, format!("{}/syn/v1", mock.url));
+    syn.models = vec![declare("model-a", 200_000)];
+    let mut deepinfra = record("deep", format!("{}/deep/v1", mock.url));
+    deepinfra.models = vec![declare(deep.0, deep.1)];
+    let mut cpu = record_with("cpu", format!("{}/{cpu_path}/v1", mock.url), true);
+    cpu.models = vec![declare("cpu-review", cpu_ctx)];
+    let providers = Arc::new(ProviderStore::in_memory_with(vec![syn, deepinfra, cpu]));
+    set_local_base(Some(format!("{}/{local_path}/v1", mock.url)));
+    let mut router =
+        build_router(&mock.url, Arc::new(RoleCardStore::memory(Default::default())), Arc::new(HealthTracker::new()), providers);
+    set_local_base(None);
+    router.install_cloud_chat(brainrouter::config::CloudChatConfig {
+        fallback_chain: vec!["cloud/deep/model-b".into(), "cloud/cpu/cpu-review".into()],
+        local_fallback,
+        ..Default::default()
+    });
+    router
+}
+
+/// The forced mid-review failure (the sanctioned row/head drill on the
+/// Synthetic hop) hands the same review to a stand-in only when that route
+/// declares room for Pimp's counted prompt plus at least 2,048 output tokens.
+/// An undersized, unknown (no window) or stale (model no longer declared)
+/// stand-in is refused before it is dialed; the fallback that serves gets the
+/// request unchanged; the trace names every hop, the review's head and base,
+/// and the route that served.
+#[tokio::test]
+async fn a_drilled_review_falls_back_only_to_a_route_that_fits() {
+    use brainrouter::provider::fault_inject::{with_pimp_scope, PimpTrace};
+    isolate_user_state();
+    // Run under a subscriber: without one, the trail test running alongside
+    // loses its injection log line (tracing caches a callsite's interest).
+    let _guard = tracing::subscriber::set_default(tracing_subscriber::fmt().with_writer(LogBuf::default()).finish());
+    // Its own seat, row and head: drills are shared state across this file's tests.
+    let (head, base) = ("fedcba9876543210fedcba9876543210fedcba98", "89abcdef0123456789abcdef0123456789abcdef");
+    let file = drill_file("injfit");
+    let messages = json!([{"role": "system", "content": "review exactly this head"}, {"role": "user", "content": "diff and evidence"}]);
+    let review = |request_id: &str, prompt_tokens: Option<u64>| PimpTrace {
+        base: Some(base.into()),
+        prompt_tokens,
+        ..pimp_trace("gill", request_id, "R9", head)
+    };
+    async fn chat(
+        router: &Router,
+        trace: PimpTrace,
+        max_tokens: u32,
+        messages: &Value,
+    ) -> anyhow::Result<(brainrouter::provider::ProviderResponse, brainrouter::router::RouteInfo)> {
+        let request: brainrouter::types::ChatCompletionRequest = serde_json::from_value(json!({
+            "model": "cloud/injfit/model-a", "stream": true, "max_tokens": max_tokens, "messages": messages,
+        }))
+        .unwrap();
+        with_pimp_scope(Some(trace), router.route_tagged_role(request, None, String::new(), "test".into(), "main")).await
+    }
+    let trail = |request_id: &str| -> Vec<Value> {
+        std::fs::read_to_string(brainrouter::provider::fault_inject::trace_path())
+            .unwrap()
+            .lines()
+            .map(|line| serde_json::from_str::<Value>(line).unwrap())
+            .filter(|record| record["request_id"] == request_id)
+            .collect()
+    };
+    let shape = |records: &[Value]| -> Vec<(String, Value, Value, Value)> {
+        records
+            .iter()
+            .map(|r| {
+                assert_eq!((&r["seat"], &r["row"], &r["head"], &r["base"]), (&json!("gill"), &json!("R9"), &json!(head), &json!(base)), "{r}");
+                (r["event"].as_str().unwrap().to_string(), r["hop"].clone(), r["provider"].clone(), r["reason"].clone())
+            })
+            .collect()
+    };
+
+    // DeepInfra holds 100,000 + 4,096: it serves the same request, unchanged.
+    let mock = MockFleet::start().await;
+    let router = fit_router(&mock, ("model-b", 131_072), 0, false);
+    std::fs::write(&file, format!("1 row=R9 head={head}\n")).unwrap();
+    let (response, info) = chat(&router, review("req-fit", Some(100_000)), 4096, &messages).await.expect("DeepInfra serves");
+    let brainrouter::provider::ProviderResponse::Stream(stream) = response;
+    let _: Vec<_> = futures_util::StreamExt::collect(stream).await;
+    assert!(!file.exists(), "the drill is spent");
+    assert_eq!((info.provider.as_deref(), info.model_key.as_str()), (Some("deep"), "model-b"));
+    let dials = mock.bodies();
+    assert_eq!(dials.len(), 1, "only the fallback is dialed: {dials:?}");
+    let (path, _, body) = &dials[0];
+    assert_eq!(path, "/deep/v1/chat/completions");
+    assert_eq!((&body["messages"], &body["max_tokens"]), (&messages, &json!(4096)), "the fallback gets the review unchanged");
+    let records = trail("req-fit");
+    assert!(records.iter().all(|r| r["prompt_tokens"] == json!(100_000)), "{records:?}");
+    assert_eq!(
+        shape(&records),
+        vec![
+            ("injected".into(), Value::Null, json!("injfit"), Value::Null),
+            // The drill's 429 is worded as a subscription limit.
+            ("failed".into(), json!(0), json!("injfit"), json!("account")),
+            ("served".into(), json!(1), json!("deep"), Value::Null),
+        ],
+        "{records:?}"
+    );
+    assert_eq!(records[2]["model"], json!("model-b"), "the route that served");
+
+    // 130,000 + the 2,048 floor (max_tokens asks for less) overflows
+    // DeepInfra's 131,072; the CPU engine declares no window. Neither is
+    // dialed, and the walk ends with both refusals on record.
+    let mock = MockFleet::start().await;
+    let router = fit_router(&mock, ("model-b", 131_072), 0, false);
+    std::fs::write(&file, format!("1 row=R9 head={head}\n")).unwrap();
+    let error = chat(&router, review("req-big", Some(130_000)), 1024, &messages).await.err().expect("no route fits");
+    assert!(!file.exists());
+    assert_eq!(mock.bodies(), Vec::new(), "nothing is dialed");
+    let exhausted = error.downcast_ref::<brainrouter::router::CloudChatExhausted>().expect("the exhausted-cloud error");
+    let refusals: Vec<(&str, bool)> =
+        exhausted.hops.iter().map(|(provider, reason)| (provider.as_str(), reason.contains("route does not fit"))).collect();
+    assert_eq!(refusals, vec![("injfit", false), ("deep", true), ("cpu", true)], "{exhausted}");
+    assert!(exhausted.rate_limited, "the drilled primary was a 429: {exhausted}");
+    assert!(exhausted.hops[1].1.contains("130000 prompt + 2048 output tokens exceed the 131072-token context"), "{exhausted}");
+    assert!(exhausted.hops[2].1.contains("declares no context window"), "{exhausted}");
+    let records = trail("req-big");
+    let reasons: Vec<(String, Value, Value, Value)> = shape(&records).into_iter().skip(2).collect();
+    assert_eq!(
+        reasons,
+        vec![
+            ("failed".into(), json!(1), json!("deep"), json!("route_unfit")),
+            ("failed".into(), json!(2), json!("cpu"), json!("route_unfit")),
+            ("error".into(), Value::Null, Value::Null, json!("exhausted")),
+        ],
+        "{records:?}"
+    );
+
+    // 4,096 requested with only 3,072 of headroom: the reserve is what the
+    // request asks for, not just the floor. A permitted local fallback is not
+    // taken either: the local engine declares no window.
+    let mock = MockFleet::start().await;
+    let router = fit_router(&mock, ("model-b", 131_072), 0, true);
+    std::fs::write(&file, format!("1 row=R9 head={head}\n")).unwrap();
+    let error = chat(&router, review("req-out", Some(128_000)), 4096, &messages).await.err().expect("no route fits");
+    assert_eq!(mock.bodies(), Vec::new(), "nothing is dialed, the local engine included");
+    let exhausted = error.downcast_ref::<brainrouter::router::CloudChatExhausted>().expect("the exhausted-cloud error");
+    assert!(exhausted.hops[1].1.contains("128000 prompt + 4096 output tokens exceed the 131072-token context"), "{exhausted}");
+
+    // No chain and a permitted local fallback (the v1 single-hop shape): an
+    // unfit primary is still refused on record, and nothing runs locally.
+    let mock = MockFleet::start().await;
+    let mut router = fit_router(&mock, ("model-b", 131_072), 0, true);
+    router.install_cloud_chat(brainrouter::config::CloudChatConfig { local_fallback: true, ..Default::default() });
+    let error = chat(&router, review("req-v1", Some(250_000)), 2048, &messages).await.err().expect("the primary is unfit");
+    assert_eq!(mock.bodies(), Vec::new(), "nothing is dialed");
+    let exhausted = error.downcast_ref::<brainrouter::router::CloudChatExhausted>().expect("the exhausted-cloud error");
+    assert_eq!(exhausted.hops.len(), 1, "{exhausted}");
+    assert!(exhausted.hops[0].1.contains("250000 prompt + 2048 output tokens exceed the 200000-token context"), "{exhausted}");
+    let records = trail("req-v1");
+    assert_eq!((&records[0]["event"], &records[0]["reason"]), (&json!("failed"), &json!("route_unfit")), "{records:?}");
+
+    // A primary selector that no longer resolves is one more unfit route,
+    // not a 400: the fitting DeepInfra route takes the review.
+    let mock = MockFleet::start().await;
+    let router = fit_router(&mock, ("model-b", 131_072), 0, false);
+    let stale: brainrouter::types::ChatCompletionRequest = serde_json::from_value(json!({
+        "model": "cloud/gone/model-z", "stream": true, "max_tokens": 2048, "messages": messages,
+    }))
+    .unwrap();
+    let (_, info) = with_pimp_scope(
+        Some(review("req-gone", Some(20_000))),
+        router.route_tagged_role(stale, None, String::new(), "test".into(), "main"),
+    )
+    .await
+    .expect("DeepInfra serves");
+    assert_eq!(info.provider.as_deref(), Some("deep"));
+    assert_eq!(mock.calls(), vec![("/deep/v1/chat/completions".to_string(), "model-b".to_string())]);
+    assert!(info.failed_attempts[0].error.contains("does not resolve to a declared route"), "{}", info.failed_attempts[0].error);
+
+    // A chain member that no longer resolves is on record too, not dropped.
+    let mock = MockFleet::start().await;
+    let mut router = fit_router(&mock, ("model-b", 131_072), 0, false);
+    router.install_cloud_chat(brainrouter::config::CloudChatConfig {
+        fallback_chain: vec!["cloud/gone/model-z".into(), "cloud/deep/model-b".into()],
+        local_fallback: false,
+        ..Default::default()
+    });
+    std::fs::write(&file, format!("1 row=R9 head={head}\n")).unwrap();
+    let (_, info) = chat(&router, review("req-member", Some(20_000)), 2048, &messages).await.expect("DeepInfra serves");
+    assert_eq!(info.provider.as_deref(), Some("deep"));
+    let failed: Vec<(&str, bool)> =
+        info.failed_attempts.iter().map(|f| (f.provider.as_str(), f.error.contains("does not resolve to a declared route"))).collect();
+    assert_eq!(failed, vec![("injfit", false), ("gone/model-z", true)]);
+    let records = trail("req-member");
+    let reasons: Vec<&Value> = records.iter().filter(|r| r["event"] == "failed").map(|r| &r["reason"]).collect();
+    assert_eq!(reasons, vec![&json!("account"), &json!("route_unfit")], "{records:?}");
+
+    // A stale DeepInfra entry (it no longer declares model-b) is refused
+    // without a dial; the CPU engine fits 20,000 + 2,048 and serves.
+    let mock = MockFleet::start().await;
+    let router = fit_router(&mock, ("model-x", 131_072), 32_768, false);
+    std::fs::write(&file, format!("1 row=R9 head={head}\n")).unwrap();
+    let (_, info) = chat(&router, review("req-cpu", Some(20_000)), 2048, &messages).await.expect("the CPU engine serves");
+    assert_eq!(info.provider.as_deref(), Some("cpu"));
+    assert_eq!(mock.calls(), vec![("/cpu/v1/chat/completions".to_string(), "cpu-review".to_string())]);
+    let failed: Vec<(&str, bool)> =
+        info.failed_attempts.iter().map(|f| (f.provider.as_str(), f.error.contains("route does not fit"))).collect();
+    assert_eq!(failed, vec![("injfit", false), ("deep", true)]);
+
+    // Without a declared prompt size the walk is unchanged.
+    let mock = MockFleet::start().await;
+    let router = fit_router(&mock, ("model-x", 0), 0, false);
+    std::fs::write(&file, format!("1 row=R9 head={head}\n")).unwrap();
+    let (_, info) = chat(&router, review("req-plain", None), 1024, &messages).await.expect("served as before");
+    assert_eq!(info.provider.as_deref(), Some("deep"));
+}
+
+/// The slow CPU engine keeps its cold-start allowance as the last dialable
+/// hop even when a stale selector is listed after it; and a counted request
+/// whose stand-ins all fail to resolve still records each refusal.
+#[tokio::test]
+async fn refused_hops_neither_shorten_the_cpu_wait_nor_vanish() {
+    use brainrouter::provider::fault_inject::{with_pimp_scope, PimpTrace};
+    isolate_user_state();
+    let head = "abcdefabcdefabcdefabcdefabcdefabcdefabcd";
+    let counted = |request_id: &str| PimpTrace { prompt_tokens: Some(20_000), ..pimp_trace("bailey", request_id, "R11", head) };
+    let request = |model: &str| -> brainrouter::types::ChatCompletionRequest {
+        serde_json::from_value(json!({"model": model, "stream": true, "max_tokens": 2048, "messages": [{"role": "user", "content": "hi"}]}))
+            .unwrap()
+    };
+    let file = drill_file("injslow");
+
+    let mock = MockFleet::start().await;
+    let mut router = fit_router_at(&mock, "injslow", ("model-x", 131_072), 32_768, false, "cpuslow", "local");
+    router.install_cloud_chat(brainrouter::config::CloudChatConfig {
+        fallback_chain: vec![
+            "cloud/deep/model-b".into(),
+            "cloud/cpu/cpu-review".into(),
+            "cloud/deep/model-q".into(),
+            "cloud/gone/model-z".into(),
+        ],
+        local_fallback: false,
+        ..Default::default()
+    });
+    std::fs::write(&file, format!("1 row=R11 head={head}\n")).unwrap();
+    let (_, info) = with_pimp_scope(
+        Some(counted("req-slow")),
+        router.route_tagged_role(request("cloud/injslow/model-a"), None, String::new(), "test".into(), "main"),
+    )
+    .await
+    .expect("the slow CPU engine serves");
+    assert_eq!(info.provider.as_deref(), Some("cpu"));
+    assert!(mock.calls().iter().any(|(path, _)| path.starts_with("/cpuslow/")), "{:?}", mock.calls());
+
+    let mock = MockFleet::start().await;
+    let mut router = fit_router_at(&mock, "injslow", ("model-b", 131_072), 32_768, false, "cpu", "down");
+    router.install_cloud_chat(brainrouter::config::CloudChatConfig {
+        fallback_chain: vec!["cloud/gone/model-z".into(), "cloud/nowhere/model-y".into()],
+        local_fallback: false,
+        ..Default::default()
+    });
+    let result = with_pimp_scope(
+        Some(counted("req-none")),
+        router.route_tagged_role(request("local"), None, String::new(), "test".into(), "main"),
+    )
+    .await;
+    assert!(result.is_err(), "nothing fits");
+    let records: Vec<Value> = std::fs::read_to_string(brainrouter::provider::fault_inject::trace_path())
+        .unwrap()
+        .lines()
+        .map(|line| serde_json::from_str::<Value>(line).unwrap())
+        .filter(|record| record["request_id"] == "req-none" && record["event"] == "failed")
+        .collect();
+    let refused: Vec<(&Value, &Value)> = records.iter().skip(1).map(|r| (&r["provider"], &r["reason"])).collect();
+    assert_eq!(
+        refused,
+        vec![(&json!("gone/model-z"), &json!("route_unfit")), (&json!("nowhere/model-y"), &json!("route_unfit"))],
+        "{records:?}"
+    );
+    assert!(mock.calls().iter().all(|(path, _)| path.starts_with("/down/")), "{:?}", mock.calls());
+
+    // A stale first stand-in is on record even when the next one serves.
+    let mock = MockFleet::start().await;
+    let mut router = fit_router_at(&mock, "injslow", ("model-b", 131_072), 32_768, false, "cpu", "down");
+    router.install_cloud_chat(brainrouter::config::CloudChatConfig {
+        fallback_chain: vec!["cloud/gone/model-z".into(), "cloud/deep/model-b".into()],
+        local_fallback: false,
+        ..Default::default()
+    });
+    let (_, info) = with_pimp_scope(
+        Some(counted("req-stale")),
+        router.route_tagged_role(request("local"), None, String::new(), "test".into(), "main"),
+    )
+    .await
+    .expect("deep serves");
+    assert_eq!(info.provider.as_deref(), Some("deep"));
+    let failed: Vec<String> = info.failed_attempts.iter().map(|f| f.provider.clone()).collect();
+    assert_eq!(failed.len(), 2, "{failed:?}");
+    assert!(info.failed_attempts[1].error.contains("does not resolve"), "{}", info.failed_attempts[1].error);
 }
