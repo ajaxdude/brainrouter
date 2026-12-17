@@ -6069,6 +6069,12 @@ pub async fn run_with_listeners(
     }
     tcp_task.abort();
     uds_task.abort();
+    // Let in-flight exchanges settle (tenant bills and refunds) before the
+    // final tenant-ledger flush below.
+    let drain_until = tokio::time::Instant::now() + std::time::Duration::from_secs(10);
+    while !state.inflight.snapshot().is_empty() && tokio::time::Instant::now() < drain_until {
+        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+    }
 
     // v2 L2: SIGTERM with grace, then kill (by PID) — every supervised
     // plugin child is stopped before the daemon exits.

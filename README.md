@@ -522,7 +522,7 @@ primary. `tenancy.required` without `tenancy.default_chain` is a config error at
 model has no `price` (a gateway `auto`, an unpriced model) is never dialed for a tenant: price
 every model in tenant chains (`0` is allowed for flat-rate). A gateway `auto` is never dialed for a tenant even if priced (the gateway picks the billed model), and a tenant request that offers or uses tools skips Anthropic-format hops. A `lan_peer` provider (a peer brainrouter, which routes what it receives as untenanted) is never a tenant hop: point the CPU hop at its llama-server directly. A hop that answers and dies before
 output keeps its reservation. Before every dial the hard stop is checked and a reservation of
-the estimated prompt plus the request's maximum output (`max_tokens` /
+the prompt at one token per request byte (an upper bound) plus the request's maximum output (`max_tokens` /
 `max_completion_tokens`; a tenant request naming neither gets `max_tokens: 16384`) is synced to
 the ledger under one lock (no dial if either fails). It is refunded only on a 4xx refusal
 (not 408); for a served exchange, upstream-reported usage replaces it in one write, and without

@@ -2475,10 +2475,13 @@ impl Router {
             if let Some(tenant) = tenant.as_ref() {
                 let bytes = serde_json::to_vec(&request).map(|v| v.len()).unwrap_or(0);
                 // Prompt plus the most output it may bill: an upper bound
-                // that only upstream-reported usage brings down.
+                // that only upstream-reported usage brings down. A token is
+                // at least one byte, so the request's bytes bound its prompt
+                // tokens: a reported bill never exceeds what is held, and a
+                // settlement that fails to persist can only over-bill.
                 let cost = crate::provider_budget::cost_of(
                     price,
-                    crate::provider_budget::estimate_tokens(bytes),
+                    bytes as u64,
                     u64::from(request.max_tokens.unwrap_or(crate::tenants::DEFAULT_MAX_OUTPUT_TOKENS)),
                 );
                 match tenant.spend.reserve(&tenant.id, cost, &tenant.budget) {
@@ -2878,10 +2881,17 @@ impl Router {
                 reqwest::header::HeaderValue::from_str(&format!("Bearer {secret}"))
                     .map_err(|_| anyhow!("credential is not a valid header value"))?;
             }
-            let endpoint = reqwest::Url::parse(&format!("{}/chat/completions", record.base_url))
-                .map_err(|error| anyhow!("base URL is not a valid endpoint: {error}"))?;
-            if !matches!(endpoint.scheme(), "http" | "https") || endpoint.host().is_none() {
+            // The base alone must name the host; the endpoint suffix must not
+            // change it (`http:` + `/messages` would parse as host `messages`).
+            let base = reqwest::Url::parse(&record.base_url).map_err(|error| anyhow!("base URL is not valid: {error}"))?;
+            if !matches!(base.scheme(), "http" | "https") || base.host_str().is_none_or(str::is_empty) {
                 anyhow::bail!("base URL is not an http(s) endpoint");
+            }
+            for suffix in ["chat/completions", "messages"] {
+                let endpoint = reqwest::Url::parse(&format!("{}/{suffix}", record.base_url)).ok();
+                if endpoint.as_ref().map(|e| (e.host_str(), e.port_or_known_default())) != Some((base.host_str(), base.port_or_known_default())) {
+                    anyhow::bail!("base URL does not keep its host on the {suffix} endpoint");
+                }
             }
         }
         let key = if tenant { format!("{}/tenant", record.id) } else { record.id.clone() };

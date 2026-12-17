@@ -3634,7 +3634,9 @@ async fn a_tenant_hop_with_a_missing_key_is_neither_dialed_nor_billed() {
     let mut peer = priced("peer", format!("{}/deep/v1", fleet_srv.url));
     peer.lan_peer = true;
     let malformed = priced("malformed", "http://bad host/v1".to_string());
-    for (id, record) in [("peer", peer), ("malformed", malformed)] {
+    // A hostless base the endpoint path would complete (`http:/chat/...`).
+    let hostless = priced("hostless", "http:".to_string());
+    for (id, record) in [("peer", peer), ("malformed", malformed), ("hostless", hostless)] {
         let selector = format!("cloud/{id}/m");
         let scope = tenant("acme", Some(&[selector.as_str()]), &[]);
         let run = tenant_chat(&fleet_srv, Some(scope.clone()), "cloud", false, &[], vec![record], Arc::new(HealthTracker::new()), Arc::new(brainrouter::provider_budget::ProviderBudget::in_memory())).await;
@@ -3654,6 +3656,18 @@ async fn a_tenant_reserves_its_output_cap_and_sends_text_only() {
     let run = tenant_chat(&fleet_srv, Some(scope.clone()), "cloud", false, &[], vec![priced("pricedempty", format!("{}/empty/v1", fleet_srv.url))], health, budget).await;
     assert!(run.result.is_err());
     assert!(scope.spend.spent("acme", 1) >= f64::from(brainrouter::tenants::DEFAULT_MAX_OUTPUT_TOKENS), "$1/token x the output cap");
+
+    // The prompt is held at one token per byte (an upper bound), not an estimate.
+    let scope = tenant("acme", Some(&["cloud/pricedempty/m"]), &[]);
+    let request: brainrouter::types::ChatCompletionRequest = serde_json::from_value(json!({
+        "model": "cloud", "stream": true, "messages": [{"role": "user", "content": "x".repeat(40_000)}]
+    }))
+    .unwrap();
+    let (health, budget) = new();
+    let router = build_router_with_budget(&fleet_srv.url, Arc::new(RoleCardStore::memory(Default::default())), health, Arc::new(ProviderStore::in_memory_with(vec![priced("pricedempty", format!("{}/empty/v1", fleet_srv.url))])), budget);
+    let result = brainrouter::tenants::scope(Some(scope.clone()), router.route_tagged_role(request, None, String::new(), "test".into(), "main")).await;
+    assert!(result.is_err());
+    assert!(scope.spend.spent("acme", 1) >= f64::from(brainrouter::tenants::DEFAULT_MAX_OUTPUT_TOKENS) + 40_000.0, "{}", scope.spend.spent("acme", 1));
 
     // An image part is refused before any dial.
     let scope = tenant("acme", Some(&["cloud/deep/m"]), &[]);
