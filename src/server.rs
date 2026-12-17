@@ -170,6 +170,10 @@ pub struct AppState {
     pub providers: Arc<crate::providers::ProviderStore>,
     /// v2 L6: the monthly per-provider budget ledger.
     pub budget: Arc<crate::provider_budget::ProviderBudget>,
+    /// Tenant spend ledger (`crate::tenants`).
+    pub tenant_spend: Arc<crate::tenants::TenantSpend>,
+    /// `tenancy.required`: refuse `/v1` inference that names no tenant.
+    pub tenancy_required: bool,
     /// v2 L2 plugin subsystem: registry, supervisor, RPC UDS servers.
     pub plugins: Arc<crate::plugins::PluginManager>,
     /// Path to brainrouter's own config file (used by the config UI and
@@ -647,14 +651,18 @@ async fn handle_request_inner(
         }
 
         ("POST", "/v1/chat/completions") => {
+            let (tenant, badge) = match tenant_gate(&state, req.headers()) {
+                Ok(gate) => gate,
+                Err(refusal) => return Ok(tenant_refusal(refusal)),
+            };
             let session_id = extract_session_id(req.headers());
             let user_agent = req.headers().get("user-agent").and_then(|v| v.to_str().ok()).unwrap_or("").trim().to_string();
             // v2 L3 role signal: x-brainrouter-role (default main).
             let role = req.headers().get("x-brainrouter-role").and_then(|v| v.to_str().ok()).unwrap_or("main").trim().to_string();
             let trace = crate::provider::fault_inject::PimpTrace::from_headers(req.headers());
             let handled = handle_chat_completion(req, state, cwd, session_id, user_agent, peer_addr, role);
-            match crate::provider::fault_inject::with_pimp_scope(trace, handled).await {
-                Ok(resp) => resp,
+            match crate::provider::fault_inject::with_pimp_scope(trace, crate::tenants::scope(tenant, handled)).await {
+                Ok(resp) => with_budget_badge(resp, badge),
                 Err(e) => {
                     error!("Error handling chat completion: {}", e);
                     let resp = json_response(
@@ -667,13 +675,17 @@ async fn handle_request_inner(
         }
 
         ("POST", "/v1/messages") => {
+            let (tenant, badge) = match tenant_gate(&state, req.headers()) {
+                Ok(gate) => gate,
+                Err(refusal) => return Ok(tenant_refusal(refusal)),
+            };
             let session_id = extract_session_id(req.headers());
             let _l3_role = req.headers().get("x-brainrouter-role").and_then(|v| v.to_str().ok()).unwrap_or("main").trim().to_string();
             let user_agent = req.headers().get("user-agent").and_then(|v| v.to_str().ok()).unwrap_or("").trim().to_string();
             let trace = crate::provider::fault_inject::PimpTrace::from_headers(req.headers());
             let handled = handle_anthropic_messages(req, state, cwd, session_id, user_agent, peer_addr, _l3_role);
-            match crate::provider::fault_inject::with_pimp_scope(trace, handled).await {
-                Ok(resp) => resp,
+            match crate::provider::fault_inject::with_pimp_scope(trace, crate::tenants::scope(tenant, handled)).await {
+                Ok(resp) => with_budget_badge(resp, badge),
                 Err(e) => {
                     error!("Error handling Anthropic messages: {}", e);
                     let resp = json_response(
@@ -2499,6 +2511,61 @@ where
     }
 }
 
+type TenantGate = (Option<Arc<crate::tenants::Scope>>, Option<&'static str>);
+
+/// Authenticate a `/v1` inference request's tenant and check its budget,
+/// before anything is routed. No tenant header = single-tenant behavior,
+/// unless `tenancy.required`.
+fn tenant_gate(state: &AppState, headers: &hyper::HeaderMap) -> std::result::Result<TenantGate, crate::tenants::Refusal> {
+    use crate::tenants::Refusal;
+    let Some(id) = headers.get(crate::tenants::TENANT_HEADER) else {
+        return if state.tenancy_required { Err(Refusal::Required) } else { Ok((None, None)) };
+    };
+    let id = id.to_str().map_err(|_| Refusal::Unauthorized)?.trim();
+    // shortcut: the registry is re-read per tenant request (a small file) so
+    // CLI changes apply at once; cache it by mtime if it shows in profiles.
+    let registry = crate::tenants::load_registry(&crate::tenants::registry_path()).map_err(|error| {
+        error!(%error, "tenant registry unreadable; refusing tenant traffic");
+        Refusal::Unavailable
+    })?;
+    let authorization = headers.get(hyper::header::AUTHORIZATION).and_then(|v| v.to_str().ok());
+    let tenant = crate::tenants::authenticate(&registry, id, authorization)?;
+    let spent = state.tenant_spend.spent(id, tenant.budget.window_days);
+    let badge = crate::tenants::budget_state(&tenant.budget, spent);
+    if badge == "stopped" {
+        info!(tenant = %id, spent_usd = spent, limit_usd = tenant.budget.limit_usd, "tenant at its hard stop; refused");
+        return Err(Refusal::BudgetExhausted);
+    }
+    if badge == "warn" {
+        warn!(tenant = %id, spent_usd = spent, warn_usd = tenant.budget.warn_usd, "tenant past its warn threshold");
+    }
+    let scope = crate::tenants::Scope {
+        id: id.to_string(),
+        chain: tenant.chain.clone(),
+        provider_keys: tenant.provider_keys.clone(),
+        spend: Arc::clone(&state.tenant_spend),
+    };
+    Ok((Some(Arc::new(scope)), Some(badge)))
+}
+
+fn tenant_refusal(refusal: crate::tenants::Refusal) -> Response<UnsyncBoxBody<Bytes, anyhow::Error>> {
+    let status = StatusCode::from_u16(refusal.status()).unwrap_or(StatusCode::UNAUTHORIZED);
+    into_unsync(json_response(
+        status,
+        &serde_json::json!({"error": {"type": refusal.kind(), "message": refusal.message()}}),
+    ))
+}
+
+fn with_budget_badge(
+    mut resp: Response<UnsyncBoxBody<Bytes, anyhow::Error>>,
+    badge: Option<&'static str>,
+) -> Response<UnsyncBoxBody<Bytes, anyhow::Error>> {
+    if let Some(badge) = badge {
+        resp.headers_mut().insert(crate::tenants::BUDGET_HEADER, hyper::header::HeaderValue::from_static(badge));
+    }
+    resp
+}
+
 /// Handle POST /v1/chat/completions
 async fn handle_chat_completion(
     req: Request<Incoming>,
@@ -2549,7 +2616,7 @@ async fn handle_chat_completion(
     let provenance = Arc::new(std::sync::OnceLock::<Provenance>::new());
     let provenance_out = Arc::clone(&provenance);
     // The Pimp scope (if any) moves with the routing task and its stream.
-    let routing_task = RoutingTask(Some(tokio::spawn(crate::provider::fault_inject::carry(async move {
+    let routing_task = RoutingTask(Some(tokio::spawn(crate::tenants::carry(crate::provider::fault_inject::carry(async move {
         let cancel_row = Arc::clone(&handle);
         let result = tokio::select! {
             // v2 L4: the in-flight row travels into `ensure_with_cancel`, so
@@ -2573,7 +2640,7 @@ async fn handle_chat_completion(
             }
         });
         let _ = tx.send(stream_result);
-    }))));
+    })))));
 
     // v2 L3 fast-fail window: a routing failure that lands within the first
     // few seconds (explicit selector refused, chain exhausted, reviewer strict
@@ -2900,7 +2967,7 @@ pub(crate) async fn anthropic_messages_from_bytes(
     let provenance = Arc::new(std::sync::OnceLock::<Provenance>::new());
     let provenance_out = Arc::clone(&provenance);
     // The Pimp scope (if any) moves with the routing task and its stream.
-    let routing_task = RoutingTask(Some(tokio::spawn(crate::provider::fault_inject::carry(async move {
+    let routing_task = RoutingTask(Some(tokio::spawn(crate::tenants::carry(crate::provider::fault_inject::carry(async move {
         let cancel_row = Arc::clone(&handle);
         let result = tokio::select! {
             result = crate::router::with_route_signal(walk_tx, crate::router::with_request_cancel(
@@ -2922,7 +2989,7 @@ pub(crate) async fn anthropic_messages_from_bytes(
             }
         });
         let _ = tx.send(stream_result);
-    }))));
+    })))));
 
     // Headers wait for the routing headline up to the fast-fail window, as on
     // chat, and for a no-local cloud walk until it ends, so an exhausted walk

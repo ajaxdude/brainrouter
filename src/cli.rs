@@ -415,6 +415,87 @@ pub fn run_credential_direct(args: CredentialDirectArgs) -> Result<()> {
     }
 }
 
+/// `brainrouter tenant ...`: JSON on stdout; errors on stderr, exit 1.
+#[derive(Args)]
+pub struct TenantArgs {
+    #[command(subcommand)]
+    pub action: TenantAction,
+}
+
+#[derive(Subcommand)]
+pub enum TenantAction {
+    /// Register a tenant and print its key (shown once)
+    Add {
+        id: String,
+        /// Hard stop: requests are refused once rolling spend reaches it
+        #[arg(long = "limit-usd")]
+        limit_usd: f64,
+        /// Warn threshold (default 80% of the limit)
+        #[arg(long = "warn-usd")]
+        warn_usd: Option<f64>,
+        /// Rolling window in UTC days (default 30)
+        #[arg(long = "window-days")]
+        window_days: Option<u32>,
+        /// Ordered cloud/<provider>/<model> chain (default: the server's cloud chain)
+        #[arg(long = "chain")]
+        chain: Vec<String>,
+        /// <provider-id>=<env:NAME|file:/abs/path|credential-id>: dial that provider with the tenant's own key
+        #[arg(long = "provider-key")]
+        provider_keys: Vec<String>,
+    },
+    /// Replace a tenant's key and print the new one
+    Rotate { id: String },
+    /// Refuse a tenant's requests
+    Disable { id: String },
+    /// Accept a disabled tenant's requests again
+    Enable { id: String },
+    /// Rolling spend and budget state (all tenants, or one)
+    Spend { id: Option<String> },
+}
+
+pub fn run_tenant(args: TenantArgs) -> Result<()> {
+    use brainrouter::tenants;
+    let registry = tenants::registry_path();
+    let out = match args.action {
+        TenantAction::Add { id, limit_usd, warn_usd, window_days, chain, provider_keys } => {
+            let mut keys = std::collections::BTreeMap::new();
+            for pair in provider_keys {
+                let (provider, reference) = pair
+                    .split_once('=')
+                    .with_context(|| format!("--provider-key {pair:?}: expected <provider-id>=<credential reference>"))?;
+                keys.insert(provider.trim().to_string(), reference.trim().to_string());
+            }
+            let spec = tenants::NewTenant {
+                chain: (!chain.is_empty()).then_some(chain),
+                provider_keys: keys,
+                limit_usd,
+                warn_usd,
+                window_days,
+            };
+            let key = tenants::add(&registry, &id, spec)?;
+            json!({"tenant": id, "key": key})
+        }
+        TenantAction::Rotate { id } => {
+            let key = tenants::rotate(&registry, &id)?;
+            json!({"tenant": id, "key": key})
+        }
+        TenantAction::Disable { id } => {
+            tenants::set_disabled(&registry, &id, true)?;
+            json!({"tenant": id, "disabled": true})
+        }
+        TenantAction::Enable { id } => {
+            tenants::set_disabled(&registry, &id, false)?;
+            json!({"tenant": id, "disabled": false})
+        }
+        TenantAction::Spend { id } => {
+            let spend = tenants::TenantSpend::load(tenants::spend_path())?;
+            tenants::spend_report(&tenants::load_registry(&registry)?, &spend, id.as_deref())?
+        }
+    };
+    println!("{out}");
+    Ok(())
+}
+
 /// `brainrouter swap ...` (v2 L4): reads are direct (state files); mutations
 /// go through the running daemon and refuse cleanly when it is down.
 #[derive(Args)]

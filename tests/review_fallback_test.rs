@@ -118,6 +118,9 @@ fn set_local_base(base: Option<String>) {
     LOCAL_BASE.with(|cell| *cell.borrow_mut() = base);
 }
 
+/// (path, Authorization) of every fleet dial, for the tenant key tests.
+static AUTHS: Mutex<Vec<(String, String)>> = Mutex::new(Vec::new());
+
 /// Only `a_spent_primary_then_a_blip_on_the_member_is_retried` dials `/flaky`.
 static FLAKY_FAILED: AtomicBool = AtomicBool::new(false);
 
@@ -147,6 +150,8 @@ impl MockFleet {
                                 let captured = Arc::clone(&captured);
                                 async move {
                                     let path = request.uri().path().to_string();
+                                    let auth = request.headers().get("authorization").and_then(|v| v.to_str().ok()).unwrap_or_default().to_string();
+                                    AUTHS.lock().unwrap().push((path.clone(), auth));
                                     // Keep the stream open after `text`, sending nothing more.
                                     let mut hold_open = false;
                                     // Sent 300 ms after `text`, once the router has
@@ -456,6 +461,16 @@ fn build_router(
     health: Arc<HealthTracker>,
     providers: Arc<ProviderStore>,
 ) -> Router {
+    build_router_with_budget(fleet_url, cards, health, providers, Arc::new(brainrouter::provider_budget::ProviderBudget::in_memory()))
+}
+
+fn build_router_with_budget(
+    fleet_url: &str,
+    cards: Arc<RoleCardStore>,
+    health: Arc<HealthTracker>,
+    providers: Arc<ProviderStore>,
+    budget: Arc<brainrouter::provider_budget::ProviderBudget>,
+) -> Router {
     let cloud_slot = CLOUD_SLOT.with(|cell| cell.get());
     let classifier = Arc::new(Classifier::new(
         if cloud_slot { "http://127.0.0.1:1".to_string() } else { format!("{fleet_url}/classifier") },
@@ -482,7 +497,7 @@ fn build_router(
         cards,
         providers,
         credentials: Arc::new(brainrouter::credentials::CredentialStore::in_memory()),
-        budget: Arc::new(brainrouter::provider_budget::ProviderBudget::in_memory()),
+        budget,
         llama_swap: Arc::new(brainrouter::provider::openai::OpenAiProvider::new(
             "llama-swap".into(),
             LOCAL_BASE
@@ -3186,4 +3201,177 @@ async fn the_lan_preview_of_review_tagged_subs_skips_the_triage_model() {
     let seen = router.expose_candidates(&request, "review", "").await;
     assert!(seen.iter().any(|model| model.contains("cpu-review")), "{seen:?}");
     assert!(!seen.iter().any(|model| model == "oss" || model.contains("triage-canonical")), "{seen:?}");
+}
+
+// ---------------------------------------------------------------------------
+// Tenants: a tenant request walks only its own cloud chain, never a local
+// engine, dials with its own provider keys on its own breaker, and accrues
+// its own spend (its BYO-key spend stays off the operator's provider budget).
+// ---------------------------------------------------------------------------
+
+fn tenant(id: &str, chain: Option<&[&str]>, keys: &[(&str, &str)]) -> Arc<brainrouter::tenants::Scope> {
+    Arc::new(brainrouter::tenants::Scope {
+        id: id.into(),
+        chain: chain.map(|chain| chain.iter().map(|sel| sel.to_string()).collect()),
+        provider_keys: keys.iter().map(|(p, k)| (p.to_string(), k.to_string())).collect(),
+        spend: Arc::new(brainrouter::tenants::TenantSpend::in_memory()),
+    })
+}
+
+fn priced(id: &str, url: String) -> ProviderRecord {
+    let mut record = record(id, url);
+    record.models = vec![serde_json::from_value(json!({"id": "m", "price": {"in": 1000.0, "out": 1000.0}})).unwrap()];
+    record
+}
+
+struct TenantRun {
+    result: anyhow::Result<(brainrouter::provider::ProviderResponse, brainrouter::router::RouteInfo)>,
+    calls: Vec<(String, String)>,
+}
+
+/// One proxied chat (model `cloud`) inside `tenant`'s scope, the stream
+/// drained so its meter runs.
+#[allow(clippy::too_many_arguments)]
+async fn tenant_chat(
+    fleet_srv: &MockFleet,
+    tenant_scope: Option<Arc<brainrouter::tenants::Scope>>,
+    model: &str,
+    local_fallback: bool,
+    chain: &[&str],
+    extra: Vec<ProviderRecord>,
+    health: Arc<HealthTracker>,
+    budget: Arc<brainrouter::provider_budget::ProviderBudget>,
+) -> TenantRun {
+    use futures_util::StreamExt;
+    isolate_user_state();
+    let before = fleet_srv.calls().len();
+    let mut gateway = record("synthetic", format!("{}/limited/v1", fleet_srv.url));
+    gateway.kind = ProviderKind::Manifest;
+    gateway.auto = true;
+    let mut records = vec![
+        gateway,
+        record("deep", format!("{}/deep/v1", fleet_srv.url)),
+        record("down", format!("{}/down/v1", fleet_srv.url)),
+    ];
+    records.extend(extra);
+    let providers = Arc::new(ProviderStore::in_memory_with(records));
+    let cards = Arc::new(RoleCardStore::memory(Default::default()));
+    let mut router = build_router_with_budget(&fleet_srv.url, cards, health, providers, budget);
+    router.install_cloud_chat(brainrouter::config::CloudChatConfig {
+        fallback_chain: chain.iter().map(|sel| sel.to_string()).collect(),
+        local_fallback,
+        ..Default::default()
+    });
+    let request: brainrouter::types::ChatCompletionRequest = serde_json::from_value(json!({
+        "model": model,
+        "stream": true,
+        "messages": [{"role": "user", "content": "hi"}]
+    }))
+    .unwrap();
+    let mut result = brainrouter::tenants::scope(
+        tenant_scope,
+        router.route_tagged_role(request, None, String::new(), "test".into(), "main"),
+    )
+    .await;
+    if let Ok((brainrouter::provider::ProviderResponse::Stream(stream), _)) = &mut result {
+        while stream.next().await.is_some() {}
+    }
+    TenantRun { result, calls: fleet_srv.calls()[before..].to_vec() }
+}
+
+fn paths(calls: &[(String, String)]) -> Vec<&str> {
+    calls.iter().map(|(path, _)| path.as_str()).collect()
+}
+
+#[tokio::test]
+async fn a_tenant_routes_only_on_its_own_chain() {
+    let fleet_srv = MockFleet::start().await;
+    let health = Arc::new(HealthTracker::new());
+    let budget = Arc::new(brainrouter::provider_budget::ProviderBudget::in_memory());
+    let scope = tenant("acme", Some(&["cloud/deep/deepseek-v4"]), &[]);
+    let run = tenant_chat(&fleet_srv, Some(scope), "cloud", false, &["cloud/down/x"], vec![], health.clone(), budget.clone()).await;
+    let (_, info) = run.result.expect("the tenant's chain serves the chat");
+    assert_eq!(info.provider.as_deref(), Some("deep"));
+    assert_eq!(paths(&run.calls), vec!["/deep/v1/chat/completions"], "no server-chain hop is dialed");
+
+    // Whatever model it names, a tenant still walks only its own chain.
+    let scope = tenant("acme", Some(&["cloud/deep/deepseek-v4"]), &[]);
+    let run = tenant_chat(&fleet_srv, Some(scope), "default-local", true, &[], vec![], health, budget).await;
+    run.result.expect("served on the tenant chain");
+    assert_eq!(paths(&run.calls), vec!["/deep/v1/chat/completions"]);
+}
+
+#[tokio::test]
+async fn a_tenant_never_runs_on_a_local_engine() {
+    let fleet_srv = MockFleet::start().await;
+    let health = Arc::new(HealthTracker::new());
+    let budget = Arc::new(brainrouter::provider_budget::ProviderBudget::in_memory());
+    // Default chain (the server's): the spent gateway, then a dead member,
+    // with the server's local hop on. The tenant must not reach it.
+    let run = tenant_chat(&fleet_srv, Some(tenant("acme", None, &[])), "cloud", true, &["cloud/down/x"], vec![], health.clone(), budget.clone()).await;
+    assert!(run.result.is_err(), "every cloud hop failed and no local hop ran");
+    assert_eq!(paths(&run.calls), vec!["/limited/v1/chat/completions", "/down/v1/chat/completions"]);
+
+    // The same request without a tenant keeps today's local hop.
+    let run = tenant_chat(&fleet_srv, None, "cloud", true, &["cloud/down/x"], vec![], health, budget).await;
+    let (_, info) = run.result.expect("the local hop serves an untenanted chat");
+    assert_eq!(info.effective_provider.as_deref(), Some("llama-swap"));
+}
+
+#[tokio::test]
+async fn a_tenant_dials_with_its_own_provider_key_and_breaker() {
+    std::env::set_var("BR_TENANT_TEST_SHARED_KEY", "sk-shared");
+    std::env::set_var("BR_TENANT_TEST_ACME_KEY", "sk-acme");
+    let fleet_srv = MockFleet::start().await;
+    let health = Arc::new(HealthTracker::new());
+    let budget = Arc::new(brainrouter::provider_budget::ProviderBudget::in_memory());
+    let mut byo = record("byo", format!("{}/byo-acme/v1", fleet_srv.url));
+    byo.credential_id = Some("env:BR_TENANT_TEST_SHARED_KEY".into());
+    let mut refused = record("byo401", format!("{}/http401/v1", fleet_srv.url));
+    refused.credential_id = Some("env:BR_TENANT_TEST_SHARED_KEY".into());
+    let extra = || vec![byo.clone(), refused.clone()];
+    let keys: &[(&str, &str)] = &[("byo", "env:BR_TENANT_TEST_ACME_KEY"), ("byo401", "env:BR_TENANT_TEST_ACME_KEY")];
+    let auth_of = |path: &str| {
+        AUTHS.lock().unwrap().iter().rev().find(|(p, _)| p == path).map(|(_, auth)| auth.clone())
+    };
+
+    let scope = tenant("acme", Some(&["cloud/byo/m"]), keys);
+    tenant_chat(&fleet_srv, Some(scope), "cloud", false, &[], extra(), health.clone(), budget.clone()).await.result.unwrap();
+    assert_eq!(auth_of("/byo-acme/v1/chat/completions").as_deref(), Some("Bearer sk-acme"));
+    tenant_chat(&fleet_srv, None, "cloud/byo/m", false, &[], extra(), health.clone(), budget.clone()).await.result.unwrap();
+    assert_eq!(auth_of("/byo-acme/v1/chat/completions").as_deref(), Some("Bearer sk-shared"), "others keep the shared key");
+
+    // The tenant's own key is refused: it fails over, and only the tenant's
+    // breaker for that provider opens.
+    let scope = tenant("acme", Some(&["cloud/byo401/m", "cloud/deep/deepseek-v4"]), keys);
+    let run = tenant_chat(&fleet_srv, Some(scope), "cloud", false, &[], extra(), health.clone(), budget).await;
+    assert_eq!(run.result.unwrap().1.provider.as_deref(), Some("deep"));
+    assert_eq!(health.state("byo401"), "healthy", "a tenant's refused key never cools the shared provider");
+    assert_eq!(health.state("byo401@tenant:acme"), "open");
+}
+
+#[tokio::test]
+async fn tenant_spend_is_metered_per_tenant_and_byo_spend_stays_off_the_operator_budget() {
+    std::env::set_var("BR_TENANT_TEST_BETA_KEY", "sk-beta");
+    let fleet_srv = MockFleet::start().await;
+    let health = Arc::new(HealthTracker::new());
+    let budget = Arc::new(brainrouter::provider_budget::ProviderBudget::in_memory());
+    let extra = || vec![priced("priced", format!("{}/deep/v1", fleet_srv.url)), priced("pricedbyo", format!("{}/deep/v1", fleet_srv.url))];
+
+    let acme = tenant("acme", Some(&["cloud/priced/m"]), &[]);
+    tenant_chat(&fleet_srv, Some(acme.clone()), "cloud", false, &[], extra(), health.clone(), budget.clone()).await.result.unwrap();
+    let acme_spent = acme.spend.spent("acme", 1);
+    assert!(acme_spent > 0.0, "the tenant's spend is metered");
+    assert_eq!(budget.spent("priced"), acme_spent, "a shared-key hop is the operator's spend too");
+
+    let beta = Arc::new(brainrouter::tenants::Scope {
+        id: "beta".into(),
+        chain: Some(vec!["cloud/pricedbyo/m".into()]),
+        provider_keys: [("pricedbyo".to_string(), "env:BR_TENANT_TEST_BETA_KEY".to_string())].into(),
+        spend: Arc::clone(&acme.spend),
+    });
+    tenant_chat(&fleet_srv, Some(beta), "cloud", false, &[], extra(), health, budget.clone()).await.result.unwrap();
+    assert!(acme.spend.spent("beta", 1) > 0.0, "beta's spend is metered");
+    assert_eq!(acme.spend.spent("acme", 1), acme_spent, "beta's spend never lands on acme");
+    assert_eq!(budget.spent("pricedbyo"), 0.0, "a BYO-key hop is the tenant's money, not the operator's");
 }

@@ -1113,6 +1113,11 @@ pub async fn run(args: ServeArgs) -> Result<()> {
         tcp_addr: tcp_addr.to_string(),
         providers: Arc::clone(&providers),
         budget: Arc::clone(&provider_budget),
+        tenant_spend: Arc::new(
+            brainrouter::tenants::TenantSpend::load(brainrouter::tenants::spend_path())
+                .context("loading the tenant spend ledger")?,
+        ),
+        tenancy_required: config.tenancy.required,
         routing_mode: std::sync::Arc::new(std::sync::atomic::AtomicU8::new(routing_mode)),
         versions_cache: Arc::new(versions_rx),
         nudge_enabled,

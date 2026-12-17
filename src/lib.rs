@@ -24,6 +24,7 @@ pub mod peer_cwd;
 pub mod prompt_rewriter;
 pub mod provider;
 pub mod provider_budget;
+pub mod tenants;
 pub mod providers;
 pub mod lan;
 pub mod review;

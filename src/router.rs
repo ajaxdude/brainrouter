@@ -169,6 +169,12 @@ pub struct RouteInfo {
 #[derive(Clone)]
 pub struct MeterPlan {
     pub provider_id: String,
+    /// The breaker this attempt reports to (a tenant's own for its BYO key).
+    pub health_id: String,
+    /// The tenant whose spend this attempt accrues.
+    pub tenant: Option<(Arc<crate::tenants::TenantSpend>, String)>,
+    /// Dialed on the tenant's own key: not the operator's provider spend.
+    pub byo: bool,
     pub price: Option<crate::providers::Price>,
     pub request_bytes: usize,
     pub budget_mode: crate::providers::BudgetMode,
@@ -956,6 +962,22 @@ impl Router {
         role_header: &str,
     ) -> Result<(ProviderResponse, RouteInfo)> {
         let header_role = Role::parse(role_header).unwrap_or(Role::Main);
+        if crate::tenants::current().is_some() {
+            // A tenant walks only its cloud chain: whatever model it names,
+            // no card, slot, or local engine is consulted.
+            publish_route_signal(RouteSignal::Other);
+            let resolution = Resolution {
+                role: header_role,
+                target: Selector::Cloud,
+                project: None,
+                via_subs: false,
+                proxy_review_strict: false,
+                cloud_chat_chain: true,
+                review_tagged: header_role == Role::Review,
+                chain_hop: false,
+            };
+            return self.route_resolved(request, session_id, cwd, user_agent, resolution, false, false, None).await;
+        }
         let selector = parse_selector(&request.model);
         // `subs` NAMES the subagent role and overrides the header (L3 spec).
         let role = if selector == Selector::Subs { Role::Subagent } else { header_role };
@@ -1992,9 +2014,13 @@ impl Router {
         };
         // A primary naming a chain member (a stand-in walk's first hop)
         // resolves strictly and dispatches pinned, never as a passthrough.
+        let tenant_chain = crate::tenants::current().and_then(|tenant| tenant.chain.clone());
         let chain_primary = cloud_model.is_some()
             && policy.fallback_chain.iter().filter_map(|sel| cloud_chain_member(sel)).any(|member| member == cloud_model);
-        let primary = if chain_primary {
+        let primary = if tenant_chain.is_some() {
+            // A tenant's own chain replaces the server's, primary included.
+            None
+        } else if chain_primary {
             match crate::providers::resolve_chain_hop(&records, cloud_model.as_deref(), &query) {
                 Ok(resolved) => Some(resolved),
                 Err(error) => {
@@ -2015,13 +2041,14 @@ impl Router {
                 let pinned = chain_primary.then(|| resolved.clone());
                 plan.push((cloud_model, pinned, resolved.provider_id.clone(), resolved.model.clone()));
             }
-            None if chain_primary => {}
+            None if chain_primary || tenant_chain.is_some() => {}
             None => {
                 let label = cloud_model.clone().unwrap_or_else(|| "auto".to_string());
                 plan.push((cloud_model, None, label.clone(), label));
             }
         }
-        for member in policy.fallback_chain.iter().filter_map(|sel| cloud_chain_member(sel)) {
+        let members = tenant_chain.as_ref().unwrap_or(&policy.fallback_chain);
+        for member in members.iter().filter_map(|sel| cloud_chain_member(sel)) {
             match crate::providers::resolve_chain_hop(&records, member.as_deref(), &query) {
                 Ok(resolved) if is_triage(&resolved) => {}
                 Ok(resolved) => {
@@ -2470,8 +2497,12 @@ impl Router {
 
         if let Some(stream) = accepted {
             let request_bytes = serde_json::to_vec(&request).map(|v| v.len()).unwrap_or(0);
+            let tenant = crate::tenants::current();
             let meter = MeterPlan {
                 provider_id: record.id.clone(),
+                health_id: crate::tenants::health_key(&record.id),
+                byo: tenant.as_ref().is_some_and(|t| t.provider_keys.contains_key(&record.id)),
+                tenant: tenant.map(|t| (Arc::clone(&t.spend), t.id.clone())),
                 price,
                 request_bytes,
                 budget_mode: record.budget_mode,
@@ -2688,7 +2719,8 @@ impl Router {
         &self,
         record: &crate::providers::ProviderRecord,
     ) -> Result<ProviderAdapter> {
-        let secret = match record.credential_id.as_deref() {
+        let credential = crate::tenants::provider_key(&record.id).or_else(|| record.credential_id.clone());
+        let secret = match credential.as_deref() {
             Some(id) => Some(self.resolve_provider_credential(id)?),
             None => None,
         };
@@ -4599,9 +4631,9 @@ impl BudgetCaptureStream {
         }
         self.settled = true;
         if success {
-            self.health.report_success(&self.plan.provider_id);
+            self.health.report_success(&self.plan.health_id);
         } else {
-            self.health.report_failure(&self.plan.provider_id);
+            self.health.report_failure(&self.plan.health_id);
         }
     }
 
@@ -4635,7 +4667,7 @@ impl BudgetCaptureStream {
                 // Spent credit or a refused key mid-answer: the chat is not
                 // replayed, but later requests skip this account.
                 if crate::health::is_account_fault(None, &error) {
-                    self.health.trip(&self.plan.provider_id, crate::health::ACCOUNT_FAULT_COOLDOWN);
+                    self.health.trip(&self.plan.health_id, crate::health::ACCOUNT_FAULT_COOLDOWN);
                 }
                 self.settle(false);
                 continue;
@@ -4674,6 +4706,14 @@ impl BudgetCaptureStream {
             ),
         };
         let cost = crate::provider_budget::cost_of(self.plan.price, input, output);
+        if let Some((spend, tenant)) = &self.plan.tenant {
+            if let Err(error) = spend.record(tenant, cost) {
+                warn!(%tenant, %error, "tenant spend accrual failed");
+            }
+        }
+        if self.plan.byo {
+            return;
+        }
         if let Err(error) = self
             .budget
             .record(&self.plan.provider_id, cost, estimated, input, output)
@@ -5185,6 +5225,9 @@ mod tests {
     fn metered(health: &Arc<HealthTracker>, items: Vec<anyhow::Result<bytes::Bytes>>) -> crate::provider::SseStream {
         let plan = MeterPlan {
             provider_id: "p".into(),
+            health_id: "p".into(),
+            tenant: None,
+            byo: false,
             price: None,
             request_bytes: 0,
             budget_mode: crate::providers::BudgetMode::Warn,

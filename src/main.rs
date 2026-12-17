@@ -40,6 +40,9 @@ enum Command {
     /// Credential owner commands that read the vault directly
     /// (`credential export --env-line <file>`).
     Credential(cli::CredentialDirectArgs),
+    /// Tenant registry for hosted multi-tenant routing: add, rotate,
+    /// disable/enable, spend. Reads and writes the state files directly.
+    Tenant(cli::TenantArgs),
     /// Swap supervisor control (v2 L4): status/ensure/evict/catalog/import/pin
     Swap(cli::SwapArgs),
     /// Platform probe (v2 L4): detected hardware, budgets, engine offers
@@ -80,6 +83,7 @@ async fn main() -> Result<()> {
         Command::Plugin(args) => cli::run_plugin_standalone(args).await,
         Command::Migration(args) => cli::run_migration_standalone(args),
         Command::Credential(args) => cli::run_credential_direct(args),
+        Command::Tenant(args) => cli::run_tenant(args),
         Command::Swap(args) => cli::run_swap_standalone(args).await,
         Command::Platform(args) => cli::run_platform_standalone(args),
         Command::Install(args) => {

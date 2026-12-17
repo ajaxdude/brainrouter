@@ -4687,3 +4687,121 @@ async fn l6_lan_chat_carries_served_provider_headers() {
     assert!(resp.headers().get("x-brainrouter-route").is_some());
     d.stop();
 }
+
+// ── Tenants: authenticated, budgeted, refused before any upstream dial ─────
+
+fn tenant_cli(env: &TestEnv, args: &[&str]) -> Value {
+    let mut cmd = Command::new(env!("CARGO_BIN_EXE_brainrouter"));
+    cmd.arg("tenant").args(args);
+    env.apply(&mut cmd, &[]);
+    let out = cmd.output().unwrap();
+    assert!(out.status.success(), "tenant {args:?}: {}", String::from_utf8_lossy(&out.stderr));
+    serde_json::from_slice(&out.stdout).unwrap()
+}
+
+/// (status, x-brainrouter-tenant-budget, body)
+async fn tenant_post(d: &Daemon, path: &str, tenant: Option<(&str, &str)>) -> (u16, Option<String>, String) {
+    let body = if path == "/v1/messages" {
+        json!({"model": "cloud", "max_tokens": 16, "stream": true, "messages": [{"role": "user", "content": "hi"}]})
+    } else {
+        json!({"model": "cloud", "stream": true, "messages": [{"role": "user", "content": "hi"}]})
+    };
+    let mut req = d.client.post(format!("{}{path}", d.url)).json(&body);
+    if let Some((id, key)) = tenant {
+        req = req.header("X-Brainrouter-Tenant", id).header("Authorization", format!("Bearer {key}"));
+    }
+    let resp = req.send().await.unwrap();
+    let status = resp.status().as_u16();
+    let badge = resp.headers().get("x-brainrouter-tenant-budget").map(|v| v.to_str().unwrap().to_string());
+    (status, badge, resp.text().await.unwrap())
+}
+
+fn refusal_type(body: &str) -> String {
+    serde_json::from_str::<Value>(body).unwrap_or(Value::Null)["error"]["type"].as_str().unwrap_or_default().to_string()
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn tenants_are_authenticated_and_budgeted_before_any_upstream_dial() {
+    let _gate = gate().await;
+    let env = TestEnv::new("tenants");
+    let rich = tenant_cli(&env, &["add", "rich", "--limit-usd", "100"])["key"].as_str().unwrap().to_string();
+    let broke = tenant_cli(&env, &["add", "broke", "--limit-usd", "1"])["key"].as_str().unwrap().to_string();
+    let off = tenant_cli(&env, &["add", "off", "--limit-usd", "100"])["key"].as_str().unwrap().to_string();
+    assert_eq!(tenant_cli(&env, &["disable", "off"]), json!({"tenant": "off", "disabled": true}));
+    // `broke` already spent past its limit today (the ledger outlives restarts).
+    let today = chrono::Utc::now().format("%Y-%m-%d").to_string();
+    fs::write(env.state_dir().join("tenant_spend.json"), json!({"tenants": {"broke": {today: 5.0}}}).to_string()).unwrap();
+    let mut fx = fixture_with_env(env, "tenants", true).await;
+    let dials = |fx: &Fixture| fx.manifest.count() + fx.local.count();
+
+    for (path, tenant, status, kind) in [
+        ("/v1/chat/completions", ("rich", "brt_not-the-key"), 401, "tenant_unauthorized"),
+        ("/v1/messages", ("rich", "brt_not-the-key"), 401, "tenant_unauthorized"),
+        ("/v1/chat/completions", ("ghost", rich.as_str()), 401, "tenant_unauthorized"),
+        ("/v1/chat/completions", ("off", off.as_str()), 403, "tenant_disabled"),
+        ("/v1/messages", ("broke", broke.as_str()), 402, "tenant_budget_exhausted"),
+        ("/v1/chat/completions", ("broke", broke.as_str()), 402, "tenant_budget_exhausted"),
+    ] {
+        let (got, _, body) = tenant_post(&fx.d, path, Some(tenant)).await;
+        assert_eq!((got, refusal_type(&body).as_str()), (status, kind), "{path} as {}: {body}", tenant.0);
+    }
+    assert_eq!(dials(&fx), 0, "every refusal happens before any upstream call");
+
+    let (status, badge, body) = tenant_post(&fx.d, "/v1/chat/completions", Some(("rich", &rich))).await;
+    assert_eq!(status, 200, "{body}");
+    assert_eq!(badge.as_deref(), Some("ok"));
+    assert_eq!((fx.manifest.count(), fx.local.count()), (1, 0), "served on the cloud chain, never locally");
+
+    // No tenant header: today's single-tenant behavior, no badge.
+    let (status, badge, body) = tenant_post(&fx.d, "/v1/chat/completions", None).await;
+    assert_eq!(status, 200, "{body}");
+    assert_eq!(badge, None);
+
+    // A metered tenant runs into its hard stop; the others are unaffected.
+    let mock = MockGateway::spawn(MockCfg::default());
+    provider_added(&fx.d, budgeted_provider("priced", &mock.url, "warn", 1000.0)).await;
+    let metered = tenant_cli(&fx.env, &["add", "metered", "--limit-usd", "0.000001", "--warn-usd", "0", "--chain", "cloud/priced/priced-model"])["key"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let (status, badge, body) = tenant_post(&fx.d, "/v1/chat/completions", Some(("metered", &metered))).await;
+    assert_eq!(status, 200, "{body}");
+    assert_eq!(badge.as_deref(), Some("warn"));
+    assert_eq!(mock.count(), 1, "the tenant's own chain served it");
+    let report = poll_until("the tenant's spend lands in the ledger", 10, || async {
+        let report = tenant_cli(&fx.env, &["spend", "metered"]);
+        (report["tenants"][0]["state"] == "stopped").then_some(report)
+    })
+    .await;
+    assert!(report["tenants"][0]["spent_usd"].as_f64().unwrap() > 0.0, "{report}");
+    assert_eq!(mode_of(&fx.env.state_dir().join("tenant_spend.json")), 0o600);
+    let (status, _, body) = tenant_post(&fx.d, "/v1/chat/completions", Some(("metered", &metered))).await;
+    assert_eq!((status, refusal_type(&body).as_str()), (402, "tenant_budget_exhausted"));
+    assert_eq!(mock.count(), 1, "the stopped tenant is refused before the dial");
+    let (status, _, body) = tenant_post(&fx.d, "/v1/chat/completions", Some(("rich", &rich))).await;
+    assert_eq!(status, 200, "another tenant is unaffected: {body}");
+
+    // Rotation and re-enable apply on the next request, without a restart.
+    let rotated = tenant_cli(&fx.env, &["rotate", "rich"])["key"].as_str().unwrap().to_string();
+    assert_eq!(tenant_post(&fx.d, "/v1/chat/completions", Some(("rich", &rich))).await.0, 401);
+    assert_eq!(tenant_post(&fx.d, "/v1/chat/completions", Some(("rich", &rotated))).await.0, 200);
+    tenant_cli(&fx.env, &["enable", "off"]);
+    assert_eq!(tenant_post(&fx.d, "/v1/chat/completions", Some(("off", &off))).await.0, 200);
+    fx.d.stop();
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn tenancy_required_refuses_untenanted_inference() {
+    let _gate = gate().await;
+    let mut fx = fixture("tenancy-required", true, json!({"tenancy": {"required": true}})).await;
+    for path in ["/v1/chat/completions", "/v1/messages"] {
+        let (status, _, body) = tenant_post(&fx.d, path, None).await;
+        assert_eq!((status, refusal_type(&body).as_str()), (401, "tenant_required"), "{path}: {body}");
+    }
+    assert_eq!(fx.manifest.count() + fx.local.count(), 0);
+    let key = tenant_cli(&fx.env, &["add", "acme", "--limit-usd", "10"])["key"].as_str().unwrap().to_string();
+    let (status, badge, body) = tenant_post(&fx.d, "/v1/chat/completions", Some(("acme", &key))).await;
+    assert_eq!(status, 200, "{body}");
+    assert_eq!(badge.as_deref(), Some("ok"));
+    fx.d.stop();
+}

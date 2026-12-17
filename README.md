@@ -487,6 +487,35 @@ For shared machines with multiple users, see [`deploy/brainrouter_ecosystem.md`]
 - **Automated scripts**: `deploy/deploy.sh --multi-user` for the admin, `deploy/user-setup.sh` for each user.
 - **Uninstall**: `deploy/uninstall.sh` and `deploy/uninstall_brainrouter_ecosystem.md`.
 
+### Hosted tenants (one brainrouter, many paying users)
+
+A request that carries `X-Brainrouter-Tenant: <id>` must also carry that tenant's key as
+`Authorization: Bearer brt_<64 hex>`. It then walks only the tenant's cloud chain (never a
+local engine, whatever model it names), dials with the tenant's own provider keys where it
+has them, and accrues the tenant's rolling USD spend. Refusals happen before any upstream
+call, with `{"error":{"type":...}}`: 401 `tenant_unauthorized` (unknown tenant or wrong
+key), 403 `tenant_disabled`, 402 `tenant_budget_exhausted`, 503 `tenant_registry_unavailable`.
+Served responses carry `x-brainrouter-tenant-budget: ok|warn`. Requests without the header
+behave exactly as before unless `tenancy: {required: true}` is set, which refuses them with
+401 `tenant_required`.
+
+```bash
+brainrouter tenant add acme --limit-usd 50 [--warn-usd 40] [--window-days 30] \
+    [--chain cloud/<provider>/<model> ...] [--provider-key <provider>=env:NAME|file:/abs/path|<credential-id> ...]
+brainrouter tenant rotate acme        # {"tenant":"acme","key":"brt_..."}; the old key dies at once
+brainrouter tenant disable acme       # / enable
+brainrouter tenant spend [acme]       # {"tenants":[{"tenant","disabled","window_days","spent_usd","warn_usd","limit_usd","state"}]}
+```
+
+The CLI edits `$XDG_STATE_HOME/brainrouter/tenants.json` (0600, key hashes only) directly;
+changes apply on the next request. The service keeps per-tenant UTC-day spend in
+`tenant_spend.json`. Spend is the provider model's `price` x tokens, so a provider without a
+price meters $0; spend on a tenant's own key is not counted against the provider's
+`monthly_budget_usd`, and a tenant's refused key opens only that tenant's breaker. The hard
+stop is checked when a request arrives, so requests already in flight can overshoot it.
+Expose only `/v1/chat/completions` and `/v1/messages` to tenants; the dashboard, `/api/*`
+and `/review` are not tenant-scoped.
+
 
 ---
 

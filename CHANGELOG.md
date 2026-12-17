@@ -4,6 +4,15 @@ All notable changes to brainrouter are documented here. Phase tags and per-leg
 revert contract per `docs/design/v2-streamlining.md` ("Rollout, migration, and
 rollback").
 
+## Per-tenant routing and budgets
+
+Hosted multi-tenant mode: `X-Brainrouter-Tenant` + the tenant's bearer key route a request
+on that tenant's cloud chain only (default: the server's cloud chain; never a local engine),
+with its own provider keys and breaker, and meter its rolling USD spend; unknown/bad keys,
+disabled tenants and tenants at their hard stop are refused before any upstream call. New
+`brainrouter tenant add|rotate|disable|enable|spend` CLI and opt-in `tenancy.required`.
+Requests without the header are unchanged. See README "Hosted tenants".
+
 ## Served-provider provenance on every streamed response
 
 `/v1/chat/completions` already named the serving backend in `x-brainrouter-provider`,

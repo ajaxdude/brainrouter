@@ -1,0 +1,494 @@
+//! Per-tenant routing and budgets for a hosted multi-tenant deploy.
+//!
+//! A request carrying `X-Brainrouter-Tenant: <id>` must also carry that
+//! tenant's key as `Authorization: Bearer brt_<hex>`. It then routes only on
+//! the tenant's cloud chain (never a local engine), dials with the tenant's
+//! own provider keys where it has them, and accrues the tenant's rolling USD
+//! spend; a tenant at its hard stop is refused before any upstream call.
+//! Requests without the header keep the single-tenant behavior unless
+//! `tenancy.required` is set.
+//!
+//! State (0600, `$XDG_STATE_HOME/brainrouter/`): `tenants.json` (registry,
+//! written by the `brainrouter tenant` CLI under a lock, re-read per request)
+//! and `tenant_spend.json` (UTC-day USD buckets, written by the service only).
+
+use anyhow::{bail, Context, Result};
+use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
+use std::collections::BTreeMap;
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex};
+
+pub const REGISTRY_FILE: &str = "tenants.json";
+pub const SPEND_FILE: &str = "tenant_spend.json";
+pub const TENANT_HEADER: &str = "x-brainrouter-tenant";
+pub const BUDGET_HEADER: &str = "x-brainrouter-tenant-budget";
+const KEY_PREFIX: &str = "brt_";
+const DEFAULT_WINDOW_DAYS: u32 = 30;
+/// Day buckets older than this are pruned (the longest allowed window).
+const MAX_WINDOW_DAYS: u32 = 366;
+
+pub fn registry_path() -> PathBuf {
+    crate::paths::brainrouter_state().join(REGISTRY_FILE)
+}
+
+pub fn spend_path() -> PathBuf {
+    crate::paths::brainrouter_state().join(SPEND_FILE)
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct Budget {
+    pub window_days: u32,
+    pub warn_usd: f64,
+    pub limit_usd: f64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct Tenant {
+    pub key_sha256: String,
+    #[serde(default)]
+    pub disabled: bool,
+    /// Ordered `cloud/<provider>/<model>` selectors; `None` = the server's
+    /// configured cloud chain.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub chain: Option<Vec<String>>,
+    /// provider id -> credential reference (`env:NAME`, `file:PATH`, or a
+    /// credential-store id). Never a raw key.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub provider_keys: BTreeMap<String, String>,
+    pub budget: Budget,
+}
+
+#[derive(Debug, Default, Serialize, Deserialize)]
+pub struct Registry {
+    #[serde(default)]
+    pub tenants: BTreeMap<String, Tenant>,
+}
+
+pub fn valid_id(id: &str) -> bool {
+    let bytes = id.as_bytes();
+    !bytes.is_empty()
+        && bytes.len() <= 64
+        && (bytes[0].is_ascii_lowercase() || bytes[0].is_ascii_digit())
+        && bytes.iter().all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || *b == b'_' || *b == b'-')
+}
+
+fn sha256_hex(text: &str) -> String {
+    Sha256::digest(text.as_bytes()).iter().map(|b| format!("{b:02x}")).collect()
+}
+
+fn new_key() -> String {
+    // Two v4 UUIDs: 244 random bits from the OS CSPRNG.
+    format!("{KEY_PREFIX}{}{}", uuid::Uuid::new_v4().simple(), uuid::Uuid::new_v4().simple())
+}
+
+fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
+    a.len() == b.len() && a.iter().zip(b).fold(0u8, |acc, (x, y)| acc | (x ^ y)) == 0
+}
+
+/// A missing registry is an empty one.
+pub fn load_registry(path: &Path) -> Result<Registry> {
+    match std::fs::read(path) {
+        Ok(bytes) => serde_json::from_slice(&bytes).with_context(|| format!("parsing {}", path.display())),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(Registry::default()),
+        Err(error) => Err(error).with_context(|| format!("reading {}", path.display())),
+    }
+}
+
+/// Read-modify-write of the registry under an exclusive lock, so concurrent
+/// CLI calls never lose an update.
+fn update_registry<T>(path: &Path, change: impl FnOnce(&mut Registry) -> Result<T>) -> Result<T> {
+    use std::os::unix::fs::OpenOptionsExt;
+    use std::os::unix::io::AsRawFd;
+    let parent = path.parent().context("registry path has no parent")?;
+    std::fs::create_dir_all(parent)?;
+    let lock_path = path.with_extension("lock");
+    let lock = std::fs::OpenOptions::new().create(true).truncate(false).write(true).mode(0o600).open(&lock_path)
+        .with_context(|| format!("opening {}", lock_path.display()))?;
+    if unsafe { libc::flock(lock.as_raw_fd(), libc::LOCK_EX) } != 0 {
+        return Err(std::io::Error::last_os_error()).context("locking the tenant registry");
+    }
+    let mut registry = load_registry(path)?;
+    let out = change(&mut registry)?;
+    crate::plugins::store::atomic_write_0600(path, &serde_json::to_vec_pretty(&registry)?)
+        .with_context(|| format!("writing {}", path.display()))?;
+    Ok(out)
+}
+
+pub struct NewTenant {
+    pub chain: Option<Vec<String>>,
+    pub provider_keys: BTreeMap<String, String>,
+    pub limit_usd: f64,
+    pub warn_usd: Option<f64>,
+    pub window_days: Option<u32>,
+}
+
+/// Register a tenant; returns its key (shown once).
+pub fn add(path: &Path, id: &str, spec: NewTenant) -> Result<String> {
+    if !valid_id(id) {
+        bail!("invalid tenant id {id:?}: use [a-z0-9][a-z0-9_-]{{0,63}}");
+    }
+    if !(spec.limit_usd.is_finite() && spec.limit_usd >= 0.0) {
+        bail!("--limit-usd must be a finite amount >= 0");
+    }
+    let warn_usd = spec.warn_usd.unwrap_or(spec.limit_usd * 0.8);
+    if !(warn_usd.is_finite() && (0.0..=spec.limit_usd).contains(&warn_usd)) {
+        bail!("--warn-usd must be between 0 and --limit-usd");
+    }
+    let window_days = spec.window_days.unwrap_or(DEFAULT_WINDOW_DAYS);
+    if !(1..=MAX_WINDOW_DAYS).contains(&window_days) {
+        bail!("--window-days must be between 1 and {MAX_WINDOW_DAYS}");
+    }
+    if let Some(chain) = &spec.chain {
+        if chain.is_empty() {
+            bail!("--chain needs at least one cloud selector");
+        }
+        for sel in chain {
+            if !sel.starts_with("cloud/") || sel.split('/').count() < 3 {
+                bail!("--chain members must be cloud/<provider>/<model> selectors, got {sel:?}");
+            }
+        }
+    }
+    for (provider, reference) in &spec.provider_keys {
+        if provider.is_empty() || reference.trim().is_empty() {
+            bail!("--provider-key must be <provider-id>=<credential reference>");
+        }
+        if let Some(file) = reference.strip_prefix("file:") {
+            if !Path::new(file).is_absolute() {
+                bail!("--provider-key file: references must be absolute paths");
+            }
+        }
+    }
+    let key = new_key();
+    let tenant = Tenant {
+        key_sha256: sha256_hex(&key),
+        disabled: false,
+        chain: spec.chain,
+        provider_keys: spec.provider_keys,
+        budget: Budget { window_days, warn_usd, limit_usd: spec.limit_usd },
+    };
+    update_registry(path, |registry| {
+        if registry.tenants.contains_key(id) {
+            bail!("tenant {id:?} already exists");
+        }
+        registry.tenants.insert(id.to_string(), tenant);
+        Ok(())
+    })?;
+    Ok(key)
+}
+
+/// Replace a tenant's key; the old one stops working on the next request.
+pub fn rotate(path: &Path, id: &str) -> Result<String> {
+    let key = new_key();
+    update_registry(path, |registry| {
+        let tenant = registry.tenants.get_mut(id).with_context(|| format!("unknown tenant {id:?}"))?;
+        tenant.key_sha256 = sha256_hex(&key);
+        Ok(())
+    })?;
+    Ok(key)
+}
+
+pub fn set_disabled(path: &Path, id: &str, disabled: bool) -> Result<()> {
+    update_registry(path, |registry| {
+        registry.tenants.get_mut(id).with_context(|| format!("unknown tenant {id:?}"))?.disabled = disabled;
+        Ok(())
+    })
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Refusal {
+    /// Unknown tenant or wrong key (one answer: no tenant enumeration).
+    Unauthorized,
+    Disabled,
+    BudgetExhausted,
+    /// No tenant header while `tenancy.required` is on.
+    Required,
+    /// The registry cannot be read: tenant traffic fails closed.
+    Unavailable,
+}
+
+impl Refusal {
+    pub fn status(self) -> u16 {
+        match self {
+            Refusal::Unauthorized | Refusal::Required => 401,
+            Refusal::Disabled => 403,
+            Refusal::BudgetExhausted => 402,
+            Refusal::Unavailable => 503,
+        }
+    }
+
+    pub fn kind(self) -> &'static str {
+        match self {
+            Refusal::Unauthorized => "tenant_unauthorized",
+            Refusal::Disabled => "tenant_disabled",
+            Refusal::BudgetExhausted => "tenant_budget_exhausted",
+            Refusal::Required => "tenant_required",
+            Refusal::Unavailable => "tenant_registry_unavailable",
+        }
+    }
+
+    pub fn message(self) -> &'static str {
+        match self {
+            Refusal::Unauthorized => "unknown tenant or invalid tenant key",
+            Refusal::Disabled => "this tenant is disabled",
+            Refusal::BudgetExhausted => "this tenant has reached its spend limit for the current window",
+            Refusal::Required => "this server requires the X-Brainrouter-Tenant header and the tenant key",
+            Refusal::Unavailable => "the tenant registry is unavailable; try again later",
+        }
+    }
+}
+
+/// The tenant a request authenticates as.
+pub fn authenticate<'r>(registry: &'r Registry, id: &str, authorization: Option<&str>) -> Result<&'r Tenant, Refusal> {
+    let presented = authorization
+        .and_then(|value| value.strip_prefix("Bearer ").or_else(|| value.strip_prefix("bearer ")))
+        .map(str::trim)
+        .unwrap_or("");
+    let tenant = registry.tenants.get(id).ok_or(Refusal::Unauthorized)?;
+    if !constant_time_eq(sha256_hex(presented).as_bytes(), tenant.key_sha256.as_bytes()) {
+        return Err(Refusal::Unauthorized);
+    }
+    if tenant.disabled {
+        return Err(Refusal::Disabled);
+    }
+    Ok(tenant)
+}
+
+// ── Spend ledger ────────────────────────────────────────────────────────────
+
+#[derive(Debug, Default, Serialize, Deserialize)]
+struct SpendLedger {
+    /// tenant -> UTC day (`YYYY-MM-DD`) -> USD.
+    #[serde(default)]
+    tenants: BTreeMap<String, BTreeMap<String, f64>>,
+}
+
+pub struct TenantSpend {
+    path: Option<PathBuf>,
+    ledger: Mutex<SpendLedger>,
+}
+
+fn day(offset_days: i64) -> String {
+    (chrono::Utc::now() - chrono::Duration::days(offset_days)).format("%Y-%m-%d").to_string()
+}
+
+impl TenantSpend {
+    pub fn load(path: PathBuf) -> Result<Self> {
+        let ledger = match std::fs::read(&path) {
+            Ok(bytes) => serde_json::from_slice(&bytes).with_context(|| format!("parsing {}", path.display()))?,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => SpendLedger::default(),
+            Err(error) => return Err(error).with_context(|| format!("reading {}", path.display())),
+        };
+        Ok(Self { path: Some(path), ledger: Mutex::new(ledger) })
+    }
+
+    pub fn in_memory() -> Self {
+        Self { path: None, ledger: Mutex::new(SpendLedger::default()) }
+    }
+
+    /// Spend over the last `window_days` UTC days, today included.
+    pub fn spent(&self, tenant: &str, window_days: u32) -> f64 {
+        let ledger = self.ledger.lock().unwrap_or_else(|e| e.into_inner());
+        let since = day(i64::from(window_days.max(1)) - 1);
+        ledger.tenants.get(tenant).map_or(0.0, |days| days.range(since..).map(|(_, usd)| usd).sum())
+    }
+
+    pub fn record(&self, tenant: &str, usd: f64) -> Result<()> {
+        if !(usd.is_finite() && usd > 0.0) {
+            return Ok(());
+        }
+        let bytes = {
+            let mut ledger = self.ledger.lock().unwrap_or_else(|e| e.into_inner());
+            let days = ledger.tenants.entry(tenant.to_string()).or_default();
+            *days.entry(day(0)).or_insert(0.0) += usd;
+            let oldest = day(i64::from(MAX_WINDOW_DAYS));
+            days.retain(|d, _| *d >= oldest);
+            serde_json::to_vec_pretty(&*ledger)?
+        };
+        if let Some(path) = &self.path {
+            crate::plugins::store::atomic_write_0600(path, &bytes)
+                .with_context(|| format!("writing {}", path.display()))?;
+        }
+        Ok(())
+    }
+}
+
+/// `ok` / `warn` / `stopped` for a tenant at `spent`.
+pub fn budget_state(budget: &Budget, spent: f64) -> &'static str {
+    if spent >= budget.limit_usd {
+        "stopped"
+    } else if spent >= budget.warn_usd {
+        "warn"
+    } else {
+        "ok"
+    }
+}
+
+/// `brainrouter tenant spend [id]` payload.
+pub fn spend_report(registry: &Registry, spend: &TenantSpend, only: Option<&str>) -> Result<serde_json::Value> {
+    if let Some(id) = only {
+        if !registry.tenants.contains_key(id) {
+            bail!("unknown tenant {id:?}");
+        }
+    }
+    let rows: Vec<serde_json::Value> = registry
+        .tenants
+        .iter()
+        .filter(|(id, _)| only.is_none_or(|want| want == id.as_str()))
+        .map(|(id, tenant)| {
+            let spent = spend.spent(id, tenant.budget.window_days);
+            serde_json::json!({
+                "tenant": id,
+                "disabled": tenant.disabled,
+                "window_days": tenant.budget.window_days,
+                "spent_usd": spent,
+                "warn_usd": tenant.budget.warn_usd,
+                "limit_usd": tenant.budget.limit_usd,
+                "state": budget_state(&tenant.budget, spent),
+            })
+        })
+        .collect();
+    Ok(serde_json::json!({ "tenants": rows }))
+}
+
+// ── Request scope ───────────────────────────────────────────────────────────
+
+/// The authenticated tenant of the request in flight.
+pub struct Scope {
+    pub id: String,
+    pub chain: Option<Vec<String>>,
+    pub provider_keys: BTreeMap<String, String>,
+    pub spend: Arc<TenantSpend>,
+}
+
+tokio::task_local! {
+    static TENANT: Arc<Scope>;
+}
+
+pub fn current() -> Option<Arc<Scope>> {
+    TENANT.try_with(Arc::clone).ok()
+}
+
+pub async fn scope<F: std::future::Future>(tenant: Option<Arc<Scope>>, f: F) -> F::Output {
+    match tenant {
+        Some(tenant) => TENANT.scope(tenant, f).await,
+        None => f.await,
+    }
+}
+
+/// `f` with the current tenant, for work moved onto a spawned task.
+pub fn carry<F: std::future::Future>(f: F) -> impl std::future::Future<Output = F::Output> {
+    let tenant = current();
+    scope(tenant, f)
+}
+
+/// The credential reference the current tenant dials `provider` with.
+pub fn provider_key(provider: &str) -> Option<String> {
+    current().and_then(|tenant| tenant.provider_keys.get(provider).cloned())
+}
+
+/// The breaker key for `provider`: a tenant dialing on its own key gets its
+/// own breaker, so its spent or refused key never cools the shared one.
+pub fn health_key(provider: &str) -> String {
+    match current() {
+        Some(tenant) if tenant.provider_keys.contains_key(provider) => format!("{provider}@tenant:{}", tenant.id),
+        _ => provider.to_string(),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn spec(limit: f64) -> NewTenant {
+        NewTenant { chain: None, provider_keys: BTreeMap::new(), limit_usd: limit, warn_usd: None, window_days: None }
+    }
+
+    #[test]
+    fn add_rotate_disable_round_trip() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join(REGISTRY_FILE);
+        let key = add(&path, "acme", spec(10.0)).unwrap();
+        assert!(key.starts_with("brt_") && key.len() == 4 + 64);
+        assert!(add(&path, "acme", spec(10.0)).is_err(), "ids are unique");
+        let registry = load_registry(&path).unwrap();
+        assert!(!std::fs::read_to_string(&path).unwrap().contains(&key), "only the hash is stored");
+        assert_eq!(registry.tenants["acme"].budget, Budget { window_days: 30, warn_usd: 8.0, limit_usd: 10.0 });
+        let bearer = format!("Bearer {key}");
+        assert!(authenticate(&registry, "acme", Some(&bearer)).is_ok());
+        assert_eq!(authenticate(&registry, "acme", Some("Bearer brt_wrong")), Err(Refusal::Unauthorized));
+        assert_eq!(authenticate(&registry, "acme", None), Err(Refusal::Unauthorized));
+        assert_eq!(authenticate(&registry, "nobody", Some(&bearer)), Err(Refusal::Unauthorized));
+
+        let rotated = rotate(&path, "acme").unwrap();
+        let registry = load_registry(&path).unwrap();
+        assert_eq!(authenticate(&registry, "acme", Some(&bearer)), Err(Refusal::Unauthorized), "old key dead");
+        assert!(authenticate(&registry, "acme", Some(&format!("Bearer {rotated}"))).is_ok());
+
+        set_disabled(&path, "acme", true).unwrap();
+        let registry = load_registry(&path).unwrap();
+        assert_eq!(authenticate(&registry, "acme", Some(&format!("Bearer {rotated}"))), Err(Refusal::Disabled));
+        assert!(rotate(&path, "ghost").is_err());
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            assert_eq!(std::fs::metadata(&path).unwrap().permissions().mode() & 0o777, 0o600);
+        }
+    }
+
+    #[test]
+    fn add_validates_its_inputs() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join(REGISTRY_FILE);
+        assert!(add(&path, "Bad Id", spec(1.0)).is_err());
+        assert!(add(&path, "a", spec(f64::NAN)).is_err());
+        assert!(add(&path, "a", NewTenant { warn_usd: Some(2.0), ..spec(1.0) }).is_err());
+        assert!(add(&path, "a", NewTenant { chain: Some(vec!["local".into()]), ..spec(1.0) }).is_err());
+        assert!(add(&path, "a", NewTenant { chain: Some(vec![]), ..spec(1.0) }).is_err());
+        let relative = BTreeMap::from([("deep".to_string(), "file:key.txt".to_string())]);
+        assert!(add(&path, "a", NewTenant { provider_keys: relative, ..spec(1.0) }).is_err());
+        assert!(!path.exists(), "nothing was written");
+    }
+
+    #[test]
+    fn spend_is_a_rolling_window_per_tenant() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join(SPEND_FILE);
+        let spend = TenantSpend::load(path.clone()).unwrap();
+        spend.record("a", 1.5).unwrap();
+        spend.record("a", 0.5).unwrap();
+        spend.record("b", 9.0).unwrap();
+        spend.record("a", -3.0).unwrap();
+        // An old bucket outside a 7-day window but inside 30 days.
+        spend.ledger.lock().unwrap().tenants.get_mut("a").unwrap().insert(day(10), 4.0);
+        assert_eq!(spend.spent("a", 7), 2.0);
+        assert_eq!(spend.spent("a", 30), 6.0);
+        assert_eq!(spend.spent("b", 1), 9.0);
+        assert_eq!(spend.spent("c", 30), 0.0);
+        let reloaded = TenantSpend::load(path).unwrap();
+        assert_eq!(reloaded.spent("a", 7), 2.0, "persisted");
+        let budget = Budget { window_days: 7, warn_usd: 1.0, limit_usd: 2.0 };
+        assert_eq!(budget_state(&budget, 0.5), "ok");
+        assert_eq!(budget_state(&budget, 1.0), "warn");
+        assert_eq!(budget_state(&budget, 2.0), "stopped");
+    }
+
+    #[tokio::test]
+    async fn byo_keys_get_their_own_breaker_and_credential() {
+        let tenant = Arc::new(Scope {
+            id: "acme".into(),
+            chain: None,
+            provider_keys: BTreeMap::from([("deep".to_string(), "env:ACME_DEEP".to_string())]),
+            spend: Arc::new(TenantSpend::in_memory()),
+        });
+        assert_eq!(health_key("deep"), "deep");
+        scope(Some(tenant), async {
+            assert_eq!(health_key("deep"), "deep@tenant:acme");
+            assert_eq!(health_key("syn"), "syn", "shared key, shared breaker");
+            assert_eq!(provider_key("deep").as_deref(), Some("env:ACME_DEEP"));
+            let spawned = tokio::spawn(carry(async { provider_key("deep") })).await.unwrap();
+            assert_eq!(spawned.as_deref(), Some("env:ACME_DEEP"), "carried onto a spawned task");
+        })
+        .await;
+    }
+}

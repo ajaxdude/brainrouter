@@ -52,6 +52,17 @@ pub struct BrainrouterConfig {
     /// `cloud.local_fallback: true` says so.
     #[serde(default)]
     pub cloud: CloudChatConfig,
+    /// Hosted multi-tenant mode (`crate::tenants`).
+    #[serde(default)]
+    pub tenancy: TenancyConfig,
+}
+
+/// `tenancy:` section. Tenant requests are always authenticated; `required`
+/// additionally refuses `/v1` inference that names no tenant.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields, default)]
+pub struct TenancyConfig {
+    pub required: bool,
 }
 
 /// `cloud:` section — failover for proxy chat that names a cloud selector

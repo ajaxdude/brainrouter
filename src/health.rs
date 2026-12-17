@@ -41,6 +41,7 @@ impl HealthTracker {
     }
 
     pub fn is_healthy(&self, provider_id: &str) -> bool {
+        let provider_id = &crate::tenants::health_key(provider_id);
         let mut states = self.states.lock().unwrap();
         let state = states.entry(provider_id.to_string()).or_insert(HealthState::Healthy);
 
@@ -73,6 +74,7 @@ impl HealthTracker {
             tracing::info!(provider = provider_id, "operator drill: not tripping the shared breaker");
             return;
         }
+        let provider_id = &crate::tenants::health_key(provider_id);
         let mut states = self.states.lock().unwrap();
         let until = Instant::now() + cooldown;
         let state = states.entry(provider_id.to_string()).or_insert(HealthState::Healthy);
@@ -89,6 +91,7 @@ impl HealthTracker {
             tracing::info!(provider = provider_id, "operator drill: not counting a shared breaker failure");
             return;
         }
+        let provider_id = &crate::tenants::health_key(provider_id);
         let mut states = self.states.lock().unwrap();
         let state = states.entry(provider_id.to_string()).or_insert(HealthState::Healthy);
 
@@ -113,6 +116,7 @@ impl HealthTracker {
     /// `healthy` / `degraded` / `open`. A broken key whose cooldown elapsed
     /// reads healthy (the same transition `is_healthy` performs).
     pub fn state(&self, provider_id: &str) -> &'static str {
+        let provider_id = &crate::tenants::health_key(provider_id);
         let mut states = self.states.lock().unwrap();
         let state = states
             .entry(provider_id.to_string())
@@ -140,6 +144,7 @@ impl HealthTracker {
     }
 
     pub fn report_success(&self, provider_id: &str) {
+        let provider_id = &crate::tenants::health_key(provider_id);
         let mut states = self.states.lock().unwrap();
         if let Some(state) = states.get_mut(provider_id) {
             // An older in-flight stream finishing does not lift a newer
