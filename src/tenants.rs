@@ -209,8 +209,8 @@ pub enum Refusal {
     LanUnsupported,
     /// The tenant has no chain and `tenancy.default_chain` is unset.
     ChainUnconfigured,
-    /// A non-text content part (image, audio): its input cost cannot be
-    /// bounded before dispatch.
+    /// Non-text input (an image or audio part, a message `audio` reference)
+    /// or more than one choice: its cost cannot be bounded before dispatch.
     UnsupportedContent,
 }
 
@@ -248,7 +248,7 @@ impl Refusal {
             Refusal::Unavailable => "the tenant registry is unavailable; try again later",
             Refusal::LanUnsupported => "tenant inference is not served on the LAN listener",
             Refusal::ChainUnconfigured => "this tenant has no provider chain and the server sets no tenancy.default_chain",
-            Refusal::UnsupportedContent => "tenant requests accept text content only",
+            Refusal::UnsupportedContent => "tenant requests accept text messages and a single choice (n = 1) only",
         }
     }
 }
@@ -495,20 +495,43 @@ fn durable_write_0600(path: &Path, bytes: &[u8]) -> Result<bool> {
 // shortcut: one server-wide cap; make it `tenancy.max_output_tokens` if tenants need more.
 pub const DEFAULT_MAX_OUTPUT_TOKENS: u32 = 16_384;
 
-/// Every message is text (a string, or `text` parts only).
-pub fn text_only(messages: &[crate::types::ChatMessage]) -> bool {
-    messages.iter().all(|message| match &message.content {
-        None | Some(serde_json::Value::String(_)) | Some(serde_json::Value::Null) => true,
-        Some(serde_json::Value::Array(parts)) => parts.iter().all(|part| part.get("type").and_then(|t| t.as_str()) == Some("text")),
-        Some(_) => false,
-    })
-}
+/// Request fields a tenant may send beyond the typed ones. Anything else
+/// (gateway routing such as `models`/`provider`, `n`, `stream_options`, ...)
+/// is dropped, so what is dialed is what was reserved for.
+const TENANT_FIELDS: &[&str] = &[
+    "tools", "tool_choice", "parallel_tool_calls", "response_format", "seed",
+    "presence_penalty", "frequency_penalty", "reasoning_effort", "user",
+];
+/// Message fields beyond the typed ones: assistant echoes only.
+const TENANT_MESSAGE_FIELDS: &[&str] = &["reasoning_content", "reasoning", "refusal"];
 
-/// The output tokens a request may bill: its `max_tokens` or
-/// `max_completion_tokens`, whichever is larger.
-pub fn max_output_tokens(request: &crate::types::ChatCompletionRequest) -> u64 {
-    let completion = request.extra.get("max_completion_tokens").and_then(|v| v.as_u64()).unwrap_or(0);
-    u64::from(request.max_tokens.unwrap_or(0)).max(completion)
+/// The request a tenant's walk dials: text-only messages, one choice, one
+/// output cap (`max_tokens`, defaulted) that the reservation and the wire share.
+pub fn tenant_request(mut request: crate::types::ChatCompletionRequest) -> Result<crate::types::ChatCompletionRequest, Refusal> {
+    let text = |message: &crate::types::ChatMessage| {
+        message.extra.keys().all(|key| TENANT_MESSAGE_FIELDS.contains(&key.as_str()))
+            && match &message.content {
+                None | Some(serde_json::Value::String(_)) | Some(serde_json::Value::Null) => true,
+                Some(serde_json::Value::Array(parts)) => {
+                    parts.iter().all(|part| part.get("type").and_then(|t| t.as_str()) == Some("text"))
+                }
+                Some(_) => false,
+            }
+    };
+    if !request.messages.iter().all(text) {
+        return Err(Refusal::UnsupportedContent);
+    }
+    let extra = request.extra.as_object().cloned().unwrap_or_default();
+    if extra.get("n").is_some_and(|n| n.as_u64() != Some(1)) {
+        return Err(Refusal::UnsupportedContent);
+    }
+    let completion = extra.get("max_completion_tokens").and_then(|v| v.as_u64()).and_then(|v| u32::try_from(v).ok());
+    let cap = request.max_tokens.max(completion).filter(|cap| *cap > 0).unwrap_or(DEFAULT_MAX_OUTPUT_TOKENS);
+    request.max_tokens = Some(cap);
+    request.extra = serde_json::Value::Object(
+        extra.into_iter().filter(|(key, _)| TENANT_FIELDS.contains(&key.as_str())).collect(),
+    );
+    Ok(request)
 }
 
 /// `ok` / `warn` / `stopped` for a tenant at `spent`.
@@ -666,20 +689,25 @@ mod tests {
     }
 
     #[test]
-    fn tenant_content_and_output_bounds() {
+    fn a_tenant_request_is_text_one_choice_and_one_cap() {
         let request = |body: serde_json::Value| -> crate::types::ChatCompletionRequest { serde_json::from_value(body).unwrap() };
-        let text = request(serde_json::json!({"model": "m", "messages": [
+        let ok = tenant_request(request(serde_json::json!({"model": "m", "messages": [
             {"role": "user", "content": "hi"},
             {"role": "user", "content": [{"type": "text", "text": "hi"}]},
-            {"role": "assistant", "content": null, "tool_calls": []}
-        ]}));
-        assert!(text_only(&text.messages));
-        let image = request(serde_json::json!({"model": "m", "messages": [
-            {"role": "user", "content": [{"type": "text", "text": "hi"}, {"type": "image_url", "image_url": {"url": "x"}}]}
-        ]}));
-        assert!(!text_only(&image.messages));
-        assert_eq!(max_output_tokens(&text), 0);
-        assert_eq!(max_output_tokens(&request(serde_json::json!({"model": "m", "messages": [], "max_tokens": 10, "max_completion_tokens": 99}))), 99);
+            {"role": "assistant", "content": null, "tool_calls": [], "reasoning_content": "r"}
+        ], "tools": [], "models": ["other/x"], "provider": {"order": ["x"]}, "n": 1,
+           "stream_options": {"continuous_usage_stats": true}, "max_completion_tokens": 99, "max_tokens": 10})))
+        .unwrap();
+        assert_eq!(ok.max_tokens, Some(99));
+        assert_eq!(ok.extra, serde_json::json!({"tools": []}), "routing overrides and unknown options are dropped");
+        assert_eq!(tenant_request(request(serde_json::json!({"model": "m", "messages": []}))).unwrap().max_tokens, Some(DEFAULT_MAX_OUTPUT_TOKENS));
+        for refused in [
+            serde_json::json!({"model": "m", "messages": [{"role": "user", "content": [{"type": "image_url", "image_url": {"url": "x"}}]}]}),
+            serde_json::json!({"model": "m", "messages": [{"role": "assistant", "content": null, "audio": {"id": "a"}}]}),
+            serde_json::json!({"model": "m", "messages": [], "n": 3}),
+        ] {
+            assert_eq!(tenant_request(request(refused.clone())).err(), Some(Refusal::UnsupportedContent), "{refused}");
+        }
     }
 
     #[test]

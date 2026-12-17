@@ -967,15 +967,13 @@ impl Router {
             // A tenant walks only its cloud chain: whatever model it names,
             // no card, slot, or local engine is consulted.
             publish_route_signal(RouteSignal::Other);
-            if !crate::tenants::text_only(&request.messages) {
-                let refusal = crate::tenants::Refusal::UnsupportedContent;
-                let _ = tenant.refused.set(refusal);
-                anyhow::bail!(refusal.message());
-            }
-            let mut request = request;
-            if crate::tenants::max_output_tokens(&request) == 0 {
-                request.max_tokens = Some(crate::tenants::DEFAULT_MAX_OUTPUT_TOKENS);
-            }
+            let request = match crate::tenants::tenant_request(request) {
+                Ok(request) => request,
+                Err(refusal) => {
+                    let _ = tenant.refused.set(refusal);
+                    anyhow::bail!(refusal.message());
+                }
+            };
             let resolution = Resolution {
                 role: header_role,
                 target: Selector::Cloud,
@@ -2448,7 +2446,7 @@ impl Router {
                 let cost = crate::provider_budget::cost_of(
                     price,
                     crate::provider_budget::estimate_tokens(bytes),
-                    crate::tenants::max_output_tokens(&request),
+                    u64::from(request.max_tokens.unwrap_or(crate::tenants::DEFAULT_MAX_OUTPUT_TOKENS)),
                 );
                 match tenant.spend.reserve(&tenant.id, cost, &tenant.budget) {
                     Ok(reservation) => charge = PromptCharge(Some((Arc::clone(tenant), reservation))),
@@ -4811,7 +4809,9 @@ impl BudgetCaptureStream {
         let cost = crate::provider_budget::cost_of(self.plan.price, input, output);
         if let Some((spend, tenant, held)) = &self.plan.tenant {
             let reservation = held.lock().unwrap_or_else(|e| e.into_inner()).take();
-            if let Err(error) = spend.settle(tenant, cost, reservation, !estimated) {
+            // Usage is final only with the terminal frame: an interim count on
+            // a dropped stream keeps the reservation.
+            if let Err(error) = spend.settle(tenant, cost, reservation, !estimated && self.done_seen) {
                 warn!(%tenant, %error, "tenant spend accrual failed");
             }
         }

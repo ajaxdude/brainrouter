@@ -299,6 +299,10 @@ impl MockFleet {
                                     } else if path.contains("/bare") {
                                         // A role frame and [DONE]: nothing generated.
                                         (200, "data: {\"choices\":[{\"delta\":{\"role\":\"assistant\"}}]}\n\ndata: [DONE]\n\n".to_string())
+                                    } else if path.contains("/usagelate") {
+                                        // Output and a usage frame now; [DONE] 300 ms later.
+                                        later = Some("data: [DONE]\n\n".to_string());
+                                        (200, "data: {\"choices\":[{\"delta\":{\"content\":\"ok\"}}]}\n\ndata: {\"choices\":[],\"usage\":{\"prompt_tokens\":1,\"completion_tokens\":1,\"total_tokens\":2}}\n\n".to_string())
                                     } else if path.contains("/empty") {
                                         (200, String::new())
                                     } else if path.contains("/slow") {
@@ -3621,4 +3625,33 @@ async fn a_tenant_reserves_its_output_cap_and_sends_text_only() {
     assert!(result.is_err());
     assert_eq!(scope.refused.get(), Some(&brainrouter::tenants::Refusal::UnsupportedContent));
     assert_eq!(fleet_srv.calls().len(), before, "nothing dialed");
+}
+
+#[tokio::test]
+async fn usage_releases_the_reservation_only_with_the_terminal_frame() {
+    use futures_util::StreamExt;
+    let fleet_srv = MockFleet::start().await;
+    for read_to_end in [false, true] {
+        let scope = tenant("acme", Some(&["cloud/pricedusage/m"]), &[]);
+        KEEP_STREAM.with(|c| c.set(true));
+        let run = tenant_chat(&fleet_srv, Some(scope.clone()), "cloud", false, &[], vec![priced("pricedusage", format!("{}/usagelate/v1", fleet_srv.url))], Arc::new(HealthTracker::new()), Arc::new(brainrouter::provider_budget::ProviderBudget::in_memory())).await;
+        KEEP_STREAM.with(|c| c.set(false));
+        let brainrouter::provider::ProviderResponse::Stream(mut stream) = run.result.unwrap().0;
+        if read_to_end {
+            while stream.next().await.is_some() {}
+        } else {
+            // The client leaves after the usage frame, before [DONE].
+            let mut seen = String::new();
+            while !seen.contains("usage") {
+                seen.push_str(&String::from_utf8_lossy(&stream.next().await.unwrap().unwrap()));
+            }
+        }
+        drop(stream);
+        let spent = scope.spend.spent("acme", 1);
+        if read_to_end {
+            assert_eq!(spent, 2.0, "final usage ($1/token x 2) replaces the reservation");
+        } else {
+            assert!(spent >= f64::from(brainrouter::tenants::DEFAULT_MAX_OUTPUT_TOKENS), "interim usage keeps it: {spent}");
+        }
+    }
 }

@@ -526,8 +526,12 @@ the estimated prompt plus the request's maximum output (`max_tokens` /
 `max_completion_tokens`; a tenant request naming neither gets `max_tokens: 16384`) is synced to
 the ledger under one lock (no dial if either fails). It is refunded only on a 4xx refusal
 (not 408); for a served exchange, upstream-reported usage replaces it in one write, and without
-reported usage the bill is never below it. Tenant messages must be text (strings or `text`
-parts): other content parts get 400 `tenant_unsupported_content`. A tenant whose walk
+reported usage (or with usage but no terminal `[DONE]`) the bill is never below it. Tenant
+requests are normalized before routing: messages must be text (strings or `text` parts, no
+`audio`) and `n` at most 1, else 400 `tenant_unsupported_content`; `max_tokens` becomes the
+single output cap; top-level fields outside `tools`, `tool_choice`, `parallel_tool_calls`,
+`response_format`, `seed`, `presence_penalty`, `frequency_penalty`, `reasoning_effort` and
+`user` are dropped (gateway routing such as `models` never reaches a hop). A tenant whose walk
 reaches its hard stop (or whose prompt estimate exceeds what is left) gets 402
 `tenant_budget_exhausted`: tenant responses hold their headers until the walk resolves.
 OpenAI-format hops are asked for `stream_options.include_usage`, so tenants get a final
