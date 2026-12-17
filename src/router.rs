@@ -2577,8 +2577,9 @@ impl Router {
                                 Some(format!("provider sent an error frame before output: {message}"));
                         }
                         ManifestPeek::Failed(error) => {
+                            let empty_finish = error.downcast_ref::<EmptyFinish>();
                             // Finished empty with its final usage: bill exactly that.
-                            if let Some(EmptyFinish { usage: Some((input, output)) }) = error.downcast_ref::<EmptyFinish>() {
+                            if let Some(EmptyFinish { usage: Some((input, output)) }) = empty_finish {
                                 if let Some((tenant, reservation)) = charge.0.take() {
                                     let cost = crate::provider_budget::cost_of(price, *input, *output);
                                     if let Err(error) = tenant.spend.settle(&tenant.id, cost, Some(reservation), true) {
@@ -2587,7 +2588,10 @@ impl Router {
                                 }
                             }
                             warn!(provider = %record.id, error = %error, "Provider stream failed before output, falling back");
-                            self.health.report_failure(&record.id);
+                            // A tenant's completed empty answer is not an outage of the shared provider.
+                            if !(tenant.is_some() && empty_finish.is_some()) {
+                                self.health.report_failure(&record.id);
+                            }
                             primary_error = Some(error.to_string());
                             primary_transient = true;
                         }
@@ -4273,6 +4277,10 @@ async fn peek_cloud_stream(
                 }
             }
         }
+    }
+    if metadata.done && !metadata.output {
+        let usage = final_usage(&format!("{}\n\n", String::from_utf8_lossy(&buffered)));
+        return ManifestPeek::Failed(anyhow::Error::new(EmptyFinish { usage }));
     }
     if !metadata.output {
         return ManifestPeek::Failed(anyhow!(if chunks.is_empty() {

@@ -303,6 +303,9 @@ impl MockFleet {
                                         // Output and a usage frame now; [DONE] 300 ms later.
                                         later = Some("data: [DONE]\n\n".to_string());
                                         (200, "data: {\"choices\":[{\"delta\":{\"content\":\"ok\"}}]}\n\ndata: {\"choices\":[],\"usage\":{\"prompt_tokens\":1,\"completion_tokens\":1,\"total_tokens\":2}}\n\n".to_string())
+                                    } else if path.contains("/finisheof") {
+                                        // The same, with `[DONE]` as an unterminated last event.
+                                        (200, "data: {\"choices\":[{\"delta\":{},\"finish_reason\":\"stop\"}]}\n\ndata: {\"choices\":[],\"usage\":{\"prompt_tokens\":3,\"completion_tokens\":0,\"total_tokens\":3}}\n\ndata: [DONE]".to_string())
                                     } else if path.contains("/finishonly") {
                                         // No output at all, but exact final usage.
                                         (200, "data: {\"choices\":[{\"delta\":{},\"finish_reason\":\"stop\"}]}\n\ndata: {\"choices\":[],\"usage\":{\"prompt_tokens\":3,\"completion_tokens\":0,\"total_tokens\":3}}\n\ndata: [DONE]\n\n".to_string())
@@ -3674,10 +3677,14 @@ async fn usage_releases_the_reservation_only_with_the_terminal_frame() {
 #[tokio::test]
 async fn an_empty_finish_bills_its_reported_usage_not_the_reservation() {
     let fleet_srv = MockFleet::start().await;
-    let scope = tenant("acme", Some(&["cloud/pricedfinish/m"]), &[]);
-    let run = tenant_chat(&fleet_srv, Some(scope.clone()), "cloud", false, &[], vec![priced("pricedfinish", format!("{}/finishonly/v1", fleet_srv.url))], Arc::new(HealthTracker::new()), Arc::new(brainrouter::provider_budget::ProviderBudget::in_memory())).await;
-    assert!(run.result.is_err(), "no output fails over");
-    assert_eq!(scope.spend.spent("acme", 1), 3.0, "$1/token x 3 reported prompt tokens");
+    for path in ["finishonly", "finisheof"] {
+        let scope = tenant("acme", Some(&["cloud/pricedfinish/m"]), &[]);
+        let health = Arc::new(HealthTracker::new());
+        let run = tenant_chat(&fleet_srv, Some(scope.clone()), "cloud", false, &[], vec![priced("pricedfinish", format!("{}/{path}/v1", fleet_srv.url))], Arc::clone(&health), Arc::new(brainrouter::provider_budget::ProviderBudget::in_memory())).await;
+        assert!(run.result.is_err(), "{path}: no output fails over");
+        assert_eq!(scope.spend.spent("acme", 1), 3.0, "{path}: $1/token x 3 reported prompt tokens");
+        assert_eq!(health.state("pricedfinish"), "healthy", "{path}: a completed empty answer is no outage");
+    }
 }
 
 #[tokio::test]
