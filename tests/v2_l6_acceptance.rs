@@ -4832,9 +4832,13 @@ async fn tenancy_required_refuses_untenanted_inference() {
     }
     assert_eq!(manifest.count() + local.count(), 0);
     // Events (other tenants' prompts) and management are not on this listener.
-    for path in ["/api/routing-events", "/api/providers", "/"] {
+    // Model discovery would list the operator's inventory, not the tenant's chain.
+    for path in ["/api/routing-events", "/api/providers", "/", "/v1/models"] {
         assert_eq!(d.get_text(path).await.0, 404, "{path}");
     }
+    assert_eq!(manifest.count() + local.count(), 0);
+    // The local Unix socket still reaches management.
+    d.cli(&["provider", "list"]).expect_ok("provider list over the socket under tenancy.required");
     // No `--chain`: the tenant walks `tenancy.default_chain`.
     let key = tenant_cli(&env, &["add", "acme", "--limit-usd", "1000000000"])["key"].as_str().unwrap().to_string();
     let (status, badge, body) = tenant_post(&d, "/v1/chat/completions", Some(("acme", &key))).await;

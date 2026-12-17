@@ -532,12 +532,13 @@ async fn handle_request(
     state: Arc<AppState>,
     cwd: String,
     peer_addr: SocketAddr,
+    via_socket: bool,
     scope_clock: Option<Arc<ScopeClock>>,
 ) -> Result<Response<UnsyncBoxBody<Bytes, anyhow::Error>>, Infallible> {
     // v2 L3 Step 9 I4: the grace clock lives in a task-local scope around
     // the whole request (per-connection task; concurrent requests on the
     // shared Router each see their own window).
-    Box::pin(Router::scope_clock_scope(scope_clock, handle_request_inner(req, state, cwd, peer_addr))).await
+    Box::pin(Router::scope_clock_scope(scope_clock, handle_request_inner(req, state, cwd, peer_addr, via_socket))).await
 }
 
 async fn handle_request_inner(
@@ -545,6 +546,7 @@ async fn handle_request_inner(
     state: Arc<AppState>,
     cwd: String,
     peer_addr: SocketAddr,
+    via_socket: bool,
 ) -> Result<Response<UnsyncBoxBody<Bytes, anyhow::Error>>, Infallible> {
     let method = req.method().as_str();
     let path = normalize_engines_path(method, req.uri().path());
@@ -553,12 +555,12 @@ async fn handle_request_inner(
 
     // A hosted (tenancy.required) TCP listener serves tenant inference only:
     // management, events and the dashboard stay on the local Unix socket
-    // (peer port 0), so one tenant never reads another's prompts.
+    // (told by the accept loop), so one tenant never reads another's prompts.
     if state.tenancy.required
-        && peer_addr.port() != 0
+        && !via_socket
         && !matches!(
             (method, path),
-            ("POST", "/v1/chat/completions") | ("POST", "/v1/messages") | ("GET", "/v1/models") | ("GET", "/health")
+            ("POST", "/v1/chat/completions") | ("POST", "/v1/messages") | ("GET", "/health")
         )
     {
         return Ok(into_unsync(json_response(
@@ -569,7 +571,7 @@ async fn handle_request_inner(
 
     // Security: Only allow localhost (127.0.0.1 or ::1) for destructive APIs.
     // UDS connections (peer_addr = 0.0.0.0:0) are always allowed as they are local.
-    let is_local = peer_addr.ip().is_loopback() || peer_addr.port() == 0;
+    let is_local = via_socket || peer_addr.ip().is_loopback();
     let is_destructive = request_is_destructive(method, path, req.uri().query().is_some());
 
     if is_destructive {
@@ -1982,7 +1984,7 @@ async fn handle_request_inner(
         // ── Review status + verdict ledger (design G2/G4 / H8) ─────────────
         // Local-only: audit toggles + recent review-outcome ledger events.
         ("GET", "/api/review/status") => {
-            let is_local = peer_addr.ip().is_loopback() || peer_addr.port() == 0;
+            let is_local = via_socket || peer_addr.ip().is_loopback();
             let resp = if !is_local {
                 json_response(StatusCode::FORBIDDEN, &ErrorResponse {
                     error: "review status is local-only".into(),
@@ -5989,7 +5991,7 @@ pub async fn run_with_listeners(
                             .and_then(|la| peer_cwd(&addr, la))
                             .unwrap_or_default();
                         if let Err(e) = http1::Builder::new()
-                            .serve_connection(io, service_fn(move |req| handle_request(req, state.clone(), conn_cwd.clone(), addr, None)))
+                            .serve_connection(io, service_fn(move |req| handle_request(req, state.clone(), conn_cwd.clone(), addr, false, None)))
                             .await
                         {
                             error!("Error serving TCP connection: {}", e);
@@ -6043,7 +6045,7 @@ pub async fn run_with_listeners(
                                 }
                             };
                             let state2 = state.clone();
-                            async move { handle_request(req, state2, cwd, dummy_addr, Some(clock)).await }
+                            async move { handle_request(req, state2, cwd, dummy_addr, true, Some(clock)).await }
                         }));
                         if let Err(e) = io.await {
                             error!("Error serving Unix socket connection: {}", e);
