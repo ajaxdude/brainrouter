@@ -6073,6 +6073,11 @@ pub async fn run_with_listeners(
     // v2 L2: SIGTERM with grace, then kill (by PID) — every supervised
     // plugin child is stopped before the daemon exits.
     state.plugins.shutdown().await;
+    // A tenant ledger behind memory (e.g. a rolled-back reservation) gets
+    // one more write before exit.
+    if !state.tenant_spend.available() {
+        warn!("tenant spend ledger not flushed at shutdown");
+    }
 
     remove_owned_uds(&uds_path_for_cleanup, uds_identity);
 

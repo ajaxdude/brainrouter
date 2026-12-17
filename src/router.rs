@@ -2866,10 +2866,23 @@ impl Router {
         // Tenant traffic gets its own adapter (same-origin redirects only);
         // provider ids never contain `/`, so the keys cannot collide.
         let tenant = crate::tenants::current().is_some();
-        // A key no request can carry fails here, before a tenant reserves.
-        if let (true, Some(secret)) = (tenant, secret.as_deref()) {
-            reqwest::header::HeaderValue::from_str(&format!("Bearer {secret}"))
-                .map_err(|_| anyhow!("credential is not a valid header value"))?;
+        if tenant {
+            // A peer brainrouter routes what it receives as untenanted (its
+            // own stand-ins, its own keys): never a tenant hop.
+            if record.lan_peer {
+                anyhow::bail!("a LAN peer never serves a tenant");
+            }
+            // A key no request can carry, or an endpoint no request can
+            // reach, fails here, before a tenant reserves.
+            if let Some(secret) = secret.as_deref() {
+                reqwest::header::HeaderValue::from_str(&format!("Bearer {secret}"))
+                    .map_err(|_| anyhow!("credential is not a valid header value"))?;
+            }
+            let endpoint = reqwest::Url::parse(&format!("{}/chat/completions", record.base_url))
+                .map_err(|error| anyhow!("base URL is not a valid endpoint: {error}"))?;
+            if !matches!(endpoint.scheme(), "http" | "https") || endpoint.host().is_none() {
+                anyhow::bail!("base URL is not an http(s) endpoint");
+            }
         }
         let key = if tenant { format!("{}/tenant", record.id) } else { record.id.clone() };
         {

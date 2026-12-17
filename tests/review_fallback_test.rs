@@ -3629,6 +3629,19 @@ async fn a_tenant_hop_with_a_missing_key_is_neither_dialed_nor_billed() {
     assert!(run.result.is_err());
     assert!(run.calls.is_empty(), "{:?}", run.calls);
     assert_eq!(scope.spend.spent("acme", 1), 0.0, "never reserved");
+
+    // Neither a LAN peer (it re-routes untenanted) nor an endpoint no request can reach.
+    let mut peer = priced("peer", format!("{}/deep/v1", fleet_srv.url));
+    peer.lan_peer = true;
+    let malformed = priced("malformed", "http://bad host/v1".to_string());
+    for (id, record) in [("peer", peer), ("malformed", malformed)] {
+        let selector = format!("cloud/{id}/m");
+        let scope = tenant("acme", Some(&[selector.as_str()]), &[]);
+        let run = tenant_chat(&fleet_srv, Some(scope.clone()), "cloud", false, &[], vec![record], Arc::new(HealthTracker::new()), Arc::new(brainrouter::provider_budget::ProviderBudget::in_memory())).await;
+        assert!(run.result.is_err(), "{id}");
+        assert!(run.calls.is_empty(), "{id}: {:?}", run.calls);
+        assert_eq!(scope.spend.spent("acme", 1), 0.0, "{id}: never reserved");
+    }
 }
 
 #[tokio::test]
