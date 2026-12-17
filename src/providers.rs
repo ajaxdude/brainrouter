@@ -490,7 +490,7 @@ fn target(record: &ProviderRecord, model: String) -> CloudTarget {
 ///   (v1 parity) else the auto cloud pool's top candidate.
 /// * `Some(rest)` — `cloud/<id>`: (a) unique model/alias match; (d) qualified
 ///   `cloud/<provider>/<model>` when the first segment names an enabled
-///   provider; (b) one enabled manifest auto provider ⇒ verbatim passthrough;
+///   provider (a disabled one is an error, never a passthrough); (b) one enabled manifest auto provider ⇒ verbatim passthrough;
 ///   (c) multi-match ⇒ 4xx naming the providers.
 pub fn resolve_cloud_target(
     records: &[ProviderRecord],
@@ -520,6 +520,10 @@ pub fn resolve_cloud_target(
         if !remainder.is_empty() {
             if let Some(provider) = enabled.iter().find(|p| p.id == first) {
                 return Ok(target(provider, remainder.to_string()));
+            }
+            // A disabled provider's selector is not another provider's model id.
+            if records.iter().any(|p| p.id == first) {
+                return Err(CloudSelectorError(format!("provider `{first}` is disabled")));
             }
         }
     }

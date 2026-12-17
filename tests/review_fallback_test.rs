@@ -2866,3 +2866,36 @@ async fn the_cloud_chain_is_synthetic_then_deepinfra_then_cpu_and_never_local() 
         }
     }
 }
+
+/// A disabled CPU peer is skipped, never passed through to the Synthetic
+/// gateway under its selector: the walk dials Synthetic and DeepInfra once
+/// each, then reports exhaustion.
+#[tokio::test]
+async fn a_disabled_chain_member_is_skipped_not_passed_through_to_synthetic() {
+    isolate_user_state();
+    let fleet = MockFleet::start().await;
+    let mut synthetic = record("synthetic", format!("{}/http500/v1", fleet.url));
+    synthetic.kind = ProviderKind::Manifest;
+    synthetic.auto = true;
+    let mut cpu = record_with("cpu", format!("{}/cpuslow/v1", fleet.url), true);
+    cpu.enabled = false;
+    let providers = Arc::new(ProviderStore::in_memory_with(vec![
+        synthetic,
+        record("deepinfra", format!("{}/http402/v1", fleet.url)),
+        cpu,
+    ]));
+    set_local_base(Some(format!("{}/local/v1", fleet.url)));
+    let mut router = build_router(&fleet.url, Arc::new(RoleCardStore::memory(Default::default())), Arc::new(HealthTracker::new()), providers);
+    set_local_base(None);
+    router.install_cloud_chat(deployed_cloud_policy());
+    let error = proxy_chat(&router, "cloud").await.err().expect("no hop is left");
+    assert!(error.downcast_ref::<brainrouter::router::CloudChatExhausted>().is_some(), "{error:#}");
+    let calls = fleet.calls();
+    assert_eq!(
+        calls,
+        vec![
+            ("/http500/v1/chat/completions".to_string(), "auto".to_string()),
+            ("/http402/v1/chat/completions".to_string(), "deepseek".to_string()),
+        ],
+    );
+}

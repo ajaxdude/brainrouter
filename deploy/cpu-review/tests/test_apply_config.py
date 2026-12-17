@@ -31,6 +31,13 @@ class Apply(unittest.TestCase):
         fixture = os.path.join(os.path.dirname(os.path.abspath(__file__)), "applied_policy.yaml")
         self.assertEqual(edit(SAMPLE, "cloud/cpu/cpu-review", "2026-12-14"), open(fixture).read())
 
+    def test_refuses_a_chain_with_another_member(self):
+        crucible = SAMPLE.replace("    - cloud/deepinfra/deepseek\n  local_fallback", "    - cloud/deepinfra/deepseek\n    - cloud/crucible/glm\n  local_fallback")
+        self.assertIn("cloud/crucible/glm", crucible)
+        with self.assertRaises(ValueError) as caught:
+            edit(crucible, "cloud/cpu/cpu-review", "2026-12-14")
+        self.assertIn("cloud/crucible/glm", str(caught.exception))
+
     def test_idempotent(self):
         once = edit(SAMPLE, "cloud/cpu/cpu-review", "2026-12-14")
         self.assertEqual(edit(once, "cloud/cpu/cpu-review", "2026-12-14"), once)

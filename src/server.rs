@@ -2796,13 +2796,16 @@ async fn await_cloud_walk<T>(
     rx: &mut tokio::sync::oneshot::Receiver<T>,
     signal: &mut tokio::sync::watch::Receiver<crate::router::RouteSignal>,
 ) -> Option<RoutingWait<T>> {
-    let window = tokio::time::sleep(L3_FAST_FAIL_WINDOW);
+    let window_end = tokio::time::Instant::now() + L3_FAST_FAIL_WINDOW;
+    let window = tokio::time::sleep_until(window_end);
     tokio::pin!(window);
     loop {
         let current = *signal.borrow_and_update();
         match current {
+            // The walk extends the window, never shortens it (as on chat).
             crate::router::RouteSignal::CloudWalk(deadline) => {
-                return Some(tokio::time::timeout_at(deadline + CLOUD_WALK_GRACE, &mut *rx).await)
+                let until = (deadline + CLOUD_WALK_GRACE).max(window_end);
+                return Some(tokio::time::timeout_at(until, &mut *rx).await)
             }
             // Any other route: wait for its headline within the window, as chat
             // does, so a route ready in time sends its provenance as headers.
@@ -6435,6 +6438,18 @@ mod tests {
         });
         let outcome = await_cloud_walk(&mut rx, &mut walk_rx).await.expect("waited");
         assert_eq!(outcome.unwrap().unwrap(), 9);
+
+        // A walk whose deadline (+ grace) ends inside the window keeps the window.
+        let (tx, mut rx) = tokio::sync::oneshot::channel::<u8>();
+        let (walk_tx, mut walk_rx) = tokio::sync::watch::channel(RouteSignal::Pending);
+        tokio::spawn(async move {
+            walk_tx.send_replace(RouteSignal::CloudWalk(tokio::time::Instant::now() + std::time::Duration::from_secs(12)));
+            tokio::time::sleep(std::time::Duration::from_millis(14_500)).await;
+            let _ = tx.send(3);
+            std::future::pending::<()>().await;
+        });
+        let outcome = await_cloud_walk(&mut rx, &mut walk_rx).await.expect("waited");
+        assert_eq!(outcome.unwrap().unwrap(), 3);
     }
 
     #[tokio::test]

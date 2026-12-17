@@ -22,7 +22,11 @@ def section(lines, name):
     return start, end
 
 
+APPROVED = re.compile(r"^cloud/(deepinfra|cpu)/")
+
+
 def edit(text, member, date):
+    """Raises ValueError if a chain holds anything but DeepInfra and the CPU peer."""
     lines = text.split("\n")
     for name, flag in (("review", "allow_local_fallback"), ("cloud", "local_fallback")):
         start, end = section(lines, name)
@@ -30,6 +34,9 @@ def edit(text, member, date):
         last = chain
         while last + 1 < end and re.match(r"^\s+- ", lines[last + 1]):
             last += 1
+        stray = [lines[i].strip()[2:] for i in range(chain + 1, last + 1) if not APPROVED.match(lines[i].strip()[2:])]
+        if stray:
+            raise ValueError(f"{name}.fallback_chain has members outside Synthetic -> DeepInfra -> CPU: {stray}")
         if not any(lines[i].strip() == f"- {member}" for i in range(chain + 1, last + 1)):
             if not any(re.match(r"^\s+- cloud/cpu/", lines[i]) for i in range(chain + 1, last + 1)):
                 indent = re.match(r"^(\s+)- ", lines[last]).group(1) if last > chain else "    "
@@ -52,7 +59,10 @@ if __name__ == "__main__":
     member = f"cloud/cpu/{sys.argv[1]}"
     for path in sys.argv[2:]:
         text = open(path).read()
-        new = edit(text, member, datetime.date.today().isoformat())
+        try:
+            new = edit(text, member, datetime.date.today().isoformat())
+        except ValueError as error:
+            sys.exit(f"{path}: {error}; nothing changed")
         if new != text:
             open(path, "w").write(new)
             print(f"updated {path}")
