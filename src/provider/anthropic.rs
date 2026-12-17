@@ -493,6 +493,10 @@ impl futures_util::Stream for AnthropicToOpenAiStream {
                 }
                 Poll::Ready(Some(Err(error))) => return Poll::Ready(Some(Err(error))),
                 Poll::Ready(None) => {
+                    // A tenant's last event may end at EOF without its blank line.
+                    if this.emit_usage && !this.buffer.is_empty() {
+                        this.buffer.extend_from_slice(b"\n\n");
+                    }
                     this.drain_buffer();
                     if this.pending.is_empty() {
                         return Poll::Ready(None);
@@ -547,6 +551,15 @@ mod tests {
         let value: Value = serde_json::from_str(usage.trim().trim_start_matches("data: ")).unwrap();
         assert_eq!(value["usage"]["prompt_tokens"], 120);
         assert_eq!(value["usage"]["completion_tokens"], 42);
+        assert_eq!(out.last().map(String::as_str), Some("data: [DONE]\n\n"));
+        // `message_stop` as an unterminated last event still closes with usage.
+        let eof: SseStream = Box::pin(futures_util::stream::iter(
+            [frames[0], frames[2], frames[3].trim_end()].map(|f| Ok(Bytes::from(f.to_string()))),
+        ));
+        let mut stream = AnthropicToOpenAiStream::new(eof, "m".into());
+        stream.emit_usage = true;
+        let out: Vec<String> = stream.map(|chunk| String::from_utf8(chunk.unwrap().to_vec()).unwrap()).collect().await;
+        assert!(out.iter().any(|c| c.contains("\"usage\"")), "{out:?}");
         assert_eq!(out.last().map(String::as_str), Some("data: [DONE]\n\n"));
     }
 }

@@ -4275,6 +4275,12 @@ async fn peek_cloud_stream(
                         Box::pin(fstream::iter([Ok(bytes::Bytes::from(sse))]).chain(stream));
                     return ManifestPeek::Accepted { stream: converted, model };
                 }
+                // A complete empty answer with its usage: a known bill.
+                if has_choices {
+                    if let Some(usage) = final_usage(&format!("data: {value}\n\n")) {
+                        return ManifestPeek::Failed(anyhow::Error::new(EmptyFinish { usage: Some(usage) }));
+                    }
+                }
             }
         }
     }
