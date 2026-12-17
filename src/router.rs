@@ -2924,14 +2924,18 @@ impl Router {
                 let query = self.pool_query(request, None);
                 let records = self.providers.snapshot();
                 let policy = &self.cloud_chat;
-                if let Ok(resolved) = crate::providers::resolve_cloud_target(&records, cloud_model.as_deref(), &query) {
-                    self.push_cloud_candidate(&mut out, &resolved);
-                }
+                // Dispatch never dials the triage model for a review.
+                let triage = if review_strict { self.triage_identity() } else { None };
+                let mut targets: Vec<_> =
+                    crate::providers::resolve_cloud_target(&records, cloud_model.as_deref(), &query).into_iter().collect();
                 if policy.is_active() {
                     for member in policy.fallback_chain.iter().filter_map(|sel| cloud_chain_member(sel)) {
-                        if let Ok(resolved) = crate::providers::resolve_chain_hop(&records, member.as_deref(), &query) {
-                            self.push_cloud_candidate(&mut out, &resolved);
-                        }
+                        targets.extend(crate::providers::resolve_chain_hop(&records, member.as_deref(), &query));
+                    }
+                }
+                for resolved in targets {
+                    if triage.is_none() || triage != Some(canonical_target(&records, &resolved)) {
+                        self.push_cloud_candidate(&mut out, &resolved);
                     }
                 }
                 if !review_strict && (!policy.is_active() || policy.local_fallback) {

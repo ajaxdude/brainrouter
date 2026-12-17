@@ -304,10 +304,10 @@ async fn handle(
                     })
             });
             match routed.await {
-                Ok((stream, _info)) => {
+                Ok((stream, info)) => {
                     let stream_body =
                         StreamBody::new(stream.map(|chunk| chunk.map(Frame::data)));
-                    let response = Response::builder()
+                    let response = crate::server::provenance_headers(Response::builder(), &info)
                         .status(StatusCode::OK)
                         .header("content-type", "text/event-stream")
                         .header("cache-control", "no-cache")

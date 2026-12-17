@@ -3112,19 +3112,22 @@ async fn the_lan_preview_of_a_cloud_routed_auto_review_skips_the_triage_model() 
         deepinfra,
         record_with("cpu", format!("{}/cpuslow/v1", fleet.url), true),
     ]));
-    let cards = Arc::new(RoleCardStore::memory(Default::default()));
-    cards.set_assignment(GLOBAL_SCOPE, Role::Review, "auto").unwrap();
-    CLOUD_SLOT.with(|cell| cell.set(true));
-    let mut router = build_router(&fleet.url, cards, Arc::new(HealthTracker::new()), providers);
-    CLOUD_SLOT.with(|cell| cell.set(false));
-    router.install_cloud_chat(brainrouter::config::CloudChatConfig {
-        fallback_chain: vec!["cloud/deepinfra/oss".into(), "cloud/cpu/cpu-review".into()],
-        local_fallback: false,
-        triage_model: Some("cloud/deepinfra/triage-canonical".into()),
-    });
-    let request: brainrouter::types::ChatCompletionRequest =
-        serde_json::from_value(json!({"model": "auto", "messages": [{"role": "user", "content": "hi"}]})).unwrap();
-    let seen = router.expose_candidates(&request, "review", "").await;
-    assert!(seen.iter().any(|model| model.contains("cpu-review")), "{seen:?}");
-    assert!(!seen.iter().any(|model| model == "oss" || model.contains("triage-canonical")), "{seen:?}");
+    // The slot-routed `auto` card and a `cloud` card preview alike.
+    for card in ["auto", "cloud"] {
+        let cards = Arc::new(RoleCardStore::memory(Default::default()));
+        cards.set_assignment(GLOBAL_SCOPE, Role::Review, card).unwrap();
+        CLOUD_SLOT.with(|cell| cell.set(true));
+        let mut router = build_router(&fleet.url, cards, Arc::new(HealthTracker::new()), providers.clone());
+        CLOUD_SLOT.with(|cell| cell.set(false));
+        router.install_cloud_chat(brainrouter::config::CloudChatConfig {
+            fallback_chain: vec!["cloud/deepinfra/oss".into(), "cloud/cpu/cpu-review".into()],
+            local_fallback: false,
+            triage_model: Some("cloud/deepinfra/triage-canonical".into()),
+        });
+        let request: brainrouter::types::ChatCompletionRequest =
+            serde_json::from_value(json!({"model": "auto", "messages": [{"role": "user", "content": "hi"}]})).unwrap();
+        let seen = router.expose_candidates(&request, "review", "").await;
+        assert!(seen.iter().any(|model| model.contains("cpu-review")), "{card}: {seen:?}");
+        assert!(!seen.iter().any(|model| model == "oss" || model.contains("triage-canonical")), "{card}: {seen:?}");
+    }
 }

@@ -162,6 +162,19 @@ class Writes(unittest.TestCase):
         self.assertIn("NOT restored", str(caught.exception.code))
         self.assertIn(a, str(caught.exception.code))
 
+    def test_keeps_permissions_and_symlinks(self):
+        import tempfile
+        import apply_brainrouter_config as apply
+        tmp = tempfile.mkdtemp()
+        target, link = os.path.join(tmp, "target.yaml"), os.path.join(tmp, "link.yaml")
+        open(target, "w").write(SAMPLE)
+        os.chmod(target, 0o600)
+        os.symlink(target, link)
+        apply.main(["cpu-review", link])
+        self.assertTrue(os.path.islink(link))
+        self.assertIn("cloud/cpu/cpu-review", open(target).read())
+        self.assertEqual(os.stat(target).st_mode & 0o777, 0o600)
+
     def test_a_full_disk_while_staging_replaces_nothing(self):
         import tempfile
         from unittest import mock

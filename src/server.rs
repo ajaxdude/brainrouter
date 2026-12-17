@@ -2717,6 +2717,15 @@ impl Provenance {
     }
 }
 
+/// `x-brainrouter-*` headers naming the backend that served `info` (the LAN
+/// listener's chat path routes before it sends headers).
+pub(crate) fn provenance_headers(
+    builder: hyper::http::response::Builder,
+    info: &crate::router::RouteInfo,
+) -> hyper::http::response::Builder {
+    Provenance::from_route(info).apply(builder)
+}
+
 /// The routing task of one inference request: aborted if the handler is
 /// dropped (client gone) while headers are held, until handed to the body.
 struct RoutingTask(Option<tokio::task::JoinHandle<()>>);

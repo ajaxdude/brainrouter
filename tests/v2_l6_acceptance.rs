@@ -4654,3 +4654,36 @@ async fn l6_events_additive_hop_and_v1_shape() {
     );
     fx.d.stop();
 }
+
+/// The LAN listener's chat response names the backend that served it, as
+/// the primary listener does.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn l6_lan_chat_carries_served_provider_headers() {
+    let _gate = gate().await;
+    let env = TestEnv::new("lan-provenance");
+    seed_store_credential(&env, "lan-token", L6_LAN_TOKEN);
+    let local = MockGateway::spawn(MockCfg {
+        models: vec!["ray-l6-local".into(), "ray-l6-fallback".into()],
+        ..Default::default()
+    });
+    let manifest = MockGateway::spawn(MockCfg::default());
+    let lan_addr = reserved_addr();
+    let cfg = lan_config(&local.url, &manifest.url, true, &lan_addr, "lan-token", vec!["ray-l6-local"], 20, 4);
+    let mut d = Daemon::start(&env, &cfg);
+    d.ready_cited("L6 LAN listener fixture").await;
+    let lan_url = format!("http://{lan_addr}");
+    wait_lan_ready(&d.client, &lan_url, L6_LAN_TOKEN).await;
+    let resp = d
+        .client
+        .post(format!("{lan_url}/v1/chat/completions"))
+        .header("Authorization", format!("Bearer {L6_LAN_TOKEN}"))
+        .json(&json!({"model": "ray-l6-local", "messages": [{"role": "user", "content": "ray-l6 lan provenance"}], "stream": true}))
+        .send()
+        .await
+        .expect("reaches the LAN listener");
+    assert_eq!(resp.status().as_u16(), 200);
+    let model = resp.headers().get("x-brainrouter-model").map(|v| v.to_str().unwrap().to_string());
+    assert_eq!(model.as_deref(), Some("ray-l6-local"));
+    assert!(resp.headers().get("x-brainrouter-route").is_some());
+    d.stop();
+}

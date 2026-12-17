@@ -106,7 +106,8 @@ def main(argv):
     if not deepinfra_hop(member, "cpu"):
         sys.exit(f"{argv[0]!r} is not a model id Brainrouter accepts; nothing changed")
     edits = []
-    for path in argv[1:]:
+    # A symlinked config is edited at its target, not replaced by a file.
+    for path in map(os.path.realpath, argv[1:]):
         text = open(path).read()
         try:
             edits.append((path, text, edit(text, member, datetime.date.today().isoformat())))
@@ -135,6 +136,7 @@ def apply_all(changed):
             tmp = f"{path}.cpu-review.tmp"
             staged.append(tmp)
             with open(tmp, "w") as f:
+                os.fchmod(f.fileno(), os.stat(path).st_mode & 0o7777)
                 f.write(text)
                 f.flush()
                 os.fsync(f.fileno())
