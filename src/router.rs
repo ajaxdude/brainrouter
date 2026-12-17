@@ -2458,12 +2458,16 @@ impl Router {
         // timeout or crash after dispatch can never leave upstream work unbilled.
         let mut charge = PromptCharge(None, HOP_STATE.try_with(Arc::clone).ok());
         let mut held = None;
+        // A tenant dials with the adapter checked before reserving, so a
+        // credential that changes in between cannot fail after the charge.
+        let mut prepared = None;
         if primary_error.is_none() {
             if tenant.is_some() {
                 // A hop that cannot be dialed (e.g. its key is missing) is
                 // never reserved for.
-                if let Err(error) = self.adapter_for(&record).await {
-                    primary_error = Some(format!("provider `{}`: {error}", record.id));
+                match self.adapter_for(&record).await {
+                    Ok(adapter) => prepared = Some(adapter),
+                    Err(error) => primary_error = Some(format!("provider `{}`: {error}", record.id)),
                 }
             }
         }
@@ -2502,7 +2506,7 @@ impl Router {
                 first_output,
                 ACCOUNT_SCOPE.scope(
                     (Arc::clone(&self.health), record.id.clone()),
-                    self.dispatch_provider(&record, &request, role, &dial_model),
+                    self.dispatch_provider(&record, &request, role, &dial_model, prepared.clone()),
                 ),
             )
             .await
@@ -2862,6 +2866,11 @@ impl Router {
         // Tenant traffic gets its own adapter (same-origin redirects only);
         // provider ids never contain `/`, so the keys cannot collide.
         let tenant = crate::tenants::current().is_some();
+        // A key no request can carry fails here, before a tenant reserves.
+        if let (true, Some(secret)) = (tenant, secret.as_deref()) {
+            reqwest::header::HeaderValue::from_str(&format!("Bearer {secret}"))
+                .map_err(|_| anyhow!("credential is not a valid header value"))?;
+        }
         let key = if tenant { format!("{}/tenant", record.id) } else { record.id.clone() };
         {
             let cache = self.provider_adapters.lock().await;
@@ -2905,8 +2914,13 @@ impl Router {
         request: &ChatCompletionRequest,
         role: &str,
         model: &str,
+        prepared: Option<ProviderAdapter>,
     ) -> Result<ProviderResponse, crate::provider::ProviderError> {
-        let adapter = self.adapter_for(record).await.map_err(|error| {
+        let adapter = match prepared {
+            Some(adapter) => Ok(adapter),
+            None => self.adapter_for(record).await,
+        }
+        .map_err(|error| {
             crate::provider::ProviderError {
                 message: format!("provider `{}`: {error}", record.id),
                 is_backend_fault: false,

@@ -401,10 +401,14 @@ impl TenantSpend {
         bump(&mut ledger, tenant, &reservation.day, reservation.usd);
         match self.persist(&ledger) {
             Ok(()) if !self.dirty.load(std::sync::atomic::Ordering::SeqCst) => Ok(reservation),
-            // Published but not synced: not dialed, so rolled back; the ledger
-            // stays dirty until the corrected snapshot is durable.
+            // Published but not synced: not dialed, so rolled back and the
+            // corrected snapshot republished at once (a reload never sees the
+            // charge); the ledger stays dirty until that is durable.
             Ok(()) => {
                 bump(&mut ledger, tenant, &reservation.day, -reservation.usd);
+                if let Err(error) = self.persist(&ledger) {
+                    tracing::warn!(tenant, error = %format!("{error:#}"), "tenant spend rollback not yet on disk");
+                }
                 Err(Refusal::Unavailable)
             }
             Err(error) => {
@@ -726,9 +730,11 @@ mod tests {
         let spend = TenantSpend::load(path.clone()).unwrap();
         UNSYNCED_DIR.with(|c| c.set(true));
         let refused = spend.reserve("acme", 5.0, &roomy).err();
+        let reloaded = TenantSpend::load(path.clone()).unwrap().spent("acme", 1);
         UNSYNCED_DIR.with(|c| c.set(false));
         assert_eq!(refused, Some(Refusal::Unavailable));
         assert_eq!(spend.spent("acme", 1), 0.0, "not dialed, not billed");
+        assert_eq!(reloaded, 0.0, "a restart right away never sees the charge");
         assert!(spend.reserve("acme", 0.0, &roomy).is_ok(), "the retry flushes the corrected snapshot");
         assert_eq!(TenantSpend::load(path).unwrap().spent("acme", 1), 0.0);
     }
