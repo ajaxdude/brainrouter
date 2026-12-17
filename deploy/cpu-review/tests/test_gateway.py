@@ -49,6 +49,11 @@ class Gateway(unittest.TestCase):
     def starts(self):
         return [c for c in self.calls() if c.startswith("run")]
 
+    def stopped_after_start(self):
+        calls = self.calls()
+        last_run = max(i for i, c in enumerate(calls) if c.startswith("run"))
+        return any("stop" in c.split() for c in calls[last_run + 1:])
+
     def request(self, method, path, body=None):
         c = http.client.HTTPConnection("127.0.0.1", self.gw, timeout=30)
         c.request(method, path, json.dumps(body) if body else None, {"content-type": "application/json"})
@@ -117,9 +122,9 @@ class Gateway(unittest.TestCase):
         self.assertEqual(self.chat()[0], 200)
         self.assertEqual(len(self.starts()), 1, "a warm engine is reused")
         deadline = time.time() + 6
-        while time.time() < deadline and not any(c.startswith("--user stop") or " stop" in f" {c}" for c in self.calls()):
+        while time.time() < deadline and not self.stopped_after_start():
             time.sleep(0.2)
-        self.assertTrue(any(c.split()[0:1] == ["stop"] or "stop" in c.split() for c in self.calls()), self.calls())
+        self.assertTrue(self.stopped_after_start(), self.calls())
 
     def test_a_restarted_gateway_stops_an_engine_launched_by_older_code(self):
         self.proc.kill(); self.proc.wait()
@@ -156,6 +161,17 @@ class Gateway(unittest.TestCase):
                 socket.create_connection(("127.0.0.1", self.gw), 0.2).close()
         finally:
             os.remove(os.path.join(self.tmp, "systemd_broken"))
+        self.proc = subprocess.Popen([sys.executable, "-c", "pass"])
+
+    def test_a_gateway_refuses_while_a_legacy_engine_is_still_starting(self):
+        self.proc.kill(); self.proc.wait()
+        open(os.path.join(self.tmp, "systemd_activating"), "w").close()
+        try:
+            run = subprocess.run([sys.executable, os.path.join(HERE, "..", "cpu-review-gateway.py")], env=self.env,
+                                 capture_output=True, text=True, timeout=20)
+            self.assertNotEqual(run.returncode, 0); self.assertIn("not confirmed stopped", run.stderr)
+        finally:
+            os.remove(os.path.join(self.tmp, "systemd_activating"))
         self.proc = subprocess.Popen([sys.executable, "-c", "pass"])
 
     def test_concurrent_cold_requests_start_one_engine(self):
@@ -211,9 +227,9 @@ class Gateway(unittest.TestCase):
         sock = c.sock or r.fp.raw._sock
         sock.shutdown(socket.SHUT_RDWR); sock.close()  # Brainrouter cancels the stalled hop
         deadline = time.time() + 8
-        while time.time() < deadline and not any("stop" in c.split() for c in self.calls()):
+        while time.time() < deadline and not self.stopped_after_start():
             time.sleep(0.2)
-        self.assertTrue(any("stop" in c.split() for c in self.calls()), "idle stop despite a 60 s silent prefill")
+        self.assertTrue(self.stopped_after_start(), "idle stop despite a 60 s silent prefill")
 
 
 class Config(unittest.TestCase):

@@ -400,15 +400,22 @@ if __name__ == "__main__":
     # (unit inactive or unknown, engine port closed), so every engine served
     # is launched as above.
     systemctl("stop", UNIT, timeout=30)
-    probe = systemctl("is-active", "--quiet", UNIT)
+    try:
+        shown = subprocess.run(SYSTEMCTL + ["show", UNIT, "-p", "ActiveState", "-p", "Job"], check=False,
+                               timeout=10, capture_output=True, text=True)
+        props = dict(l.split("=", 1) for l in shown.stdout.splitlines() if "=" in l) if shown.returncode == 0 else {}
+    except subprocess.TimeoutExpired:
+        props = {}
     try:
         socket.create_connection(("127.0.0.1", UPSTREAM), 1).close()
-        port_open = True
-    except OSError:
-        port_open = False
-    if probe not in (3, 4) or port_open:
-        raise SystemExit(f"engine unit {UNIT} not confirmed stopped (is-active {probe}, "
-                         f"port {UPSTREAM} {'open' if port_open else 'closed'}); not serving")
+        port = "open"
+    except ConnectionRefusedError:
+        port = "closed"
+    except OSError as error:
+        port = f"unknown ({error})"
+    if props.get("ActiveState") not in ("inactive", "failed") or props.get("Job", "") not in ("", "0") or port != "closed":
+        raise SystemExit(f"engine unit {UNIT} not confirmed stopped ({props or 'no unit state'}, "
+                         f"port {UPSTREAM} {port}); not serving")
     threading.Thread(target=idle_reaper, daemon=True).start()
     log(f"gateway :{LISTEN} -> :{UPSTREAM}; models: " + ", ".join(m["alias"] for m in MODELS))
     Server(("127.0.0.1", LISTEN), Handler).serve_forever()

@@ -19,8 +19,15 @@ if sys.argv[1] == "run":  # systemd-run: run argv after "--"
     open(pidfile, "w").write(str(p.pid))
     sys.exit(0)
 cmd = [a for a in sys.argv[1:] if not a.startswith("--")][0]
-if os.path.exists(os.path.join(state, "systemd_broken")) and cmd in ("stop", "is-active"):
+if os.path.exists(os.path.join(state, "systemd_broken")) and cmd in ("stop", "is-active", "show"):
     sys.exit(1)  # the bus is unreachable: neither stops nor answers
+if os.path.exists(os.path.join(state, "systemd_activating")):
+    if cmd == "show":
+        print("ActiveState=activating\nJob=7")
+    sys.exit(1 if cmd == "stop" else 3)  # a start in progress that stop does not cancel
+if cmd == "show":
+    print(f"ActiveState={'active' if alive() else 'inactive'}\nJob=")
+    sys.exit(0)
 if cmd == "stop":
     if alive():
         os.kill(int(open(pidfile).read()), signal.SIGTERM)
