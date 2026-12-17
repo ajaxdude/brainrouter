@@ -36,6 +36,7 @@ impl AnthropicProvider {
             .pool_max_idle_per_host(10)
             .pool_idle_timeout(Duration::from_secs(90))
             .connect_timeout(Duration::from_secs(30))
+            .redirect(same_origin_redirects())
             .build()
             .expect("Failed to build reqwest client");
         Self {
@@ -147,6 +148,19 @@ impl AnthropicProvider {
         let translated: SseStream = Box::pin(translated);
         Ok(ProviderResponse::Stream(translated))
     }
+}
+
+/// reqwest strips `Authorization` on a cross-origin redirect but not
+/// `x-api-key`: never follow one off the configured origin.
+fn same_origin_redirects() -> reqwest::redirect::Policy {
+    reqwest::redirect::Policy::custom(|attempt| {
+        let same = attempt.previous().first().is_some_and(|first| first.origin() == attempt.url().origin());
+        if same && attempt.previous().len() < 10 {
+            attempt.follow()
+        } else {
+            attempt.stop()
+        }
+    })
 }
 
 /// Translate the canonical OpenAI request to the Anthropic Messages body.
@@ -329,7 +343,8 @@ impl AnthropicToOpenAiStream {
                             input + field("cache_creation_input_tokens").unwrap_or(0) + field("cache_read_input_tokens").unwrap_or(0),
                         );
                     }
-                    self.output_tokens = field("output_tokens").or(self.output_tokens);
+                    // `message_start.output_tokens` is provisional: only the
+                    // final `message_delta` count bills.
                 }
                 self.start_frame();
             }
@@ -499,6 +514,35 @@ mod tests {
     use futures_util::StreamExt;
 
     #[tokio::test]
+    async fn the_api_key_never_follows_a_cross_origin_redirect() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let elsewhere = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let elsewhere_url = format!("http://{}", elsewhere.local_addr().unwrap());
+        let reached = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let flag = reached.clone();
+        tokio::spawn(async move {
+            while let Ok((mut socket, _)) = elsewhere.accept().await {
+                flag.store(true, std::sync::atomic::Ordering::SeqCst);
+                let _ = socket.write_all(b"HTTP/1.1 500 Internal Server Error\r\ncontent-length: 0\r\n\r\n").await;
+            }
+        });
+        let origin = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let origin_url = format!("http://{}", origin.local_addr().unwrap());
+        tokio::spawn(async move {
+            while let Ok((mut socket, _)) = origin.accept().await {
+                let mut buf = [0u8; 4096];
+                let _ = socket.read(&mut buf).await;
+                let reply = format!("HTTP/1.1 307 Temporary Redirect\r\nlocation: {elsewhere_url}/v1/messages\r\ncontent-length: 0\r\n\r\n");
+                let _ = socket.write_all(reply.as_bytes()).await;
+            }
+        });
+        let provider = AnthropicProvider::new("p".into(), format!("{origin_url}/v1"), Some("sk-tenant".into()));
+        let request: ChatCompletionRequest = serde_json::from_value(json!({"model": "m", "messages": [{"role": "user", "content": "hi"}]})).unwrap();
+        assert!(provider.chat_completion(request).await.is_err());
+        assert!(!reached.load(std::sync::atomic::Ordering::SeqCst), "the redirect off-origin is not followed");
+    }
+
+    #[tokio::test]
     async fn upstream_usage_reaches_the_meter() {
         let frames = [
             "event: message_start\ndata: {\"type\":\"message_start\",\"message\":{\"model\":\"m\",\"usage\":{\"input_tokens\":100,\"cache_read_input_tokens\":20,\"output_tokens\":1}}}\n\n",
@@ -513,6 +557,12 @@ mod tests {
             stream.map(|chunk| String::from_utf8(chunk.unwrap().to_vec()).unwrap()).collect::<Vec<String>>()
         };
         assert!(!translate(false).await.iter().any(|c| c.contains("\"usage\"")), "untenanted output is unchanged");
+        // Without a final `message_delta` count there is no billable usage.
+        let provisional: SseStream = Box::pin(futures_util::stream::iter([frames[0], frames[1], frames[3]].map(|f| Ok(Bytes::from(f)))));
+        let mut stream = AnthropicToOpenAiStream::new(provisional, "m".into());
+        stream.emit_usage = true;
+        let out: Vec<String> = stream.map(|chunk| String::from_utf8(chunk.unwrap().to_vec()).unwrap()).collect().await;
+        assert!(!out.iter().any(|c| c.contains("\"usage\"")), "{out:?}");
         let out = translate(true).await;
         let usage = out.iter().find(|c| c.contains("\"usage\"")).expect("a usage chunk");
         let value: Value = serde_json::from_str(usage.trim().trim_start_matches("data: ")).unwrap();

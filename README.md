@@ -531,7 +531,7 @@ requests are normalized before routing: messages must be text (strings or `text`
 `audio`) and `n` at most 1, else 400 `tenant_unsupported_content`; `max_tokens` becomes the
 single output cap; top-level fields outside `tools`, `tool_choice`, `parallel_tool_calls`,
 `response_format`, `seed`, `presence_penalty`, `frequency_penalty`, `reasoning_effort` and
-`user` are dropped (gateway routing such as `models` never reaches a hop). A tenant whose walk
+`user` are dropped (gateway routing such as `models` never reaches a hop). Provider prices must be non-negative. A tenant whose walk
 reaches its hard stop (or whose prompt estimate exceeds what is left) gets 402
 `tenant_budget_exhausted`: tenant responses hold their headers until the walk resolves.
 OpenAI-format hops are asked for `stream_options.include_usage`, so tenants get a final

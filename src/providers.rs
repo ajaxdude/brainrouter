@@ -393,9 +393,9 @@ fn validate_record(record: &mut ProviderRecord) -> Result<()> {
             bail!("provider `{}`: model id must not be empty", record.id);
         }
         if let Some(price) = model.price {
-            if !price.input.is_finite() || !price.output.is_finite() {
+            if !(price.input.is_finite() && price.output.is_finite() && price.input >= 0.0 && price.output >= 0.0) {
                 bail!(
-                    "provider `{}` model `{}`: price must be finite",
+                    "provider `{}` model `{}`: price must be finite and not negative",
                     record.id,
                     model.id
                 );
@@ -713,6 +713,16 @@ mod tests {
             tier: ModelTier::Balanced,
             price: None,
         }
+    }
+
+    #[test]
+    fn a_negative_price_is_refused() {
+        let mut priced = model("m");
+        priced.price = Some(Price { input: -1.0, output: 1.0 });
+        let mut record = provider("p", ProviderKind::OpenaiCompatible, vec![priced]);
+        assert!(validate_record(&mut record).is_err());
+        record.models[0].price = Some(Price { input: 0.0, output: 1.0 });
+        assert!(validate_record(&mut record).is_ok());
     }
 
     #[test]
