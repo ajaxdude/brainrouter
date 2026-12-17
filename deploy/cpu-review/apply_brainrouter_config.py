@@ -10,7 +10,7 @@ Edits brainrouter YAML files in place (comments kept; idempotent):
 Usage: apply_brainrouter_config.py [--check] <cpu-model-id> <yaml>...
 Refuses (changing nothing) unless every file ends up as exactly that chain.
 """
-import re, sys
+import os, re, sys
 
 NOTE = ("  # {date}: Jerome - chat and review fall through Synthetic -> DeepInfra ->\n"
         "  # the on-demand CPU engine (cloud/cpu, ik_llama.cpp); Crucible is not in\n"
@@ -91,14 +91,32 @@ def main(argv):
             edits.append((path, text, edit(text, member, datetime.date.today().isoformat())))
         except (ValueError, StopIteration) as error:
             sys.exit(f"{path}: {error or 'missing review/cloud fallback_chain or flag'}; nothing changed")
-    for path, text, new in edits:
-        if dry:
+    if dry:
+        for path, _, _ in edits:
             print(f"ok {path}")
-        elif new != text:
-            open(path, "w").write(new)
-            print(f"updated {path}")
-        else:
-            print(f"unchanged {path}")
+        return
+    changed = [(path, text, new) for path, text, new in edits if new != text]
+    done = []
+    try:
+        for path, text, new in changed:
+            replace(path, new)
+            done.append((path, text))
+    except OSError as error:
+        for path, text in done:
+            replace(path, text)
+        sys.exit(f"{path}: {error}; every file restored")
+    for path, text, new in edits:
+        print(f"{'updated' if new != text else 'unchanged'} {path}")
+
+
+def replace(path, text):
+    """Atomic: a crash leaves either the old or the new file, never a torn one."""
+    tmp = f"{path}.cpu-review.tmp"
+    with open(tmp, "w") as f:
+        f.write(text)
+        f.flush()
+        os.fsync(f.fileno())
+    os.replace(tmp, path)
 
 
 if __name__ == "__main__":

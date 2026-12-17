@@ -2927,3 +2927,54 @@ async fn a_removed_chain_provider_is_never_passed_through_to_synthetic() {
         assert_eq!(paths, expected, "{model}");
     }
 }
+
+/// The review chain with the CPU peer removed: its `cpu/cpu-review` hop is
+/// skipped, never sent to the Synthetic gateway as a passthrough model.
+#[tokio::test]
+async fn a_review_never_passes_a_removed_chain_provider_through_to_synthetic() {
+    isolate_user_state();
+    let fleet = MockFleet::start().await;
+    let (_dir, cwd) = Dir::new();
+    let mut synthetic = record("synthetic", format!("{}/http500/v1", fleet.url));
+    synthetic.kind = ProviderKind::Manifest;
+    synthetic.auto = true;
+    let records = vec![synthetic, record("deepinfra", format!("{}/http402/v1", fleet.url))];
+    let cards = Arc::new(RoleCardStore::memory(Default::default()));
+    cards.set_assignment(GLOBAL_SCOPE, Role::Review, "cloud").unwrap();
+    let sessions = Arc::new(SessionManager::new());
+    let router = Arc::new(build_router(
+        &fleet.url,
+        cards.clone(),
+        Arc::new(HealthTracker::new()),
+        Arc::new(ProviderStore::in_memory_with(records.clone())),
+    ));
+    let service = Arc::new(ReviewService::new(
+        router,
+        sessions.clone(),
+        cards,
+        config_with_chain(&["cloud/deepinfra/deepseek", "cloud/cpu/cpu-review"]),
+        Default::default(),
+        Arc::new(ProviderStore::in_memory_with(records)),
+        "default-local".to_string(),
+    ));
+    let (svc, watchers) = (Arc::clone(&service), Arc::clone(&sessions));
+    tokio::spawn(async move {
+        for _ in 0..5000 {
+            if let Some(s) = watchers.list_sessions().into_iter().find(|s| s.status == ReviewStatus::Escalated) {
+                svc.resolve_session(&s.id, "test human: ok".into()).unwrap();
+                return;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(2)).await;
+        }
+    });
+    tokio::time::timeout(
+        std::time::Duration::from_secs(30),
+        service.start_review("fb-test".into(), "removed peer".into(), None, vec![], cwd.to_str().unwrap().into()),
+    )
+    .await
+    .expect("review finishes")
+    .unwrap();
+    let calls = fleet.calls();
+    assert!(calls.iter().any(|(path, _)| path.starts_with("/http402/")), "DeepInfra is walked: {calls:?}");
+    assert!(!calls.iter().any(|(_, model)| model.contains("cpu")), "never passed through: {calls:?}");
+}

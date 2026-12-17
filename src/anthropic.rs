@@ -363,6 +363,8 @@ pub struct AnthropicSseAdapter {
     next_block_index: u32,
     tool_calls: BTreeMap<u64, PendingToolCall>,
     tool_blocks_emitted: bool,
+    /// A terminal error, returned once the frames queued before it are sent.
+    failed: Option<anyhow::Error>,
 }
 
 impl AnthropicSseAdapter {
@@ -389,6 +391,7 @@ impl AnthropicSseAdapter {
             next_block_index: 0,
             tool_calls: BTreeMap::new(),
             tool_blocks_emitted: false,
+            failed: None,
         }
     }
 
@@ -614,14 +617,15 @@ impl AnthropicSseAdapter {
         }
     }
 
-    fn process_openai_bytes(&mut self, bytes: &[u8]) -> Result<Vec<Bytes>> {
+    /// Translated frames go straight to `pending`, so output that precedes an
+    /// error in the same chunk still reaches the client.
+    fn process_openai_bytes(&mut self, bytes: &[u8]) -> Result<()> {
         if self.eof_deadline.is_some() {
             self.tail_chunks += 1;
             if self.tail_chunks > ANTHROPIC_TAIL_MAX_CHUNKS {
                 return Err(anyhow!("Upstream exceeded the response tail-drain chunk budget"));
             }
         }
-        let mut frames = Vec::new();
         for &byte in bytes {
             if self.eof_deadline.is_some() {
                 self.tail_bytes += 1;
@@ -637,10 +641,11 @@ impl AnthropicSseAdapter {
             self.line_buf.push(byte);
             if byte == b'\n' {
                 let line = std::mem::take(&mut self.line_buf);
-                frames.extend(self.process_openai_line(&line)?);
+                let frames = self.process_openai_line(&line)?;
+                self.pending.extend(frames);
             }
         }
-        Ok(frames)
+        Ok(())
     }
 
     fn process_openai_line(&mut self, line: &[u8]) -> Result<Vec<Bytes>> {
@@ -681,9 +686,9 @@ impl Stream for AnthropicSseAdapter {
                 return Poll::Ready(Some(Ok(frame)));
             }
 
-            // 2. If we are already done, finish the stream
+            // 2. If we are already done, finish the stream (with its error, if any)
             if self.state == AdapterState::Done {
-                return Poll::Ready(None);
+                return Poll::Ready(self.failed.take().map(Err));
             }
 
             // 3. Ready data/EOF/errors win over the timer, like tokio::timeout.
@@ -702,7 +707,8 @@ impl Stream for AnthropicSseAdapter {
                         Ok(frames) => self.pending.extend(frames),
                         Err(error) => {
                             self.state = AdapterState::Done;
-                            return Poll::Ready(Some(Err(error)));
+                            self.failed = Some(error);
+                            continue;
                         }
                     }
                     // Preserve graceful EOF compatibility for providers without
@@ -717,13 +723,10 @@ impl Stream for AnthropicSseAdapter {
                     return Poll::Ready(Some(Err(e)));
                 }
                 Poll::Ready(Some(Ok(bytes))) => {
-                    match self.process_openai_bytes(&bytes) {
-                        Ok(frames) => self.pending.extend(frames),
-                        Err(error) => {
-                            self.line_buf = Vec::new();
-                            self.state = AdapterState::Done;
-                            return Poll::Ready(Some(Err(error)));
-                        }
+                    if let Err(error) = self.process_openai_bytes(&bytes) {
+                        self.line_buf = Vec::new();
+                        self.state = AdapterState::Done;
+                        self.failed = Some(error);
                     }
                     // Loop back to flush pending
                 }
@@ -814,6 +817,23 @@ mod tests {
             tool_choice: None,
             stream: true,
         }
+    }
+
+    #[tokio::test]
+    async fn text_before_an_error_in_the_same_chunk_reaches_the_client() {
+        let chunk = "data: {\"choices\":[{\"index\":0,\"delta\":{\"content\":\"partial answer\"}}]}\n\nevent: error\ndata: {}\n\n";
+        let inner = futures_util::stream::iter([Ok(Bytes::from(chunk))]);
+        let mut adapter = AnthropicSseAdapter::new(Box::pin(inner), "m".into());
+        let mut text = String::new();
+        let mut error = None;
+        while let Some(item) = adapter.next().await {
+            match item {
+                Ok(bytes) => text.push_str(&String::from_utf8_lossy(&bytes)),
+                Err(e) => error = Some(e),
+            }
+        }
+        assert!(text.contains("partial answer"), "{text}");
+        assert!(error.expect("the error follows the text").to_string().contains("SSE error"));
     }
 
     #[test]

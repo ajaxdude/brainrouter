@@ -1208,7 +1208,7 @@ impl Router {
                     ("local-subs", "local · subs", None, result)
                 } else {
                     let (tag, class, slot, result) =
-                        self.route_slot(request, tracker, max_tokens, &resolution, allow_local_fallback, start, &cwd).await;
+                        self.route_slot(request, tracker, max_tokens, &resolution, allow_local_fallback && !resolution.proxy_review_strict, start, &cwd).await;
                     (tag, class, slot, result)
                 }
             }
@@ -1452,16 +1452,16 @@ impl Router {
             SlotRoute::Cloud => {
                 tracker.set(Phase::CloudWaiting, None, Some("Cloud".into()), max_tokens);
                 // Managed auto path keeps the PRD cloud→local fallback
-                // guarantee (the review-role strictness is card-scoped, not
-                // slot-scoped). With a cloud chat chain configured, a failed
-                // pick walks it before the managed local fallback.
-                let _ = allow_local_fallback;
+                // guarantee for other roles. A review keeps its caller's
+                // strictness: a strict review never lands on the local engine.
+                // With a cloud chat chain configured, a failed pick walks it
+                // before the managed local fallback.
                 let tier = decision.tier.as_str().to_string();
                 (
                     "cloud",
                     routing_cloud,
                     Some(slot_event),
-                    self.slot_cloud(started, request, resolution.role, tier.as_str()).await,
+                    self.slot_cloud(started, request, resolution.role, tier.as_str(), allow_local_fallback).await,
                 )
             }
             SlotRoute::Local => {
@@ -3003,6 +3003,14 @@ impl Router {
     /// connect failure/timeout is down). All other members defer to the
     /// dispatch-time breaker and are admitted here.
     pub async fn chain_member_ready(&self, member: &crate::roles::ModelChoice) -> bool {
+        // A hop naming no configured provider or registered model would be
+        // dispatched as another provider's passthrough id: skip it.
+        if let crate::roles::ModelChoice::Cloud { model } = member {
+            let query = crate::providers::PoolQuery::default();
+            if crate::providers::resolve_chain_hop(&self.providers.snapshot(), model.as_deref(), &query).is_err() {
+                return false;
+            }
+        }
         let Some(provider_id) = Self::qualified_provider_id(member) else {
             return true;
         };
@@ -3274,8 +3282,12 @@ impl Router {
         request: ChatCompletionRequest,
         role: Role,
         tier: &str,
+        allow_local_fallback: bool,
     ) -> Result<(ProviderResponse, RouteInfo)> {
-        if matches!(role, Role::Review) || !self.has_cloud_stand_in() {
+        if matches!(role, Role::Review) {
+            return self.route_cloud(request, allow_local_fallback, role.as_str(), None, Some(tier)).await;
+        }
+        if !self.has_cloud_stand_in() {
             return self.route_cloud(request, true, role.as_str(), None, Some(tier)).await;
         }
         // The pick gets the first-output deadline minus a reserve for the walk.

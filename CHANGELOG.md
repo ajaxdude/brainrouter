@@ -23,6 +23,14 @@ even on a GPU build; a gateway that starts while an engine from older code is ru
 stops it first and serves only once the unit is confirmed inactive and the engine port closed. The router test runs on the exact policy `apply_brainrouter_config.py`
 writes (`deploy/cpu-review/tests/applied_policy.yaml`, pinned by its Python test).
 
+Cloud chain hops (chat walk and review chain) now resolve strictly: a hop naming a disabled
+or removed provider is skipped, never passed through to another gateway as a bare model id.
+An auto review the slot sends to cloud never falls back to the local engine. The Anthropic
+shim forwards text that arrived in the same chunk as an upstream error before ending with
+that error. `apply_brainrouter_config.py` validates every file first (`--check`), rejects
+duplicate YAML keys, writes atomically and restores already-written files on failure;
+`install.sh` restores the configs if `provider add` fails.
+
 ## P5 Part B: strixite native engine operations (design `docs/design/p5-ops-redesign.md`)
 
 With `swap.mode: native`, strixite models become first-class swap-catalog residents:

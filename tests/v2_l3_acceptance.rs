@@ -3189,3 +3189,26 @@ async fn l3_provenance_on_chat_and_messages_ready_and_deferred() {
         d.stop();
     }
 }
+
+/// An `auto` review the slot sends to a dead cloud never lands on the local
+/// (resident GPU) engine: the failure surfaces, as for a cloud review card.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn l3_auto_review_routed_to_cloud_never_falls_back_locally() {
+    let _gate = suite_gate().lock().await;
+    let env = TestEnv::new("auto-review-strict");
+    let local = spawn_mock(MockCfg::default());
+    let cloud = spawn_mock(MockCfg { fail_chat_all: true, ..Default::default() });
+    let cls = spawn_mock(MockCfg { classifier: true, classifier_word: "cloud".into(), classifier_status: 200, ..Default::default() });
+    let cfg = l3_config_yaml(&local.url, &cloud.url, "ray-l3-fallback", &[], None, json!({
+        "enabled": true, "kind": "openai-compatible", "base_url": cls.url,
+        "model": "bonsai", "prompt_profile": "bonsai", "timeout_ms": 15000,
+    }));
+    let mut d = Daemon::start(&env, &cfg);
+    d.ready().await;
+    roles_set(&d, "review", "auto", None);
+    let (status, _) = chat(&d, "brainrouter/auto", Some("review"), "r3-auto-review-strict").await;
+    assert!(status >= 400, "the cloud failure surfaces, got {status}");
+    assert_eq!(local.total(), 0, "a review never hops to the local engine");
+    assert!(cloud.total() >= 1, "the slot sent it to the cloud");
+    d.stop();
+}

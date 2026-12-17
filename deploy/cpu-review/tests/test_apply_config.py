@@ -73,5 +73,25 @@ class Apply(unittest.TestCase):
         self.assertNotIn("cloud/cpu/old", twice)
         self.assertEqual(twice.count("cloud/cpu/cpu-review"), 2)
 
+class Writes(unittest.TestCase):
+    def test_a_failed_second_write_restores_the_first(self):
+        import tempfile
+        from unittest import mock
+        import apply_brainrouter_config as apply
+        tmp = tempfile.mkdtemp()
+        a, b = os.path.join(tmp, "a.yaml"), os.path.join(tmp, "b.yaml")
+        open(a, "w").write(SAMPLE); open(b, "w").write(SAMPLE)
+        real, calls = os.replace, []
+        def flaky(src, dst):
+            calls.append(dst)
+            if len(calls) == 2:
+                raise OSError("disk full")
+            real(src, dst)
+        with mock.patch.object(apply.os, "replace", flaky), self.assertRaises(SystemExit):
+            apply.main(["cpu-review", a, b])
+        self.assertEqual(open(a).read(), SAMPLE)
+        self.assertEqual(open(b).read(), SAMPLE)
+
+
 if __name__ == "__main__":
     unittest.main()
