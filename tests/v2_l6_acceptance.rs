@@ -4770,7 +4770,8 @@ async fn tenants_are_authenticated_and_budgeted_before_any_upstream_dial() {
     assert_eq!(fx.manifest.count(), 1, "served on the server's cloud route as before");
 
     // A metered tenant runs into its hard stop; the others are unaffected.
-    let metered = tenant_cli(&fx.env, &["add", "metered", "--limit-usd", "0.000001", "--warn-usd", "0", "--chain", "cloud/priced/priced-model"])["key"]
+    // $70 fits the prompt estimate (~$30 at $1/token) but not the billed exchange.
+    let metered = tenant_cli(&fx.env, &["add", "metered", "--limit-usd", "70", "--warn-usd", "0", "--chain", "cloud/priced/priced-model"])["key"]
         .as_str()
         .unwrap()
         .to_string();

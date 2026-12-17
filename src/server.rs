@@ -2869,6 +2869,11 @@ async fn await_routing<T>(
     rx: &mut tokio::sync::oneshot::Receiver<T>,
     signal: &tokio::sync::watch::Receiver<crate::router::RouteSignal>,
 ) -> RoutingWait<T> {
+    // A tenant walk is cloud-only and bounded per hop: its headers wait for
+    // the outcome, so a hard stop reached mid-walk is still a 402.
+    if crate::tenants::current().is_some() {
+        return Ok((&mut *rx).await);
+    }
     match tokio::time::timeout(L3_FAST_FAIL_WINDOW, &mut *rx).await {
         Err(elapsed) => {
             let current = *signal.borrow();
@@ -2889,6 +2894,9 @@ async fn await_cloud_walk<T>(
     rx: &mut tokio::sync::oneshot::Receiver<T>,
     signal: &mut tokio::sync::watch::Receiver<crate::router::RouteSignal>,
 ) -> Option<RoutingWait<T>> {
+    if crate::tenants::current().is_some() {
+        return Some(Ok((&mut *rx).await));
+    }
     let window_end = tokio::time::Instant::now() + L3_FAST_FAIL_WINDOW;
     let window = tokio::time::sleep_until(window_end);
     tokio::pin!(window);
@@ -6500,6 +6508,37 @@ mod tests {
         let started = tokio::time::Instant::now();
         assert!(await_routing(&mut rx, &walk_rx).await.is_err());
         assert_eq!(started.elapsed(), L3_FAST_FAIL_WINDOW);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn tenant_headers_wait_for_the_walk_outcome() {
+        use crate::router::RouteSignal;
+        let tenant = Arc::new(crate::tenants::Scope {
+            id: "acme".into(),
+            chain: Some(vec![]),
+            provider_keys: Default::default(),
+            budget: crate::tenants::Budget { window_days: 1, warn_usd: 1.0, limit_usd: 1.0 },
+            spend: Arc::new(crate::tenants::TenantSpend::in_memory()),
+            stopped: Default::default(),
+        });
+        let late = crate::router::CLOUD_CHAT_NO_LOCAL_BUDGET * 3;
+        crate::tenants::scope(Some(tenant), async move {
+            let (tx, mut rx) = tokio::sync::oneshot::channel::<u8>();
+            let (_walk_tx, walk_rx) = tokio::sync::watch::channel(RouteSignal::CloudWalk(tokio::time::Instant::now()));
+            tokio::spawn(async move {
+                tokio::time::sleep(late).await;
+                let _ = tx.send(7);
+            });
+            assert_eq!(await_routing(&mut rx, &walk_rx).await.unwrap().unwrap(), 7);
+            let (tx, mut rx) = tokio::sync::oneshot::channel::<u8>();
+            let (_walk_tx, mut walk_rx) = tokio::sync::watch::channel(RouteSignal::CloudWalk(tokio::time::Instant::now()));
+            tokio::spawn(async move {
+                tokio::time::sleep(late).await;
+                let _ = tx.send(8);
+            });
+            assert_eq!(await_cloud_walk(&mut rx, &mut walk_rx).await.expect("waited").unwrap().unwrap(), 8);
+        })
+        .await;
     }
 
     #[tokio::test(start_paused = true)]

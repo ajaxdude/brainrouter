@@ -524,7 +524,10 @@ every model in tenant chains (`0` is allowed for flat-rate). A hop that answers 
 output bills its estimated prompt: before every dial the hard stop is checked and that estimate
 is synced to the ledger under one lock (no dial if either fails); it is refunded only on a 4xx
 refusal (not 408), and for a served exchange the meter replaces it with the bill in one write. A tenant whose walk
-reaches its hard stop gets 402 `tenant_budget_exhausted`. Spend on a tenant's own key is not counted against the provider's
+reaches its hard stop (or whose prompt estimate exceeds what is left) gets 402
+`tenant_budget_exhausted`: tenant responses hold their headers until the walk resolves.
+OpenAI-format hops are asked for `stream_options.include_usage`, so tenants get a final
+usage chunk and are billed for tokens the stream does not show. Spend on a tenant's own key is not counted against the provider's
 `monthly_budget_usd` (nor stopped by it), and a tenant's refused key opens only that tenant's breaker. The hard
 stop is checked when a request arrives, so requests already in flight can overshoot it.
 Expose only `/v1/chat/completions` and `/v1/messages` to tenants; the dashboard, `/api/*`

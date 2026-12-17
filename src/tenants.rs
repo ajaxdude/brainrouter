@@ -379,25 +379,30 @@ impl TenantSpend {
     /// and on disk (or rolled back) before it returns, under one lock.
     pub fn reserve(&self, tenant: &str, usd: f64, budget: &Budget) -> Result<Reservation, Refusal> {
         let mut ledger = self.ledger.lock().unwrap_or_else(|e| e.into_inner());
-        // Nothing dials while disk is behind memory, a free hop included.
-        if self.dirty.load(std::sync::atomic::Ordering::SeqCst) && self.persist(&ledger).is_err() {
+        // Nothing dials unless disk is durably at memory, a free hop included.
+        if self.dirty.load(std::sync::atomic::Ordering::SeqCst) && (self.persist(&ledger).is_err() || self.dirty.load(std::sync::atomic::Ordering::SeqCst)) {
             return Err(Refusal::Unavailable);
         }
-        if window_spend(&ledger, tenant, budget.window_days) >= budget.limit_usd {
+        let reservation = Reservation { day: day(0), usd: if usd.is_finite() && usd > 0.0 { usd } else { 0.0 } };
+        // The prompt alone must fit what is left.
+        if window_spend(&ledger, tenant, budget.window_days) + reservation.usd > budget.limit_usd {
             return Err(Refusal::BudgetExhausted);
         }
-        let reservation = Reservation { day: day(0), usd: if usd.is_finite() && usd > 0.0 { usd } else { 0.0 } };
         if reservation.usd == 0.0 {
             return Ok(reservation);
         }
         bump(&mut ledger, tenant, &reservation.day, reservation.usd);
-        if let Err(error) = self.persist(&ledger) {
-            // Never dialed: the charge must not land on a later retry.
-            bump(&mut ledger, tenant, &reservation.day, -reservation.usd);
-            tracing::warn!(tenant, error = %format!("{error:#}"), "tenant spend reservation not durable");
-            return Err(Refusal::Unavailable);
+        match self.persist(&ledger) {
+            Ok(()) if !self.dirty.load(std::sync::atomic::Ordering::SeqCst) => Ok(reservation),
+            // Published but not synced: it stays billed, the hop is not dialed.
+            Ok(()) => Err(Refusal::Unavailable),
+            Err(error) => {
+                // Never published or dialed: the charge must not land on a retry.
+                bump(&mut ledger, tenant, &reservation.day, -reservation.usd);
+                tracing::warn!(tenant, error = %format!("{error:#}"), "tenant spend reservation not durable");
+                Err(Refusal::Unavailable)
+            }
         }
-        Ok(reservation)
     }
 
     pub fn record(&self, tenant: &str, usd: f64) -> Result<()> {
@@ -585,6 +590,10 @@ mod tests {
         assert_eq!(spend.spent("acme", 1), 0.5, "today's bucket is untouched");
         assert_eq!(spend.spent("acme", 2), 0.5);
         assert_eq!(spend.reserve("acme", 1.0, &Budget { window_days: 1, warn_usd: 0.1, limit_usd: 0.5 }).err(), Some(Refusal::BudgetExhausted));
+        let fresh = TenantSpend::in_memory();
+        let tight = Budget { window_days: 1, warn_usd: 0.5, limit_usd: 1.0 };
+        assert_eq!(fresh.reserve("acme", 2.0, &tight).err(), Some(Refusal::BudgetExhausted), "a prompt past what is left");
+        assert!(fresh.reserve("acme", 0.5, &tight).is_ok());
     }
 
     #[test]

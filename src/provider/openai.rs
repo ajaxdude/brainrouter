@@ -92,6 +92,9 @@ impl OpenAiProvider {
         {
             // Force streaming mode
             request.stream = Some(true);
+            if crate::tenants::current().is_some() {
+                request_usage(&mut request);
+            }
 
             // Operator failover drill (off unless its file exists).
             use crate::provider::fault_inject as drill;
@@ -265,5 +268,32 @@ impl Provider for OpenAiProvider {
 
     fn name(&self) -> &str {
         &self.name
+    }
+}
+
+/// Ask the upstream for its token usage (`stream_options.include_usage`), so
+/// a tenant is billed for tokens the stream itself does not show.
+fn request_usage(request: &mut ChatCompletionRequest) {
+    if !request.extra.is_object() {
+        request.extra = serde_json::json!({});
+    }
+    let options = &mut request.extra["stream_options"];
+    if !options.is_object() {
+        *options = serde_json::json!({});
+    }
+    options["include_usage"] = serde_json::Value::Bool(true);
+}
+
+#[cfg(test)]
+mod usage_tests {
+    #[test]
+    fn tenant_requests_ask_for_usage_and_keep_other_stream_options() {
+        let mut request: crate::types::ChatCompletionRequest = serde_json::from_value(serde_json::json!({
+            "model": "m", "messages": [], "stream_options": {"continuous_usage_stats": true}
+        }))
+        .unwrap();
+        super::request_usage(&mut request);
+        let body = serde_json::to_value(&request).unwrap();
+        assert_eq!(body["stream_options"], serde_json::json!({"continuous_usage_stats": true, "include_usage": true}));
     }
 }

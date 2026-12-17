@@ -3568,10 +3568,16 @@ async fn a_tenant_reservation_holds_until_billed_and_stops_at_the_limit() {
 
     // The hard stop is checked before every dial: a dead hop's retained
     // charge crossing the limit keeps the next hop from dialing.
-    let mut capped = tenant("acme", Some(&["cloud/pricedempty/m", "cloud/deep/m"]), &[]);
-    Arc::get_mut(&mut capped).unwrap().budget.limit_usd = 1e-9;
+    let empty = || vec![priced("pricedempty", format!("{}/empty/v1", fleet_srv.url))];
+    let probe = tenant("acme", Some(&["cloud/pricedempty/m"]), &[]);
     let (health, budget) = new();
-    let run = tenant_chat(&fleet_srv, Some(capped.clone()), "cloud", false, &[], vec![priced("pricedempty", format!("{}/empty/v1", fleet_srv.url))], health, budget).await;
+    tenant_chat(&fleet_srv, Some(probe.clone()), "cloud", false, &[], empty(), health, budget).await;
+    let one_prompt = probe.spend.spent("acme", 1);
+    assert!(one_prompt > 0.0);
+    let mut capped = tenant("acme", Some(&["cloud/pricedempty/m", "cloud/deep/m"]), &[]);
+    Arc::get_mut(&mut capped).unwrap().budget.limit_usd = 1.5 * one_prompt;
+    let (health, budget) = new();
+    let run = tenant_chat(&fleet_srv, Some(capped.clone()), "cloud", false, &[], empty(), health, budget).await;
     assert!(run.result.is_err());
     assert!(capped.stopped.load(std::sync::atomic::Ordering::SeqCst), "the walk reports the hard stop (402)");
     assert_eq!(paths(&run.calls), vec!["/empty/v1/chat/completions"], "the next hop is not dialed past the stop");
