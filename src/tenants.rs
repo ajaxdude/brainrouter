@@ -203,8 +203,10 @@ pub enum Refusal {
     BudgetExhausted,
     /// No tenant header while `tenancy.required` is on.
     Required,
-    /// The registry cannot be read: tenant traffic fails closed.
+    /// The registry or spend ledger cannot be read: tenant traffic fails closed.
     Unavailable,
+    /// Tenant traffic is not served on the LAN federation listener.
+    LanUnsupported,
 }
 
 impl Refusal {
@@ -214,6 +216,7 @@ impl Refusal {
             Refusal::Disabled => 403,
             Refusal::BudgetExhausted => 402,
             Refusal::Unavailable => 503,
+            Refusal::LanUnsupported => 403,
         }
     }
 
@@ -224,6 +227,7 @@ impl Refusal {
             Refusal::BudgetExhausted => "tenant_budget_exhausted",
             Refusal::Required => "tenant_required",
             Refusal::Unavailable => "tenant_registry_unavailable",
+            Refusal::LanUnsupported => "tenant_lan_unsupported",
         }
     }
 
@@ -234,6 +238,7 @@ impl Refusal {
             Refusal::BudgetExhausted => "this tenant has reached its spend limit for the current window",
             Refusal::Required => "this server requires the X-Brainrouter-Tenant header and the tenant key",
             Refusal::Unavailable => "the tenant registry is unavailable; try again later",
+            Refusal::LanUnsupported => "tenant inference is not served on the LAN listener",
         }
     }
 }
@@ -266,6 +271,9 @@ struct SpendLedger {
 pub struct TenantSpend {
     path: Option<PathBuf>,
     ledger: Mutex<SpendLedger>,
+    /// The ledger file could not be read at boot: tenant traffic is refused
+    /// (and the file never overwritten) rather than metered from zero.
+    unavailable: bool,
 }
 
 fn day(offset_days: i64) -> String {
@@ -279,11 +287,24 @@ impl TenantSpend {
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => SpendLedger::default(),
             Err(error) => return Err(error).with_context(|| format!("reading {}", path.display())),
         };
-        Ok(Self { path: Some(path), ledger: Mutex::new(ledger) })
+        Ok(Self { path: Some(path), ledger: Mutex::new(ledger), unavailable: false })
+    }
+
+    /// [`Self::load`], or a ledger that refuses tenant traffic when the file
+    /// cannot be read, so untenanted serving still boots.
+    pub fn load_or_unavailable(path: PathBuf) -> Self {
+        Self::load(path).unwrap_or_else(|error| {
+            tracing::error!(error = %format!("{error:#}"), "tenant spend ledger unreadable; tenant requests will be refused");
+            Self { path: None, ledger: Mutex::new(SpendLedger::default()), unavailable: true }
+        })
     }
 
     pub fn in_memory() -> Self {
-        Self { path: None, ledger: Mutex::new(SpendLedger::default()) }
+        Self { path: None, ledger: Mutex::new(SpendLedger::default()), unavailable: false }
+    }
+
+    pub fn available(&self) -> bool {
+        !self.unavailable
     }
 
     /// Spend over the last `window_days` UTC days, today included.
@@ -297,16 +318,15 @@ impl TenantSpend {
         if !(usd.is_finite() && usd > 0.0) {
             return Ok(());
         }
-        let bytes = {
-            let mut ledger = self.ledger.lock().unwrap_or_else(|e| e.into_inner());
-            let days = ledger.tenants.entry(tenant.to_string()).or_default();
-            *days.entry(day(0)).or_insert(0.0) += usd;
-            let oldest = day(i64::from(MAX_WINDOW_DAYS));
-            days.retain(|d, _| *d >= oldest);
-            serde_json::to_vec_pretty(&*ledger)?
-        };
+        // The write happens under the lock, so snapshots land in order and an
+        // older one never renames over a newer one.
+        let mut ledger = self.ledger.lock().unwrap_or_else(|e| e.into_inner());
+        let days = ledger.tenants.entry(tenant.to_string()).or_default();
+        *days.entry(day(0)).or_insert(0.0) += usd;
+        let oldest = day(i64::from(MAX_WINDOW_DAYS));
+        days.retain(|d, _| *d >= oldest);
         if let Some(path) = &self.path {
-            crate::plugins::store::atomic_write_0600(path, &bytes)
+            crate::plugins::store::atomic_write_0600(path, &serde_json::to_vec_pretty(&*ledger)?)
                 .with_context(|| format!("writing {}", path.display()))?;
         }
         Ok(())
@@ -471,6 +491,38 @@ mod tests {
         assert_eq!(budget_state(&budget, 0.5), "ok");
         assert_eq!(budget_state(&budget, 1.0), "warn");
         assert_eq!(budget_state(&budget, 2.0), "stopped");
+    }
+
+    #[test]
+    fn concurrent_accruals_all_reach_the_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join(SPEND_FILE);
+        let spend = Arc::new(TenantSpend::load(path.clone()).unwrap());
+        let threads: Vec<_> = (0..8)
+            .map(|t| {
+                let spend = Arc::clone(&spend);
+                std::thread::spawn(move || {
+                    for _ in 0..40 {
+                        spend.record(if t % 2 == 0 { "a" } else { "b" }, 0.25).unwrap();
+                    }
+                })
+            })
+            .collect();
+        threads.into_iter().for_each(|t| t.join().unwrap());
+        let reloaded = TenantSpend::load(path).unwrap();
+        assert_eq!((reloaded.spent("a", 1), reloaded.spent("b", 1)), (40.0, 40.0), "no snapshot rolled spend back");
+    }
+
+    #[test]
+    fn an_unreadable_ledger_refuses_tenants_and_is_never_overwritten() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join(SPEND_FILE);
+        std::fs::write(&path, "{not json").unwrap();
+        let spend = TenantSpend::load_or_unavailable(path.clone());
+        assert!(!spend.available());
+        spend.record("a", 1.0).unwrap();
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "{not json");
+        assert!(TenantSpend::load_or_unavailable(dir.path().join("absent.json")).available());
     }
 
     #[tokio::test]

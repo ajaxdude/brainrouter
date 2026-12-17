@@ -3218,6 +3218,50 @@ fn tenant(id: &str, chain: Option<&[&str]>, keys: &[(&str, &str)]) -> Arc<brainr
     })
 }
 
+#[tokio::test]
+async fn a_tenant_on_the_default_chain_never_dials_an_unpriced_hop() {
+    let fleet_srv = MockFleet::start().await;
+    let scope = tenant("acme", None, &[]);
+    // The server's chain: the unpriced `auto` gateway, then priced `deep`.
+    let run = tenant_chat(&fleet_srv, Some(scope.clone()), "cloud", false, &["cloud/deep/m"], vec![], Arc::new(HealthTracker::new()), Arc::new(brainrouter::provider_budget::ProviderBudget::in_memory())).await;
+    assert_eq!(run.result.unwrap().1.provider.as_deref(), Some("deep"));
+    assert_eq!(paths(&run.calls), vec!["/deep/v1/chat/completions"], "an unmetered hop is never dialed for a tenant");
+    assert!(scope.spend.spent("acme", 1) > 0.0);
+}
+
+#[tokio::test]
+async fn a_tenants_own_key_is_not_held_to_the_operator_budget() {
+    std::env::set_var("BR_TENANT_TEST_STOP_KEY", "sk-stop");
+    let fleet_srv = MockFleet::start().await;
+    let budget = Arc::new(brainrouter::provider_budget::ProviderBudget::in_memory());
+    let mut capped = priced("capped", format!("{}/deep/v1", fleet_srv.url));
+    capped.monthly_budget_usd = Some(0.5);
+    capped.budget_mode = BudgetMode::Stop;
+    budget.record("capped", 1.0, false, 1, 1).unwrap();
+    let scope = tenant("acme", Some(&["cloud/capped/m"]), &[("capped", "env:BR_TENANT_TEST_STOP_KEY")]);
+    let run = tenant_chat(&fleet_srv, Some(scope), "cloud", false, &[], vec![capped.clone()], Arc::new(HealthTracker::new()), budget.clone()).await;
+    assert_eq!(run.result.expect("served on the tenant's own key").1.provider.as_deref(), Some("capped"));
+    // On the shared key the operator's stop still holds.
+    let run = tenant_chat(&fleet_srv, Some(tenant("beta", Some(&["cloud/capped/m"]), &[])), "cloud", false, &[], vec![capped], Arc::new(HealthTracker::new()), budget).await;
+    assert!(run.result.is_err());
+    assert!(run.calls.is_empty(), "refused before the dial: {:?}", run.calls);
+}
+
+#[tokio::test]
+async fn a_hop_that_dies_before_output_still_bills_the_tenant_its_prompt() {
+    let fleet_srv = MockFleet::start().await;
+    let extra = || vec![priced("pricedempty", format!("{}/empty/v1", fleet_srv.url))];
+    let clean = tenant("acme", Some(&["cloud/deep/m"]), &[]);
+    tenant_chat(&fleet_srv, Some(clean.clone()), "cloud", false, &[], extra(), Arc::new(HealthTracker::new()), Arc::new(brainrouter::provider_budget::ProviderBudget::in_memory())).await.result.unwrap();
+    let failed_first = tenant("acme", Some(&["cloud/pricedempty/m", "cloud/deep/m"]), &[]);
+    let run = tenant_chat(&fleet_srv, Some(failed_first.clone()), "cloud", false, &[], extra(), Arc::new(HealthTracker::new()), Arc::new(brainrouter::provider_budget::ProviderBudget::in_memory())).await;
+    assert_eq!(run.result.unwrap().1.provider.as_deref(), Some("deep"));
+    assert!(
+        failed_first.spend.spent("acme", 1) > clean.spend.spent("acme", 1),
+        "the dead hop's prompt is billed on top of the serving hop"
+    );
+}
+
 fn priced(id: &str, url: String) -> ProviderRecord {
     let mut record = record(id, url);
     record.models = vec![serde_json::from_value(json!({"id": "m", "price": {"in": 1000.0, "out": 1000.0}})).unwrap()];
@@ -3250,8 +3294,8 @@ async fn tenant_chat(
     gateway.auto = true;
     let mut records = vec![
         gateway,
-        record("deep", format!("{}/deep/v1", fleet_srv.url)),
-        record("down", format!("{}/down/v1", fleet_srv.url)),
+        priced("deep", format!("{}/deep/v1", fleet_srv.url)),
+        priced("down", format!("{}/down/v1", fleet_srv.url)),
     ];
     records.extend(extra);
     let providers = Arc::new(ProviderStore::in_memory_with(records));
@@ -3288,14 +3332,14 @@ async fn a_tenant_routes_only_on_its_own_chain() {
     let fleet_srv = MockFleet::start().await;
     let health = Arc::new(HealthTracker::new());
     let budget = Arc::new(brainrouter::provider_budget::ProviderBudget::in_memory());
-    let scope = tenant("acme", Some(&["cloud/deep/deepseek-v4"]), &[]);
-    let run = tenant_chat(&fleet_srv, Some(scope), "cloud", false, &["cloud/down/x"], vec![], health.clone(), budget.clone()).await;
+    let scope = tenant("acme", Some(&["cloud/deep/m"]), &[]);
+    let run = tenant_chat(&fleet_srv, Some(scope), "cloud", false, &["cloud/down/m"], vec![], health.clone(), budget.clone()).await;
     let (_, info) = run.result.expect("the tenant's chain serves the chat");
     assert_eq!(info.provider.as_deref(), Some("deep"));
     assert_eq!(paths(&run.calls), vec!["/deep/v1/chat/completions"], "no server-chain hop is dialed");
 
     // Whatever model it names, a tenant still walks only its own chain.
-    let scope = tenant("acme", Some(&["cloud/deep/deepseek-v4"]), &[]);
+    let scope = tenant("acme", Some(&["cloud/deep/m"]), &[]);
     let run = tenant_chat(&fleet_srv, Some(scope), "default-local", true, &[], vec![], health, budget).await;
     run.result.expect("served on the tenant chain");
     assert_eq!(paths(&run.calls), vec!["/deep/v1/chat/completions"]);
@@ -3308,12 +3352,12 @@ async fn a_tenant_never_runs_on_a_local_engine() {
     let budget = Arc::new(brainrouter::provider_budget::ProviderBudget::in_memory());
     // Default chain (the server's): the spent gateway, then a dead member,
     // with the server's local hop on. The tenant must not reach it.
-    let run = tenant_chat(&fleet_srv, Some(tenant("acme", None, &[])), "cloud", true, &["cloud/down/x"], vec![], health.clone(), budget.clone()).await;
+    let run = tenant_chat(&fleet_srv, Some(tenant("acme", None, &[])), "cloud", true, &["cloud/down/m"], vec![], health.clone(), budget.clone()).await;
     assert!(run.result.is_err(), "every cloud hop failed and no local hop ran");
-    assert_eq!(paths(&run.calls), vec!["/limited/v1/chat/completions", "/down/v1/chat/completions"]);
+    assert_eq!(paths(&run.calls), vec!["/down/v1/chat/completions"], "the unpriced gateway is not dialed either");
 
     // The same request without a tenant keeps today's local hop.
-    let run = tenant_chat(&fleet_srv, None, "cloud", true, &["cloud/down/x"], vec![], health, budget).await;
+    let run = tenant_chat(&fleet_srv, None, "cloud", true, &["cloud/down/m"], vec![], health, budget).await;
     let (_, info) = run.result.expect("the local hop serves an untenanted chat");
     assert_eq!(info.effective_provider.as_deref(), Some("llama-swap"));
 }
@@ -3325,9 +3369,9 @@ async fn a_tenant_dials_with_its_own_provider_key_and_breaker() {
     let fleet_srv = MockFleet::start().await;
     let health = Arc::new(HealthTracker::new());
     let budget = Arc::new(brainrouter::provider_budget::ProviderBudget::in_memory());
-    let mut byo = record("byo", format!("{}/byo-acme/v1", fleet_srv.url));
+    let mut byo = priced("byo", format!("{}/byo-acme/v1", fleet_srv.url));
     byo.credential_id = Some("env:BR_TENANT_TEST_SHARED_KEY".into());
-    let mut refused = record("byo401", format!("{}/http401/v1", fleet_srv.url));
+    let mut refused = priced("byo401", format!("{}/http401/v1", fleet_srv.url));
     refused.credential_id = Some("env:BR_TENANT_TEST_SHARED_KEY".into());
     let extra = || vec![byo.clone(), refused.clone()];
     let keys: &[(&str, &str)] = &[("byo", "env:BR_TENANT_TEST_ACME_KEY"), ("byo401", "env:BR_TENANT_TEST_ACME_KEY")];
@@ -3343,7 +3387,7 @@ async fn a_tenant_dials_with_its_own_provider_key_and_breaker() {
 
     // The tenant's own key is refused: it fails over, and only the tenant's
     // breaker for that provider opens.
-    let scope = tenant("acme", Some(&["cloud/byo401/m", "cloud/deep/deepseek-v4"]), keys);
+    let scope = tenant("acme", Some(&["cloud/byo401/m", "cloud/deep/m"]), keys);
     let run = tenant_chat(&fleet_srv, Some(scope), "cloud", false, &[], extra(), health.clone(), budget).await;
     assert_eq!(run.result.unwrap().1.provider.as_deref(), Some("deep"));
     assert_eq!(health.state("byo401"), "healthy", "a tenant's refused key never cools the shared provider");

@@ -2359,8 +2359,11 @@ impl Router {
         let price = record
             .models
             .iter()
-            .find(|m| m.id == resolved.model)
+            .find(|m| m.id == resolved.model || m.alias.as_deref() == Some(resolved.model.as_str()))
             .and_then(|m| m.price);
+        let tenant = crate::tenants::current();
+        // A tenant dialing on its own key pays the provider itself.
+        let byo = tenant.as_ref().is_some_and(|t| t.provider_keys.contains_key(&record.id));
         let budget_event = self.budget_event(&record);
 
         let mut primary_error: Option<String> = None;
@@ -2369,9 +2372,18 @@ impl Router {
         // Decided before any dial: the primary was skipped because its breaker
         // was already open, not because this request failed and opened it.
         let mut skipped_open_breaker = false;
-        if self
-            .budget
-            .stop_exhausted(&record.id, record.monthly_budget_usd, record.budget_mode)
+        if tenant.is_some() && price.is_none() {
+            // Tenant spend must be metered: a hop with no price for this
+            // model (a gateway `auto`, an unpriced model) is never dialed.
+            warn!(provider = %record.id, model = %resolved.model, "no price for this model; not dialed for a tenant");
+            primary_error = Some(format!(
+                "provider `{}` has no price for `{}`; refused before dispatch for a metered tenant",
+                record.id, resolved.model
+            ));
+        } else if !byo
+            && self
+                .budget
+                .stop_exhausted(&record.id, record.monthly_budget_usd, record.budget_mode)
         {
             warn!(
                 provider = %record.id,
@@ -2473,6 +2485,15 @@ impl Router {
                         }
                         ManifestPeek::Failed(error) => {
                             warn!(provider = %record.id, error = %error, "Provider stream failed before output, falling back");
+                            // The upstream took the request and may bill its
+                            // prompt: the tenant pays the estimated input.
+                            if let Some(tenant) = &tenant {
+                                let bytes = serde_json::to_vec(&request).map(|v| v.len()).unwrap_or(0);
+                                let cost = crate::provider_budget::cost_of(price, crate::provider_budget::estimate_tokens(bytes), 0);
+                                if let Err(error) = tenant.spend.record(&tenant.id, cost) {
+                                    warn!(tenant = %tenant.id, %error, "tenant spend accrual failed");
+                                }
+                            }
                             self.health.report_failure(&record.id);
                             primary_error = Some(error.to_string());
                             primary_transient = true;
@@ -2497,11 +2518,10 @@ impl Router {
 
         if let Some(stream) = accepted {
             let request_bytes = serde_json::to_vec(&request).map(|v| v.len()).unwrap_or(0);
-            let tenant = crate::tenants::current();
             let meter = MeterPlan {
                 provider_id: record.id.clone(),
                 health_id: crate::tenants::health_key(&record.id),
-                byo: tenant.as_ref().is_some_and(|t| t.provider_keys.contains_key(&record.id)),
+                byo,
                 tenant: tenant.map(|t| (Arc::clone(&t.spend), t.id.clone())),
                 price,
                 request_bytes,
@@ -2670,7 +2690,12 @@ impl Router {
             approx_tokens,
             needs_tools,
             tier: tier.and_then(crate::providers::ModelTier::parse),
-            over_budget: self.budget.stop_excluded(&records),
+            over_budget: {
+                // A tenant's own key is not held to the operator's budget.
+                let mut over = self.budget.stop_excluded(&records);
+                over.retain(|id| crate::tenants::provider_key(id).is_none());
+                over
+            },
             // A review's pool pick never lands on the triage model.
             never: if review_traffic() { self.triage_identity().into_iter().collect() } else { Vec::new() },
         }

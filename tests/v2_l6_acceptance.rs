@@ -4724,15 +4724,22 @@ fn refusal_type(body: &str) -> String {
 async fn tenants_are_authenticated_and_budgeted_before_any_upstream_dial() {
     let _gate = gate().await;
     let env = TestEnv::new("tenants");
-    let rich = tenant_cli(&env, &["add", "rich", "--limit-usd", "100"])["key"].as_str().unwrap().to_string();
-    let broke = tenant_cli(&env, &["add", "broke", "--limit-usd", "1"])["key"].as_str().unwrap().to_string();
-    let off = tenant_cli(&env, &["add", "off", "--limit-usd", "100"])["key"].as_str().unwrap().to_string();
+    // Tenant chains name a priced provider: tenant spend is always metered.
+    let add = |id: &str, limit: &str| {
+        tenant_cli(&env, &["add", id, "--limit-usd", limit, "--chain", "cloud/priced/priced-model"])["key"].as_str().unwrap().to_string()
+    };
+    // The fixture price is $1/token: `rich` never nears its limit.
+    let rich = add("rich", "1000000000");
+    let broke = add("broke", "1");
+    let off = add("off", "1000000000");
     assert_eq!(tenant_cli(&env, &["disable", "off"]), json!({"tenant": "off", "disabled": true}));
     // `broke` already spent past its limit today (the ledger outlives restarts).
     let today = chrono::Utc::now().format("%Y-%m-%d").to_string();
     fs::write(env.state_dir().join("tenant_spend.json"), json!({"tenants": {"broke": {today: 5.0}}}).to_string()).unwrap();
     let mut fx = fixture_with_env(env, "tenants", true).await;
-    let dials = |fx: &Fixture| fx.manifest.count() + fx.local.count();
+    let mock = MockGateway::spawn(MockCfg::default());
+    provider_added(&fx.d, budgeted_provider("priced", &mock.url, "warn", 1000.0)).await;
+    let dials = |fx: &Fixture| fx.manifest.count() + fx.local.count() + mock.count();
 
     for (path, tenant, status, kind) in [
         ("/v1/chat/completions", ("rich", "brt_not-the-key"), 401, "tenant_unauthorized"),
@@ -4750,16 +4757,15 @@ async fn tenants_are_authenticated_and_budgeted_before_any_upstream_dial() {
     let (status, badge, body) = tenant_post(&fx.d, "/v1/chat/completions", Some(("rich", &rich))).await;
     assert_eq!(status, 200, "{body}");
     assert_eq!(badge.as_deref(), Some("ok"));
-    assert_eq!((fx.manifest.count(), fx.local.count()), (1, 0), "served on the cloud chain, never locally");
+    assert_eq!((mock.count(), fx.manifest.count(), fx.local.count()), (1, 0, 0), "served on the tenant chain, never locally");
 
     // No tenant header: today's single-tenant behavior, no badge.
     let (status, badge, body) = tenant_post(&fx.d, "/v1/chat/completions", None).await;
     assert_eq!(status, 200, "{body}");
     assert_eq!(badge, None);
+    assert_eq!(fx.manifest.count(), 1, "served on the server's cloud route as before");
 
     // A metered tenant runs into its hard stop; the others are unaffected.
-    let mock = MockGateway::spawn(MockCfg::default());
-    provider_added(&fx.d, budgeted_provider("priced", &mock.url, "warn", 1000.0)).await;
     let metered = tenant_cli(&fx.env, &["add", "metered", "--limit-usd", "0.000001", "--warn-usd", "0", "--chain", "cloud/priced/priced-model"])["key"]
         .as_str()
         .unwrap()
@@ -4767,7 +4773,7 @@ async fn tenants_are_authenticated_and_budgeted_before_any_upstream_dial() {
     let (status, badge, body) = tenant_post(&fx.d, "/v1/chat/completions", Some(("metered", &metered))).await;
     assert_eq!(status, 200, "{body}");
     assert_eq!(badge.as_deref(), Some("warn"));
-    assert_eq!(mock.count(), 1, "the tenant's own chain served it");
+    assert_eq!(mock.count(), 2, "the tenant's own chain served it");
     let report = poll_until("the tenant's spend lands in the ledger", 10, || async {
         let report = tenant_cli(&fx.env, &["spend", "metered"]);
         (report["tenants"][0]["state"] == "stopped").then_some(report)
@@ -4777,7 +4783,7 @@ async fn tenants_are_authenticated_and_budgeted_before_any_upstream_dial() {
     assert_eq!(mode_of(&fx.env.state_dir().join("tenant_spend.json")), 0o600);
     let (status, _, body) = tenant_post(&fx.d, "/v1/chat/completions", Some(("metered", &metered))).await;
     assert_eq!((status, refusal_type(&body).as_str()), (402, "tenant_budget_exhausted"));
-    assert_eq!(mock.count(), 1, "the stopped tenant is refused before the dial");
+    assert_eq!(mock.count(), 2, "the stopped tenant is refused before the dial");
     let (status, _, body) = tenant_post(&fx.d, "/v1/chat/completions", Some(("rich", &rich))).await;
     assert_eq!(status, 200, "another tenant is unaffected: {body}");
 
@@ -4799,9 +4805,63 @@ async fn tenancy_required_refuses_untenanted_inference() {
         assert_eq!((status, refusal_type(&body).as_str()), (401, "tenant_required"), "{path}: {body}");
     }
     assert_eq!(fx.manifest.count() + fx.local.count(), 0);
-    let key = tenant_cli(&fx.env, &["add", "acme", "--limit-usd", "10"])["key"].as_str().unwrap().to_string();
+    let mock = MockGateway::spawn(MockCfg::default());
+    provider_added(&fx.d, budgeted_provider("priced", &mock.url, "warn", 1000.0)).await;
+    let key = tenant_cli(&fx.env, &["add", "acme", "--limit-usd", "1000000000", "--chain", "cloud/priced/priced-model"])["key"].as_str().unwrap().to_string();
     let (status, badge, body) = tenant_post(&fx.d, "/v1/chat/completions", Some(("acme", &key))).await;
     assert_eq!(status, 200, "{body}");
     assert_eq!(badge.as_deref(), Some("ok"));
     fx.d.stop();
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn an_unreadable_tenant_ledger_refuses_tenants_but_serves_everyone_else() {
+    let _gate = gate().await;
+    let env = TestEnv::new("tenant-ledger");
+    let key = tenant_cli(&env, &["add", "acme", "--limit-usd", "10"])["key"].as_str().unwrap().to_string();
+    fs::write(env.state_dir().join("tenant_spend.json"), "{torn").unwrap();
+    let mut fx = fixture_with_env(env, "tenant-ledger", true).await;
+    let (status, _, body) = tenant_post(&fx.d, "/v1/chat/completions", None).await;
+    assert_eq!(status, 200, "untenanted serving is unaffected: {body}");
+    let (status, _, body) = tenant_post(&fx.d, "/v1/chat/completions", Some(("acme", &key))).await;
+    assert_eq!((status, refusal_type(&body).as_str()), (503, "tenant_registry_unavailable"));
+    assert_eq!(fs::read_to_string(fx.env.state_dir().join("tenant_spend.json")).unwrap(), "{torn");
+    fx.d.stop();
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn tenant_inference_is_never_served_on_the_lan_listener() {
+    let _gate = gate().await;
+    for required in [false, true] {
+        let env = TestEnv::new("tenant-lan");
+        seed_store_credential(&env, "lan-token", L6_LAN_TOKEN);
+        let local = MockGateway::spawn(MockCfg { models: vec!["ray-l6-local".into(), "ray-l6-fallback".into()], ..Default::default() });
+        let manifest = MockGateway::spawn(MockCfg::default());
+        let lan_addr = reserved_addr();
+        let mut cfg = lan_config(&local.url, &manifest.url, true, &lan_addr, "lan-token", vec!["ray-l6-local"], 20, 4);
+        if required {
+            cfg.push_str("tenancy:\n  required: true\n");
+        }
+        let mut d = Daemon::start(&env, &cfg);
+        d.ready_cited("tenant LAN fixture").await;
+        let lan_url = format!("http://{lan_addr}");
+        wait_lan_ready(&d.client, &lan_url, L6_LAN_TOKEN).await;
+        for path in ["/v1/chat/completions", "/v1/messages"] {
+            let mut req = d
+                .client
+                .post(format!("{lan_url}{path}"))
+                .header("Authorization", format!("Bearer {L6_LAN_TOKEN}"))
+                .json(&json!({"model": "ray-l6-local", "max_tokens": 8, "messages": [{"role": "user", "content": "hi"}], "stream": true}));
+            if !required {
+                req = req.header("X-Brainrouter-Tenant", "acme");
+            }
+            let resp = req.send().await.unwrap();
+            let status = resp.status().as_u16();
+            let body = resp.text().await.unwrap();
+            let want = if required { (401, "tenant_required") } else { (403, "tenant_lan_unsupported") };
+            assert_eq!((status, refusal_type(&body).as_str()), want, "{path} required={required}: {body}");
+        }
+        assert_eq!(local.count() + manifest.count(), 0, "refused before any dial");
+        d.stop();
+    }
 }

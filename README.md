@@ -494,7 +494,10 @@ A request that carries `X-Brainrouter-Tenant: <id>` must also carry that tenant'
 local engine, whatever model it names), dials with the tenant's own provider keys where it
 has them, and accrues the tenant's rolling USD spend. Refusals happen before any upstream
 call, with `{"error":{"type":...}}`: 401 `tenant_unauthorized` (unknown tenant or wrong
-key), 403 `tenant_disabled`, 402 `tenant_budget_exhausted`, 503 `tenant_registry_unavailable`.
+key), 403 `tenant_disabled`, 402 `tenant_budget_exhausted`, 503 `tenant_registry_unavailable`
+(registry or spend ledger unreadable; untenanted traffic keeps serving). The LAN listener
+never serves tenant inference (403 `tenant_lan_unsupported`; all LAN inference is refused
+under `tenancy.required`).
 Served responses carry `x-brainrouter-tenant-budget: ok|warn`. Requests without the header
 behave exactly as before unless `tenancy: {required: true}` is set, which refuses them with
 401 `tenant_required`.
@@ -509,9 +512,11 @@ brainrouter tenant spend [acme]       # {"tenants":[{"tenant","disabled","window
 
 The CLI edits `$XDG_STATE_HOME/brainrouter/tenants.json` (0600, key hashes only) directly;
 changes apply on the next request. The service keeps per-tenant UTC-day spend in
-`tenant_spend.json`. Spend is the provider model's `price` x tokens, so a provider without a
-price meters $0; spend on a tenant's own key is not counted against the provider's
-`monthly_budget_usd`, and a tenant's refused key opens only that tenant's breaker. The hard
+`tenant_spend.json`. Spend is the provider model's `price` x tokens, and a tenant hop whose
+model has no `price` (a gateway `auto`, an unpriced model) is never dialed for a tenant: price
+every model in tenant chains (`0` is allowed for flat-rate). A hop that answers and dies before
+output bills its estimated prompt. Spend on a tenant's own key is not counted against the provider's
+`monthly_budget_usd` (nor stopped by it), and a tenant's refused key opens only that tenant's breaker. The hard
 stop is checked when a request arrives, so requests already in flight can overshoot it.
 Expose only `/v1/chat/completions` and `/v1/messages` to tenants; the dashboard, `/api/*`
 and `/review` are not tenant-scoped.

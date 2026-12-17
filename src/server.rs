@@ -2522,6 +2522,9 @@ fn tenant_gate(state: &AppState, headers: &hyper::HeaderMap) -> std::result::Res
         return if state.tenancy_required { Err(Refusal::Required) } else { Ok((None, None)) };
     };
     let id = id.to_str().map_err(|_| Refusal::Unauthorized)?.trim();
+    if !state.tenant_spend.available() {
+        return Err(Refusal::Unavailable);
+    }
     // shortcut: the registry is re-read per tenant request (a small file) so
     // CLI changes apply at once; cache it by mtime if it shows in profiles.
     let registry = crate::tenants::load_registry(&crate::tenants::registry_path()).map_err(|error| {
@@ -2548,7 +2551,7 @@ fn tenant_gate(state: &AppState, headers: &hyper::HeaderMap) -> std::result::Res
     Ok((Some(Arc::new(scope)), Some(badge)))
 }
 
-fn tenant_refusal(refusal: crate::tenants::Refusal) -> Response<UnsyncBoxBody<Bytes, anyhow::Error>> {
+pub(crate) fn tenant_refusal(refusal: crate::tenants::Refusal) -> Response<UnsyncBoxBody<Bytes, anyhow::Error>> {
     let status = StatusCode::from_u16(refusal.status()).unwrap_or(StatusCode::UNAUTHORIZED);
     into_unsync(json_response(
         status,

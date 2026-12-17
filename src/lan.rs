@@ -231,6 +231,19 @@ async fn handle(
         )));
     }
 
+    // Tenants are served (authenticated, routed, metered) on the main
+    // listener only; required tenancy closes LAN inference.
+    if matches!(path.as_str(), "/v1/chat/completions" | "/v1/messages")
+        && (app.tenancy_required || req.headers().contains_key(crate::tenants::TENANT_HEADER))
+    {
+        let refusal = if app.tenancy_required {
+            crate::tenants::Refusal::Required
+        } else {
+            crate::tenants::Refusal::LanUnsupported
+        };
+        return Ok(crate::server::tenant_refusal(refusal));
+    }
+
     match (method.as_str(), path.as_str()) {
         ("GET", "/api/peer-info") => Ok(into_unsync(json_response(
             StatusCode::OK,
