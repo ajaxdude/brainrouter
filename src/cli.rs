@@ -315,6 +315,9 @@ pub enum ProviderAction {
         /// Model id served by this provider (repeatable)
         #[arg(long = "model")]
         models: Vec<String>,
+        /// `<in>,<out>` USD per 1K tokens for every --model (tenant hops need one; `0,0` is free)
+        #[arg(long, value_parser = parse_price)]
+        price: Option<(f64, f64)>,
         /// Register the provider as disabled (enabled is the default)
         #[arg(long)]
         disabled: bool,
@@ -1189,6 +1192,7 @@ async fn run_provider(client: &DaemonClient, action: ProviderAction) -> Result<(
             auto,
             lan_peer,
             models,
+            price,
             disabled,
             monthly_budget_usd,
             budget_mode,
@@ -1197,7 +1201,11 @@ async fn run_provider(client: &DaemonClient, action: ProviderAction) -> Result<(
             let models: Vec<Value> = models
                 .into_iter()
                 .map(|model| {
-                    json!({"id": model, "ctx": 0, "tools": true, "tier": "balanced"})
+                    let mut entry = json!({"id": model, "ctx": 0, "tools": true, "tier": "balanced"});
+                    if let Some((input, output)) = price {
+                        entry["price"] = json!({"in": input, "out": output});
+                    }
+                    entry
                 })
                 .collect();
             let mut record = json!({
@@ -1793,5 +1801,26 @@ fn print_json(value: &Value) {
     match serde_json::to_string_pretty(value) {
         Ok(s) => println!("{}", s),
         Err(_) => println!("{}", value),
+    }
+}
+
+/// `--price <in>,<out>`: finite, non-negative USD per 1K tokens.
+fn parse_price(raw: &str) -> std::result::Result<(f64, f64), String> {
+    let parse = |v: &str| v.trim().parse::<f64>().ok().filter(|p| p.is_finite() && *p >= 0.0);
+    match raw.split_once(',') {
+        Some((input, output)) => parse(input).zip(parse(output)).ok_or_else(|| format!("bad price {raw:?}")),
+        None => Err(format!("price must be <in>,<out>, got {raw:?}")),
+    }
+}
+
+#[cfg(test)]
+mod price_tests {
+    #[test]
+    fn a_price_is_two_non_negative_numbers() {
+        assert_eq!(super::parse_price("0,0"), Ok((0.0, 0.0)));
+        assert_eq!(super::parse_price("0.5, 2"), Ok((0.5, 2.0)));
+        for bad in ["1", "-1,0", "nan,1", "1,x", "inf,0"] {
+            assert!(super::parse_price(bad).is_err(), "{bad}");
+        }
     }
 }

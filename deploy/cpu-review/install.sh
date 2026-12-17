@@ -93,7 +93,7 @@ wait_gateway 127.0.0.1:8740/v1/models >/dev/null || { echo "gateway not answerin
 # reads them at the restart below), then the provider record via the running
 # daemon. A failure in either leaves nothing half-applied.
 python3 "$HERE/apply_brainrouter_config.py" cpu-review "$CFG/brainrouter.yaml" "$CFG/brainrouter-headless.yaml"
-"$LIVE_BIN" cli provider add cpu --base-url http://127.0.0.1:8740/v1 --lan-peer --model cpu-review \
+"$LIVE_BIN" cli provider add cpu --base-url http://127.0.0.1:8740/v1 --lan-peer --model cpu-review --price 0,0 \
   || { echo "PROVIDER ADD FAILED - restoring configs"; cp -p "$BAK/brainrouter.yaml" "$BAK/brainrouter-headless.yaml" "$CFG/"; exit 1; }
 
 # 5. Binary + restart, with automatic rollback.
