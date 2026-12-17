@@ -95,28 +95,44 @@ def main(argv):
         for path, _, _ in edits:
             print(f"ok {path}")
         return
-    changed = [(path, text, new) for path, text, new in edits if new != text]
-    done = []
+    changed = [(path, new) for path, text, new in edits if new != text]
     try:
-        for path, text, new in changed:
-            replace(path, new)
-            done.append((path, text))
+        apply_all(changed)
     except OSError as error:
-        for path, text in done:
-            replace(path, text)
-        sys.exit(f"{path}: {error}; every file restored")
+        sys.exit(f"{error}; every file restored")
     for path, text, new in edits:
         print(f"{'updated' if new != text else 'unchanged'} {path}")
 
 
-def replace(path, text):
-    """Atomic: a crash leaves either the old or the new file, never a torn one."""
-    tmp = f"{path}.cpu-review.tmp"
-    with open(tmp, "w") as f:
-        f.write(text)
-        f.flush()
-        os.fsync(f.fileno())
-    os.replace(tmp, path)
+def apply_all(changed):
+    """Stage every new file (written and fsynced) and keep each original as a
+    hard link before replacing any, so a failure (a full disk included) rolls
+    back by rename alone and never leaves the files half updated."""
+    staged, kept, done = [], [], []
+    try:
+        for path, text in changed:
+            tmp = f"{path}.cpu-review.tmp"
+            staged.append(tmp)
+            with open(tmp, "w") as f:
+                f.write(text)
+                f.flush()
+                os.fsync(f.fileno())
+            orig = f"{path}.cpu-review.orig"
+            if os.path.lexists(orig):
+                os.unlink(orig)
+            os.link(path, orig)
+            kept.append(orig)
+        for path, _ in changed:
+            os.replace(f"{path}.cpu-review.tmp", path)
+            done.append(path)
+    except OSError:
+        for path in done:
+            os.replace(f"{path}.cpu-review.orig", path)
+        raise
+    finally:
+        for leftover in staged + kept:
+            if os.path.lexists(leftover):
+                os.unlink(leftover)
 
 
 if __name__ == "__main__":

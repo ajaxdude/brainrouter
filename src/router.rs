@@ -232,6 +232,9 @@ struct Resolution {
     /// The caller tagged this request `review` (even when `subs` set the
     /// role), or it is a review-loop call: the triage route never serves it.
     review_tagged: bool,
+    /// A review `fallback_chain` member: its cloud selector resolves as a
+    /// strict chain hop at dispatch, never as a passthrough id.
+    chain_hop: bool,
 }
 
 tokio::task_local! {
@@ -991,6 +994,7 @@ impl Router {
             proxy_review_strict: role == Role::Review,
             cloud_chat_chain: true,
             review_tagged: header_role == Role::Review,
+            chain_hop: false,
         };
         self.route_resolved(request, session_id, cwd, user_agent, resolution, true, true, None).await
     }
@@ -1014,7 +1018,23 @@ impl Router {
         // so the review criteria survive; never fall back to local on a cloud
         // failure (allow_local_fallback threaded from the caller). The review
         // card's project scope was applied upstream into the per-run snapshot.
-        self.route_card_choice(request, session_id, cwd, user_agent, choice, allow_local_fallback).await
+        self.route_card_choice(request, session_id, cwd, user_agent, choice, allow_local_fallback, false).await
+    }
+
+    /// [`Self::route_with_choice`] for a review `fallback_chain` member: a
+    /// cloud member is resolved strictly at dispatch ([`crate::providers::resolve_chain_hop`]),
+    /// so a provider removed after the readiness check is never replaced by a
+    /// passthrough on another provider. Never falls back locally.
+    pub async fn route_chain_member(
+        &self,
+        mut request: ChatCompletionRequest,
+        choice: &crate::roles::ModelChoice,
+        session_id: Option<String>,
+        cwd: String,
+    ) -> Result<(ProviderResponse, RouteInfo)> {
+        choice.validate()?;
+        request.model = choice.selector();
+        self.route_card_choice(request, session_id, cwd, String::new(), choice, false, true).await
     }
 
     async fn route_card_choice(
@@ -1025,6 +1045,7 @@ impl Router {
         user_agent: String,
         choice: &crate::roles::ModelChoice,
         allow_local_fallback: bool,
+        chain_hop: bool,
     ) -> Result<(ProviderResponse, RouteInfo)> {
         let target = parse_selector(&choice.selector());
         let resolution = Resolution {
@@ -1036,6 +1057,7 @@ impl Router {
             proxy_review_strict: false,
             cloud_chat_chain: false,
             review_tagged: true,
+            chain_hop,
         };
         // The reviewer's managed hop honors the caller's strictness flag
         // (v1: `route_with_choice(..., allow_local_fallback=false)`).
@@ -1157,6 +1179,21 @@ impl Router {
                         None,
                     )
                     .await,
+                )
+            }
+            Selector::CloudId(model) if resolution.chain_hop => {
+                crate::roles::validate_model_id(&model)?;
+                tracker.set(Phase::CloudWaiting, Some(model.clone()), Some("Cloud".into()), max_tokens);
+                let target = crate::providers::resolve_chain_hop(
+                    &self.providers.snapshot(),
+                    Some(model.as_str()),
+                    &self.pool_query(&request, None),
+                )?;
+                (
+                    "cloud-direct",
+                    "cloud",
+                    None,
+                    self.route_cloud_target(request, false, role_str, Some(model), None, Some(target)).await,
                 )
             }
             Selector::CloudId(model) => {
@@ -1457,12 +1494,15 @@ impl Router {
                 // With a cloud chat chain configured, a failed pick walks it
                 // before the managed local fallback.
                 let tier = decision.tier.as_str().to_string();
-                (
-                    "cloud",
-                    routing_cloud,
-                    Some(slot_event),
-                    self.slot_cloud(started, request, resolution.role, tier.as_str(), allow_local_fallback).await,
-                )
+                // A proxied review walks the cloud chat chain like a `cloud`
+                // card, never the local engine.
+                let result = if resolution.proxy_review_strict {
+                    self.route_cloud_chat(request, false, resolution.role.as_str(), None, resolution.cloud_chat_chain, None, None)
+                        .await
+                } else {
+                    self.slot_cloud(started, request, resolution.role, tier.as_str(), allow_local_fallback).await
+                };
+                ("cloud", routing_cloud, Some(slot_event), result)
             }
             SlotRoute::Local => {
                 let original = request.clone();

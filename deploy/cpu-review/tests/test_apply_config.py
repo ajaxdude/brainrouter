@@ -91,6 +91,26 @@ class Writes(unittest.TestCase):
             apply.main(["cpu-review", a, b])
         self.assertEqual(open(a).read(), SAMPLE)
         self.assertEqual(open(b).read(), SAMPLE)
+        self.assertEqual(sorted(os.listdir(tmp)), ["a.yaml", "b.yaml"])
+
+    def test_a_full_disk_while_staging_replaces_nothing(self):
+        import tempfile
+        from unittest import mock
+        import apply_brainrouter_config as apply
+        tmp = tempfile.mkdtemp()
+        a, b = os.path.join(tmp, "a.yaml"), os.path.join(tmp, "b.yaml")
+        open(a, "w").write(SAMPLE); open(b, "w").write(SAMPLE)
+        real, calls = os.fsync, []
+        def full(fd):
+            calls.append(fd)
+            if len(calls) == 2:
+                raise OSError("no space left on device")
+            real(fd)
+        with mock.patch.object(apply.os, "fsync", full), self.assertRaises(SystemExit):
+            apply.main(["cpu-review", a, b])
+        self.assertEqual(open(a).read(), SAMPLE)
+        self.assertEqual(open(b).read(), SAMPLE)
+        self.assertEqual(sorted(os.listdir(tmp)), ["a.yaml", "b.yaml"])
 
 
 if __name__ == "__main__":

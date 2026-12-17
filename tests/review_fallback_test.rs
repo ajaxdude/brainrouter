@@ -108,6 +108,9 @@ thread_local! {
     /// The local engine path for routers built on this test's thread
     /// (`tokio::test` runs on one thread): `local` answers, `down` is 503.
     static LOCAL_BASE: std::cell::RefCell<Option<String>> = const { std::cell::RefCell::new(None) };
+    /// Routers built on this thread get a slot that always picks cloud (the
+    /// bonsai profile with its server down).
+    static CLOUD_SLOT: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
 
 /// Point routers built on this thread at `base` as their local engine.
@@ -453,21 +456,22 @@ fn build_router(
     health: Arc<HealthTracker>,
     providers: Arc<ProviderStore>,
 ) -> Router {
+    let cloud_slot = CLOUD_SLOT.with(|cell| cell.get());
     let classifier = Arc::new(Classifier::new(
-        format!("{fleet_url}/classifier"),
+        if cloud_slot { "http://127.0.0.1:1".to_string() } else { format!("{fleet_url}/classifier") },
         "default-local".into(),
-        Arc::new(AtomicBool::new(false)),
+        Arc::new(AtomicBool::new(cloud_slot)),
         Arc::new(AtomicBool::new(false)),
         None,
     ));
     let slot = Arc::new(brainrouter::decision::DecisionSlot::new(
         DecisionModelConfig {
-            enabled: false,
+            enabled: cloud_slot,
             kind: DecisionKind::OpenaiCompatible,
-            base_url: None,
-            model: None,
-            prompt_profile: None,
-            timeout_ms: None,
+            base_url: cloud_slot.then(|| "http://127.0.0.1:1".to_string()),
+            model: cloud_slot.then(|| "bonsai".to_string()),
+            prompt_profile: cloud_slot.then(|| "bonsai".to_string()),
+            timeout_ms: cloud_slot.then_some(1000),
             ..Default::default()
         },
         classifier,
@@ -2977,4 +2981,68 @@ async fn a_review_never_passes_a_removed_chain_provider_through_to_synthetic() {
     let calls = fleet.calls();
     assert!(calls.iter().any(|(path, _)| path.starts_with("/http402/")), "DeepInfra is walked: {calls:?}");
     assert!(!calls.iter().any(|(_, model)| model.contains("cpu")), "never passed through: {calls:?}");
+}
+
+/// An `auto` review the slot sends to cloud walks the approved chain
+/// (Synthetic, DeepInfra, CPU) like a `cloud` review card, and never the
+/// local engine.
+#[tokio::test]
+async fn an_auto_review_routed_to_cloud_walks_the_cloud_chain() {
+    isolate_user_state();
+    let fleet = MockFleet::start().await;
+    let mut synthetic = record("synthetic", format!("{}/limited/v1", fleet.url));
+    synthetic.kind = ProviderKind::Manifest;
+    synthetic.auto = true;
+    let providers = Arc::new(ProviderStore::in_memory_with(vec![
+        synthetic,
+        record("deepinfra", format!("{}/http402/v1", fleet.url)),
+        record_with("cpu", format!("{}/cpuslow/v1", fleet.url), true),
+    ]));
+    let cards = Arc::new(RoleCardStore::memory(Default::default()));
+    cards.set_assignment(GLOBAL_SCOPE, Role::Review, "auto").unwrap();
+    set_local_base(Some(format!("{}/local/v1", fleet.url)));
+    CLOUD_SLOT.with(|cell| cell.set(true));
+    let mut router = build_router(&fleet.url, cards, Arc::new(HealthTracker::new()), providers);
+    CLOUD_SLOT.with(|cell| cell.set(false));
+    set_local_base(None);
+    router.install_cloud_chat(deployed_cloud_policy());
+    let request: brainrouter::types::ChatCompletionRequest = serde_json::from_value(json!({
+        "model": "auto", "stream": true, "messages": [{"role": "user", "content": "hi"}]
+    }))
+    .unwrap();
+    let (_, info) = router
+        .route_tagged_role(request, None, String::new(), "test".into(), "review")
+        .await
+        .expect("the CPU peer serves");
+    let paths: Vec<String> = fleet.calls().into_iter().map(|(path, _)| path).collect();
+    assert_eq!(
+        paths,
+        vec![
+            "/limited/v1/chat/completions".to_string(),
+            "/http402/v1/chat/completions".to_string(),
+            "/cpuslow/v1/chat/completions".to_string(),
+        ]
+    );
+    assert_eq!(served_provider(&info).as_deref(), Some("cpu"));
+}
+
+/// A review chain member is resolved strictly at dispatch too: a provider
+/// removed after the readiness check fails the hop with no dial, never a
+/// passthrough of `cpu/cpu-review` to the Synthetic gateway.
+#[tokio::test]
+async fn a_chain_member_whose_provider_is_gone_is_never_dialed() {
+    isolate_user_state();
+    let fleet = MockFleet::start().await;
+    let mut synthetic = record("synthetic", format!("{}/local/v1", fleet.url));
+    synthetic.kind = ProviderKind::Manifest;
+    synthetic.auto = true;
+    let providers = Arc::new(ProviderStore::in_memory_with(vec![synthetic]));
+    let router = build_router(&fleet.url, Arc::new(RoleCardStore::memory(Default::default())), Arc::new(HealthTracker::new()), providers);
+    let member = brainrouter::roles::ModelChoice::Cloud { model: Some("cpu/cpu-review".into()) };
+    let request: brainrouter::types::ChatCompletionRequest = serde_json::from_value(json!({
+        "model": "cloud", "stream": true, "messages": [{"role": "user", "content": "hi"}]
+    }))
+    .unwrap();
+    assert!(router.route_chain_member(request, &member, None, String::new()).await.is_err());
+    assert_eq!(fleet.calls(), vec![], "nothing dialed");
 }

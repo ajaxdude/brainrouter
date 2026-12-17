@@ -554,6 +554,7 @@ async fn review_attempt(
     max_output_tokens: usize,
     allow_local_fallback: bool,
     direct_answer: bool,
+    chain_hop: bool,
 ) -> Result<(crate::provider::ProviderResponse, crate::router::RouteInfo)> {
     let request = ChatCompletionRequest {
         model: target.selector(),
@@ -592,6 +593,11 @@ async fn review_attempt(
     };
     // The router bounds a cloud hop's headers and first output by the
     // provider it resolved (a LAN peer or local engine gets longer).
+    if chain_hop {
+        return router
+            .route_chain_member(request, target, Some(session_id.to_string()), project_dir.to_string())
+            .await;
+    }
     router
         .route_with_choice(
             request,
@@ -654,6 +660,7 @@ async fn call_llm_for_review(
                 max_output_tokens,
                 allow_local_fallback && choice.backend() == "local",
                 direct_answer,
+                false,
             ),
         )
         .await
@@ -814,6 +821,7 @@ async fn call_llm_for_review(
                                 max_output_tokens,
                                 true,
                                 direct_answer,
+                                false,
                             ),
                         )
                         .await;
@@ -884,6 +892,7 @@ async fn call_llm_for_review(
                                 max_output_tokens,
                                 false,
                                 direct_answer,
+                                true,
                             ),
                         )
                         .await;

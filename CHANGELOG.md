@@ -25,10 +25,13 @@ writes (`deploy/cpu-review/tests/applied_policy.yaml`, pinned by its Python test
 
 Cloud chain hops (chat walk and review chain) now resolve strictly: a hop naming a disabled
 or removed provider is skipped, never passed through to another gateway as a bare model id.
-An auto review the slot sends to cloud never falls back to the local engine. The Anthropic
+Review chain members resolve strictly again at dispatch (`Router::route_chain_member`). An
+auto review the slot sends to cloud walks the cloud chain like a `cloud` card and never falls
+back to the local engine. The Anthropic
 shim forwards text that arrived in the same chunk as an upstream error before ending with
 that error. `apply_brainrouter_config.py` validates every file first (`--check`), rejects
-duplicate YAML keys, writes atomically and restores already-written files on failure;
+duplicate YAML keys, stages and fsyncs every file and keeps hard-linked originals before replacing any, so a
+failure (a full disk included) rolls back by rename;
 `install.sh` restores the configs if `provider add` fails.
 
 ## P5 Part B: strixite native engine operations (design `docs/design/p5-ops-redesign.md`)
