@@ -4806,26 +4806,42 @@ async fn tenants_are_authenticated_and_budgeted_before_any_upstream_dial() {
 #[tokio::test(flavor = "multi_thread")]
 async fn tenancy_required_refuses_untenanted_inference() {
     let _gate = gate().await;
-    let mut fx = fixture(
-        "tenancy-required",
-        true,
-        json!({"tenancy": {"required": true, "default_chain": ["cloud/priced/priced-model"]}}),
+    // The hosted listener serves no management API: the provider is seeded
+    // in the state dir, as a deploy kit (or the local-socket CLI) would.
+    let env = TestEnv::new("tenancy-required");
+    let mock = MockGateway::spawn(MockCfg::default());
+    fs::create_dir_all(env.state_dir()).unwrap();
+    fs::write(
+        env.state_dir().join("providers.json"),
+        json!({"schema_version": 1, "providers": [budgeted_provider("priced", &mock.url, "warn", 1000.0)]}).to_string(),
     )
-    .await;
+    .unwrap();
+    let local = MockGateway::spawn(MockCfg { models: vec!["ray-l6-local".into(), "ray-l6-fallback".into()], ..Default::default() });
+    let manifest = MockGateway::spawn(MockCfg::default());
+    let cfg = base_config(
+        &local.url,
+        &manifest.url,
+        true,
+        &json!({"tenancy": {"required": true, "default_chain": ["cloud/priced/priced-model"]}}),
+    );
+    let mut d = Daemon::start(&env, &cfg);
+    d.ready_cited("tenancy.required fixture").await;
     for path in ["/v1/chat/completions", "/v1/messages"] {
-        let (status, _, body) = tenant_post(&fx.d, path, None).await;
+        let (status, _, body) = tenant_post(&d, path, None).await;
         assert_eq!((status, refusal_type(&body).as_str()), (401, "tenant_required"), "{path}: {body}");
     }
-    assert_eq!(fx.manifest.count() + fx.local.count(), 0);
-    let mock = MockGateway::spawn(MockCfg::default());
-    provider_added(&fx.d, budgeted_provider("priced", &mock.url, "warn", 1000.0)).await;
+    assert_eq!(manifest.count() + local.count(), 0);
+    // Events (other tenants' prompts) and management are not on this listener.
+    for path in ["/api/routing-events", "/api/providers", "/"] {
+        assert_eq!(d.get_text(path).await.0, 404, "{path}");
+    }
     // No `--chain`: the tenant walks `tenancy.default_chain`.
-    let key = tenant_cli(&fx.env, &["add", "acme", "--limit-usd", "1000000000"])["key"].as_str().unwrap().to_string();
-    let (status, badge, body) = tenant_post(&fx.d, "/v1/chat/completions", Some(("acme", &key))).await;
+    let key = tenant_cli(&env, &["add", "acme", "--limit-usd", "1000000000"])["key"].as_str().unwrap().to_string();
+    let (status, badge, body) = tenant_post(&d, "/v1/chat/completions", Some(("acme", &key))).await;
     assert_eq!(status, 200, "{body}");
     assert_eq!(badge.as_deref(), Some("ok"));
-    assert_eq!((mock.count(), fx.manifest.count()), (1, 0), "served on the default chain");
-    fx.d.stop();
+    assert_eq!((mock.count(), manifest.count()), (1, 0), "served on the default chain");
+    d.stop();
 }
 
 #[tokio::test(flavor = "multi_thread")]

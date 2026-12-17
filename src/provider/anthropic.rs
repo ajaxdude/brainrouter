@@ -35,14 +35,14 @@ impl AnthropicProvider {
         Self::new_for(name, base_url, api_key, false)
     }
 
-    /// `tenant`: the adapter dials tenant traffic. Keyed or tenant adapters
-    /// follow same-origin redirects only; a keyless operator one keeps reqwest's default.
+    /// `tenant`: the adapter dials tenant traffic and follows same-origin
+    /// redirects only (its `x-api-key` never leaves the provider's origin).
     pub fn new_for(name: String, base_url: String, api_key: Option<String>, tenant: bool) -> Self {
         let mut builder = reqwest::Client::builder()
             .pool_max_idle_per_host(10)
             .pool_idle_timeout(Duration::from_secs(90))
             .connect_timeout(Duration::from_secs(30));
-        if api_key.is_some() || tenant {
+        if tenant {
             builder = builder.redirect(super::same_origin_redirects());
         }
         let client = builder
@@ -514,14 +514,11 @@ mod tests {
         use std::sync::atomic::Ordering::SeqCst;
         let request = || -> ChatCompletionRequest { serde_json::from_value(json!({"model": "m", "messages": [{"role": "user", "content": "hi"}]})).unwrap() };
         let (url, reached) = crate::provider::redirect_fixture::cross_origin_redirect().await;
-        assert!(AnthropicProvider::new("p".into(), url, Some("sk-key".into())).chat_completion(request()).await.is_err());
-        assert!(!reached.load(SeqCst), "a keyed adapter never follows it");
+        assert!(AnthropicProvider::new_for("p".into(), url, Some("sk-tenant".into()), true).chat_completion(request()).await.is_err());
+        assert!(!reached.load(SeqCst), "a tenant adapter never follows it");
         let (url, reached) = crate::provider::redirect_fixture::cross_origin_redirect().await;
-        let _ = AnthropicProvider::new_for("p".into(), url, None, true).chat_completion(request()).await;
-        assert!(!reached.load(SeqCst), "nor a tenant one");
-        let (url, reached) = crate::provider::redirect_fixture::cross_origin_redirect().await;
-        let _ = AnthropicProvider::new("p".into(), url, None).chat_completion(request()).await;
-        assert!(reached.load(SeqCst), "a keyless operator adapter keeps reqwest's default");
+        let _ = AnthropicProvider::new("p".into(), url, Some("sk-operator".into())).chat_completion(request()).await;
+        assert!(reached.load(SeqCst), "operator adapters keep reqwest's default");
     }
 
     #[tokio::test]

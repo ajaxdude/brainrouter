@@ -540,8 +540,10 @@ OpenAI-format hops are asked for `stream_options.include_usage`, so tenants get 
 usage chunk and are billed for tokens the stream does not show. Spend on a tenant's own key is not counted against the provider's
 `monthly_budget_usd` (nor stopped by it), and a tenant's refused key opens only that tenant's breaker. The hard
 stop is checked when a request arrives, so requests already in flight can overshoot it.
-Expose only `/v1/chat/completions` and `/v1/messages` to tenants; the dashboard, `/api/*`
-and `/review` are not tenant-scoped.
+With `tenancy.required` the TCP listener serves only `POST /v1/chat/completions`,
+`POST /v1/messages`, `GET /v1/models` and `GET /health` (anything else is 404): the dashboard,
+`/api/*` and `/review` are not tenant-scoped and stay on the local Unix socket, so seed
+providers through it (`brainrouter cli provider ...`) or in `providers.json` before boot.
 
 
 ---

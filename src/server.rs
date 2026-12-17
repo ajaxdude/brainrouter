@@ -551,6 +551,22 @@ async fn handle_request_inner(
 
     debug!("Request: {} {}", method, path);
 
+    // A hosted (tenancy.required) TCP listener serves tenant inference only:
+    // management, events and the dashboard stay on the local Unix socket
+    // (peer port 0), so one tenant never reads another's prompts.
+    if state.tenancy.required
+        && peer_addr.port() != 0
+        && !matches!(
+            (method, path),
+            ("POST", "/v1/chat/completions") | ("POST", "/v1/messages") | ("GET", "/v1/models") | ("GET", "/health")
+        )
+    {
+        return Ok(into_unsync(json_response(
+            StatusCode::NOT_FOUND,
+            &ErrorResponse { error: "not served on the hosted listener; use the local socket".to_string() },
+        )));
+    }
+
     // Security: Only allow localhost (127.0.0.1 or ::1) for destructive APIs.
     // UDS connections (peer_addr = 0.0.0.0:0) are always allowed as they are local.
     let is_local = peer_addr.ip().is_loopback() || peer_addr.port() == 0;
