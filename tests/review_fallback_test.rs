@@ -195,6 +195,12 @@ impl MockFleet {
                                         let frame = error_body("upstream overloaded (500)", "server_error");
                                         later = Some(format!("data: {frame}\n\n"));
                                         (200, started(&body["model"]))
+                                    } else if path.contains("/mid503") {
+                                        // Dispatched and answering, then the gateway
+                                        // reports itself unavailable in-band.
+                                        let frame = error_body("Service Unavailable (503)", "server_error");
+                                        later = Some(format!("data: {frame}\n\n"));
+                                        (200, started(&body["model"]))
                                     } else if path.contains("/midstall") {
                                         // Starts answering, then goes silent for good.
                                         hold_open = true;
@@ -388,6 +394,10 @@ fn fleet_records(url: &str) -> Vec<ProviderRecord> {
         record("midcredit", format!("{url}/midcredit/v1")),
         record("mid5xx", format!("{url}/mid5xx/v1")),
         record("midevent", format!("{url}/midevent/v1")),
+        record("mid503", format!("{url}/mid503/v1")),
+        record("rolequota", format!("{url}/rolequota/v1")),
+        record("oom", format!("{url}/oom/v1")),
+        record("loading", format!("{url}/loading/v1")),
         record("stall", format!("{url}/stall/v1")),
         record("midstall", format!("{url}/midstall/v1")),
         record("hang", format!("{url}/hang/v1")),
@@ -2656,4 +2666,176 @@ async fn a_pimp_review_drill_fails_over_with_a_joinable_trail() {
         "{records:?}"
     );
     assert_ne!(records[2]["reason"], json!("rate_limited"), "the local hop keeps its own cause: {records:?}");
+}
+
+// ── B30: proxy-chat failover classes ───────────────────────────────────────
+
+/// Every failure class a cloud hop can return before any output, on the proxy
+/// chat path: (class, mock provider). A 503 with an empty body is the
+/// ambiguous one: the request was dispatched and nothing came back.
+const CHAT_PRE_OUTPUT_CLASSES: [(&str, &str); 13] = [
+    ("quota: 429", "limited"),
+    ("quota: 429 frame before output", "frame429"),
+    ("quota: split error frame after a role opener", "rolequota"),
+    ("auth: 401", "http401"),
+    ("auth: 403", "http403"),
+    ("credit: 402", "http402"),
+    ("5xx: 500", "http500"),
+    ("5xx: 500 out of memory", "oom"),
+    ("ambiguous 503 after dispatch", "down"),
+    ("5xx: 503 loading", "loading"),
+    ("stall: headers, then silence", "stall"),
+    ("reset before output", "reset"),
+    ("timeout: no headers", "hang"),
+];
+
+/// The response metadata a caller sees: the server's `x-brainrouter-provider`
+/// header is the registry id, else the effective provider.
+fn served_provider(info: &brainrouter::router::RouteInfo) -> Option<String> {
+    info.provider.clone().or_else(|| info.effective_provider.clone())
+}
+
+/// Before output, every class fails over to the next hop, which serves; the
+/// failed hop is dialed once, local inference never, and the route names the
+/// provider and model that actually served.
+#[tokio::test]
+async fn every_chat_failure_class_before_output_fails_over_to_the_next_hop() {
+    isolate_user_state();
+    let mut checks = Vec::new();
+    for (class, provider) in CHAT_PRE_OUTPUT_CLASSES {
+        checks.push(tokio::spawn(async move {
+            let fleet = MockFleet::start().await;
+            let router = proxy_router(&fleet, format!("{}/local/v1", fleet.url), &["cloud/deep/model-b"], false, Arc::new(HealthTracker::new()));
+            let (response, info) = proxy_chat(&router, &format!("cloud/{provider}/model-a"))
+                .await
+                .unwrap_or_else(|e| panic!("{class}: {e:#}"));
+            assert_eq!(served_provider(&info).as_deref(), Some("deep"), "{class}");
+            assert_eq!(info.model_key, "model-b", "{class}");
+            let failed: Vec<&str> = info.failed_attempts.iter().map(|a| a.provider.as_str()).collect();
+            assert_eq!(failed, vec![provider], "{class}");
+            assert!(info.display().contains("model-b"), "{class}: {}", info.display());
+            let brainrouter::provider::ProviderResponse::Stream(mut stream) = response;
+            let mut text = String::new();
+            while let Some(chunk) = futures_util::StreamExt::next(&mut stream).await {
+                text.push_str(&String::from_utf8_lossy(&chunk.unwrap_or_else(|e| panic!("{class}: {e:#}"))));
+            }
+            assert!(text.contains("approved"), "{class}: {text}");
+            let calls: Vec<String> = fleet.calls().into_iter().map(|(path, _)| path).collect();
+            assert!(!calls.iter().any(|path| path.starts_with("/local/")), "{class}: {calls:?}");
+            assert_eq!(calls.iter().filter(|path| path.starts_with("/deep/")).count(), 1, "{class}: {calls:?}");
+            if provider != "reset" {
+                let dials = calls.iter().filter(|path| path.starts_with(&format!("/{provider}/"))).count();
+                assert_eq!(dials, 1, "{class}: the failed hop is not redialed: {calls:?}");
+            }
+        }));
+    }
+    for check in checks {
+        check.await.unwrap();
+    }
+}
+
+/// After output, no class is replayed on the next hop: the caller keeps the
+/// provider that served, sees the failure in the stream, and the chain is
+/// never dialed. Includes a 503 that arrives after the answer started.
+#[tokio::test]
+async fn no_chat_failure_class_after_output_is_replayed() {
+    isolate_user_state();
+    let mut checks = Vec::new();
+    for (class, provider) in [
+        ("quota", "midquota"),
+        ("auth", "midauth"),
+        ("credit", "midcredit"),
+        ("credit, event-named", "midevent"),
+        ("5xx", "mid5xx"),
+        ("ambiguous 503 after output", "mid503"),
+        ("reset", "midreset"),
+        ("stall", "midstall"),
+    ] {
+        checks.push(tokio::spawn(async move {
+            let fleet = MockFleet::start().await;
+            let router = proxy_router(&fleet, format!("{}/local/v1", fleet.url), &["cloud/deep/model-b"], false, Arc::new(HealthTracker::new()));
+            let (response, info) = proxy_chat(&router, &format!("cloud/{provider}/model-a"))
+                .await
+                .unwrap_or_else(|e| panic!("{class}: committed on output: {e:#}"));
+            assert_eq!(served_provider(&info).as_deref(), Some(provider), "{class}");
+            assert!(info.failed_attempts.is_empty(), "{class}");
+            let brainrouter::provider::ProviderResponse::Stream(mut stream) = response;
+            let mut text = String::new();
+            let mut failed = false;
+            // A mid-stream stall only ends at the 180 s stall timeout: watch 2 s.
+            let _ = tokio::time::timeout(std::time::Duration::from_secs(2), async {
+                while let Some(chunk) = futures_util::StreamExt::next(&mut stream).await {
+                    match chunk {
+                        Ok(bytes) => text.push_str(&String::from_utf8_lossy(&bytes)),
+                        Err(_) => failed = true,
+                    }
+                }
+            })
+            .await;
+            assert!(text.contains("appro"), "{class}: the started answer reaches the caller: {text}");
+            if provider != "midstall" {
+                assert!(
+                    failed || text.contains("error") || text.contains("Insufficient"),
+                    "{class}: the failure is visible to the caller: {text}"
+                );
+            }
+            let calls: Vec<String> = fleet.calls().into_iter().map(|(path, _)| path).collect();
+            assert!(!calls.iter().any(|path| path.starts_with("/deep/") || path.starts_with("/local/")), "{class}: replayed: {calls:?}");
+        }));
+    }
+    for check in checks {
+        check.await.unwrap();
+    }
+}
+
+/// The approved cloud chain, as live: the bare `cloud` selector on the
+/// Synthetic gateway, then DeepInfra, then the CPU-only peer, with no local
+/// (resident GPU engine) hop. Each hop is dialed in order, once; with the CPU
+/// peer down too the caller gets the typed exhaustion error and local
+/// inference is never dialed.
+#[tokio::test]
+async fn the_cloud_chain_is_synthetic_then_deepinfra_then_cpu_and_never_local() {
+    isolate_user_state();
+    for cpu_up in [true, false] {
+        let fleet = MockFleet::start().await;
+        let mut synthetic = record("synthetic", format!("{}/limited/v1", fleet.url));
+        synthetic.kind = ProviderKind::Manifest;
+        synthetic.auto = true;
+        let cpu_path = if cpu_up { "cpuslow" } else { "down" };
+        let providers = Arc::new(ProviderStore::in_memory_with(vec![
+            synthetic,
+            record("deepinfra", format!("{}/http402/v1", fleet.url)),
+            record_with("cpu", format!("{}/{cpu_path}/v1", fleet.url), true),
+        ]));
+        set_local_base(Some(format!("{}/local/v1", fleet.url)));
+        let mut router = build_router(&fleet.url, Arc::new(RoleCardStore::memory(Default::default())), Arc::new(HealthTracker::new()), providers);
+        set_local_base(None);
+        router.install_cloud_chat(brainrouter::config::CloudChatConfig {
+            fallback_chain: vec!["cloud/deepinfra/deepseek-v4".into(), "cloud/cpu/cpu-review".into()],
+            local_fallback: false,
+            ..Default::default()
+        });
+        let result = proxy_chat(&router, "cloud").await;
+        let paths: Vec<String> = fleet.calls().into_iter().map(|(path, _)| path).collect();
+        assert_eq!(
+            paths,
+            vec![
+                "/limited/v1/chat/completions".to_string(),
+                "/http402/v1/chat/completions".to_string(),
+                format!("/{cpu_path}/v1/chat/completions"),
+            ],
+            "cpu_up={cpu_up}"
+        );
+        if cpu_up {
+            let (_, info) = result.expect("the CPU peer serves");
+            assert_eq!(served_provider(&info).as_deref(), Some("cpu"));
+            assert_eq!(info.model_key, "cpu-served-model");
+            let failed: Vec<&str> = info.failed_attempts.iter().map(|a| a.provider.as_str()).collect();
+            assert_eq!(failed, vec!["synthetic", "deepinfra"]);
+        } else {
+            let error = result.err().expect("every hop failed");
+            let exhausted = error.downcast_ref::<brainrouter::router::CloudChatExhausted>().expect("typed exhaustion");
+            assert_eq!(exhausted.hops.len(), 3, "{error:#}");
+        }
+    }
 }

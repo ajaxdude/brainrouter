@@ -4,6 +4,17 @@ All notable changes to brainrouter are documented here. Phase tags and per-leg
 revert contract per `docs/design/v2-streamlining.md` ("Rollout, migration, and
 rollback").
 
+## Served-provider provenance on every streamed response
+
+`/v1/chat/completions` already named the serving backend in `x-brainrouter-provider`,
+`x-brainrouter-model` and `x-brainrouter-route` headers, but only when the route resolved
+before headers were sent. A deferred response (a slow CPU hop, a model load) and every
+`/v1/messages` response now carry the same pairs: as headers when the route is known in
+time, otherwise as one SSE comment (`: x-brainrouter-provider: cpu`, one line per pair)
+ahead of the first event. Failover classes on the proxy chat path are pinned by tests:
+quota, auth, credit, 5xx, an ambiguous 503, stall, reset and timeout fail over before
+output; none is replayed after output.
+
 ## P5 Part B: strixite native engine operations (design `docs/design/p5-ops-redesign.md`)
 
 With `swap.mode: native`, strixite models become first-class swap-catalog residents:

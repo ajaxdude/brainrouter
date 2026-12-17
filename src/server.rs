@@ -2650,7 +2650,7 @@ async fn handle_chat_completion(
     }
 
     let deferred = DeferredStream::new(
-        rx,
+        tag_deferred(rx, provenance),
         routing_task.abort_handle(),
         KEEPALIVE_INTERVAL,
         DEFERRED_STREAM_TIMEOUT,
@@ -2685,21 +2685,55 @@ impl Provenance {
         }
     }
 
-    fn apply(&self, mut builder: hyper::http::response::Builder) -> hyper::http::response::Builder {
-        let pairs = [
+    /// The non-empty, header-safe (no control characters) `x-brainrouter-*` pairs.
+    fn pairs(&self) -> impl Iterator<Item = (&'static str, hyper::header::HeaderValue)> + '_ {
+        [
             ("x-brainrouter-provider", self.provider.as_deref().unwrap_or("")),
             ("x-brainrouter-model", self.model.as_str()),
             ("x-brainrouter-route", self.route.as_str()),
-        ];
-        for (name, value) in pairs {
-            if value.is_empty() {
-                continue;
-            }
-            if let Ok(value) = hyper::header::HeaderValue::from_str(value) {
-                builder = builder.header(name, value);
-            }
+        ]
+        .into_iter()
+        .filter(|(_, value)| !value.is_empty())
+        .filter_map(|(name, value)| hyper::header::HeaderValue::from_str(value).ok().map(|value| (name, value)))
+    }
+
+    fn apply(&self, mut builder: hyper::http::response::Builder) -> hyper::http::response::Builder {
+        for (name, value) in self.pairs() {
+            builder = builder.header(name, value);
         }
         builder
+    }
+
+    /// The same pairs as one SSE comment, for a stream whose headers are sent.
+    fn comment(&self) -> Bytes {
+        let mut text = String::new();
+        for (name, value) in self.pairs() {
+            text.push_str(&format!(": {name}: {}\n", String::from_utf8_lossy(value.as_bytes())));
+        }
+        if !text.is_empty() {
+            text.push('\n');
+        }
+        Bytes::from(text)
+    }
+}
+
+/// A deferred response has committed its headers before the route is known:
+/// the routed stream then opens with the provenance as one SSE comment.
+fn tag_deferred<F>(
+    rx: F,
+    provenance: Arc<std::sync::OnceLock<Provenance>>,
+) -> impl std::future::Future<Output = Result<Result<crate::provider::SseStream>, tokio::sync::oneshot::error::RecvError>>
+where
+    F: std::future::Future<Output = Result<Result<crate::provider::SseStream>, tokio::sync::oneshot::error::RecvError>>,
+{
+    async move {
+        rx.await.map(|result| {
+            result.map(|stream| match provenance.get().map(Provenance::comment).filter(|c| !c.is_empty()) {
+                Some(comment) => Box::pin(futures_util::stream::once(async move { Ok(comment) }).chain(stream))
+                    as crate::provider::SseStream,
+                None => stream,
+            })
+        })
     }
 }
 
@@ -2818,6 +2852,8 @@ pub(crate) async fn anthropic_messages_from_bytes(
     }
     let (tx, rx) = tokio::sync::oneshot::channel();
     let (walk_tx, mut walk_rx) = tokio::sync::watch::channel(crate::router::RouteSignal::Pending);
+    let provenance = Arc::new(std::sync::OnceLock::<Provenance>::new());
+    let provenance_out = Arc::clone(&provenance);
     // The Pimp scope (if any) moves with the routing task and its stream.
     let routing_task = tokio::spawn(crate::provider::fault_inject::carry(async move {
         let cancel_row = Arc::clone(&handle);
@@ -2829,6 +2865,7 @@ pub(crate) async fn anthropic_messages_from_bytes(
             _ = handle.cancelled() => Err(anyhow::anyhow!("Request cancelled")),
         };
         let stream_result = result.map(|(resp, info)| {
+            let _ = provenance_out.set(Provenance::from_route(&info));
             if !info.model_key.is_empty() {
                 handle.set_model(info.model_key.clone());
             }
@@ -2847,6 +2884,8 @@ pub(crate) async fn anthropic_messages_from_bytes(
     // `Retry-After` before any 200. Every other route commits its headers as
     // soon as it is known, and streams exactly as before.
     let mut rx = rx;
+    // Set when the routed stream is ready before headers: they carry the provenance.
+    let mut known = None;
     let rx = match await_cloud_walk(&mut rx, &mut walk_rx).await {
         None => rx,
         Some(outcome) => match outcome {
@@ -2859,6 +2898,7 @@ pub(crate) async fn anthropic_messages_from_bytes(
         Ok(outcome) => {
             let (ready_tx, ready_rx) = tokio::sync::oneshot::channel();
             if let Ok(result) = outcome {
+                known = provenance.get();
                 let _ = ready_tx.send(result);
             }
             ready_rx
@@ -2867,6 +2907,18 @@ pub(crate) async fn anthropic_messages_from_bytes(
         },
     };
 
+    let mut builder = Response::builder()
+        .status(StatusCode::OK)
+        .header("content-type", "text/event-stream")
+        .header("cache-control", "no-cache")
+        .header("connection", "keep-alive");
+    let rx: std::pin::Pin<Box<dyn std::future::Future<Output = _> + Send>> = match known {
+        Some(known) => {
+            builder = known.apply(builder);
+            Box::pin(rx)
+        }
+        None => Box::pin(tag_deferred(rx, Arc::clone(&provenance))),
+    };
     let deferred = DeferredStream::new(
         rx,
         routing_task.abort_handle(),
@@ -2876,12 +2928,7 @@ pub(crate) async fn anthropic_messages_from_bytes(
     );
     let safe_stream = SafeStream::new(deferred, StreamFormat::Anthropic);
     let stream_body = StreamBody::new(safe_stream.map(|chunk| chunk.map(Frame::data)));
-    let response = Response::builder()
-        .status(StatusCode::OK)
-        .header("content-type", "text/event-stream")
-        .header("cache-control", "no-cache")
-        .header("connection", "keep-alive")
-        .body(stream_body.boxed_unsync())?;
+    let response = builder.body(stream_body.boxed_unsync())?;
     Ok(response)
 }
 
@@ -6255,6 +6302,29 @@ mod tests {
             assert_eq!(response.status().as_u16(), status);
             assert_eq!(response.headers()["retry-after"], "30");
         }
+    }
+
+    #[tokio::test]
+    async fn a_deferred_stream_opens_with_the_serving_provider() {
+        use futures_util::StreamExt;
+        let provenance = Arc::new(std::sync::OnceLock::new());
+        let _ = provenance.set(Provenance { provider: Some("cpu".into()), model: "cpu-review".into(), route: "cloud -> cpu (cpu-review)\n: injected".into() });
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        let upstream: crate::provider::SseStream =
+            Box::pin(futures_util::stream::iter([Ok(Bytes::from_static(b"data: {}\n\n"))]));
+        let _ = tx.send(Ok(upstream));
+        let mut stream = tag_deferred(rx, provenance).await.unwrap().unwrap();
+        let mut text = String::new();
+        while let Some(chunk) = stream.next().await {
+            text.push_str(&String::from_utf8_lossy(&chunk.unwrap()));
+        }
+        assert_eq!(text, ": x-brainrouter-provider: cpu\n: x-brainrouter-model: cpu-review\n\ndata: {}\n\n");
+
+        // No provenance (a route that failed before setting it): unchanged.
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        let _ = tx.send(Ok(Box::pin(futures_util::stream::iter([Ok(Bytes::from_static(b"data: {}\n\n"))])) as crate::provider::SseStream));
+        let mut stream = tag_deferred(rx, Arc::new(std::sync::OnceLock::new())).await.unwrap().unwrap();
+        assert_eq!(stream.next().await.unwrap().unwrap(), Bytes::from_static(b"data: {}\n\n"));
     }
 
     #[tokio::test(start_paused = true)]
