@@ -3046,3 +3046,25 @@ async fn a_chain_member_whose_provider_is_gone_is_never_dialed() {
     assert!(router.route_chain_member(request, &member, None, String::new()).await.is_err());
     assert_eq!(fleet.calls(), vec![], "nothing dialed");
 }
+
+/// A walk whose first hop names a chain member whose provider is gone (the
+/// local-seat stand-in walk after DeepInfra is removed) skips it for the next
+/// member, never sending `deepinfra/deepseek` to Synthetic as a passthrough.
+#[tokio::test]
+async fn a_walk_from_a_removed_chain_member_skips_to_the_next_member() {
+    isolate_user_state();
+    let fleet = MockFleet::start().await;
+    let mut synthetic = record("synthetic", format!("{}/local/v1", fleet.url));
+    synthetic.kind = ProviderKind::Manifest;
+    synthetic.auto = true;
+    let providers = Arc::new(ProviderStore::in_memory_with(vec![
+        synthetic,
+        record_with("cpu", format!("{}/cpuslow/v1", fleet.url), true),
+    ]));
+    let mut router = build_router(&fleet.url, Arc::new(RoleCardStore::memory(Default::default())), Arc::new(HealthTracker::new()), providers);
+    router.install_cloud_chat(deployed_cloud_policy());
+    let (_, info) = proxy_chat(&router, "cloud/deepinfra/deepseek").await.expect("the CPU peer serves");
+    let paths: Vec<String> = fleet.calls().into_iter().map(|(path, _)| path).collect();
+    assert_eq!(paths, vec!["/cpuslow/v1/chat/completions".to_string()]);
+    assert_eq!(served_provider(&info).as_deref(), Some("cpu"));
+}

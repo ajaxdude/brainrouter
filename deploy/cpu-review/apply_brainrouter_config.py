@@ -44,10 +44,21 @@ def check(text, member):
         section = doc.get(name) or {}
         chain = section.get("fallback_chain") or []
         if not (len(chain) >= 2 and chain[-1] == member
-                and all(isinstance(m, str) and m.startswith("cloud/deepinfra/") for m in chain[:-1])):
+                and all(deepinfra_hop(m) for m in chain[:-1])):
             raise ValueError(f"{name}.fallback_chain is not Synthetic -> DeepInfra -> {member}: {chain}")
         if section.get(flag) is not False:
             raise ValueError(f"{name}.{flag} is {section.get(flag)!r}, not false")
+
+
+def deepinfra_hop(hop):
+    """`cloud/deepinfra/<model>` with a model id the router binds to DeepInfra
+    (`roles::validate_model_id`): 1-512 printable non-space bytes, not an alias."""
+    if not (isinstance(hop, str) and hop.startswith("cloud/deepinfra/")):
+        return False
+    model = hop[len("cloud/deepinfra/"):]
+    return (0 < len(model.encode()) <= 512 and model.isprintable() and not any(c.isspace() for c in model)
+            and model not in ("auto", "local", "cloud", "subs")
+            and not model.startswith(("cloud/", "brainrouter/")))
 
 
 def edit(text, member, date):
@@ -99,7 +110,7 @@ def main(argv):
     try:
         apply_all(changed)
     except OSError as error:
-        sys.exit(f"{error}; every file restored")
+        sys.exit(str(error))
     for path, text, new in edits:
         print(f"{'updated' if new != text else 'unchanged'} {path}")
 
@@ -125,10 +136,17 @@ def apply_all(changed):
         for path, _ in changed:
             os.replace(f"{path}.cpu-review.tmp", path)
             done.append(path)
-    except OSError:
+    except OSError as error:
+        stuck = []
         for path in done:
-            os.replace(f"{path}.cpu-review.orig", path)
-        raise
+            try:
+                os.replace(f"{path}.cpu-review.orig", path)
+            except OSError:
+                stuck.append(path)
+        kept = [orig for orig in kept if orig[: -len(".cpu-review.orig")] not in stuck]
+        if stuck:
+            raise OSError(f"{error}; NOT restored (originals kept as <file>.cpu-review.orig): {', '.join(stuck)}") from error
+        raise OSError(f"{error}; every file restored") from error
     finally:
         for leftover in staged + kept:
             if os.path.lexists(leftover):

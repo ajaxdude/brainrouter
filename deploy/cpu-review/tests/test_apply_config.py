@@ -45,6 +45,13 @@ class Apply(unittest.TestCase):
         with self.assertRaises(ValueError):
             edit(tricky, "cloud/cpu/cpu-review", "2026-12-14")
 
+    def test_refuses_a_deepinfra_hop_without_a_bindable_model(self):
+        for bad in ("cloud/deepinfra/", "cloud/deepinfra/auto", "cloud/deepinfra/cloud/x", '"cloud/deepinfra/a b"'):
+            broken = SAMPLE.replace("    - cloud/deepinfra/deepseek\n  local_fallback", f"    - {bad}\n  local_fallback")
+            self.assertNotEqual(broken, SAMPLE)
+            with self.assertRaises(ValueError, msg=bad):
+                edit(broken, "cloud/cpu/cpu-review", "2026-12-14")
+
     def test_refuses_duplicate_keys(self):
         dup = SAMPLE.replace("  local_fallback: true\n", "  local_fallback: true\n  local_fallback: false\n")
         with self.assertRaises(ValueError) as caught:
@@ -92,6 +99,26 @@ class Writes(unittest.TestCase):
         self.assertEqual(open(a).read(), SAMPLE)
         self.assertEqual(open(b).read(), SAMPLE)
         self.assertEqual(sorted(os.listdir(tmp)), ["a.yaml", "b.yaml"])
+
+    def test_a_failed_restore_keeps_its_original_and_says_so(self):
+        import tempfile
+        from unittest import mock
+        import apply_brainrouter_config as apply
+        tmp = tempfile.mkdtemp()
+        a, b = os.path.join(tmp, "a.yaml"), os.path.join(tmp, "b.yaml")
+        open(a, "w").write(SAMPLE); open(b, "w").write(SAMPLE)
+        real, calls = os.replace, []
+        def flaky(src, dst):
+            calls.append(dst)
+            if len(calls) >= 2:
+                raise OSError("disk gone")
+            real(src, dst)
+        with mock.patch.object(apply.os, "replace", flaky), self.assertRaises(SystemExit) as caught:
+            apply.main(["cpu-review", a, b])
+        self.assertIn("NOT restored", str(caught.exception.code))
+        self.assertIn(a, str(caught.exception.code))
+        self.assertEqual(open(a + ".cpu-review.orig").read(), SAMPLE)
+        self.assertEqual(open(b).read(), SAMPLE)
 
     def test_a_full_disk_while_staging_replaces_nothing(self):
         import tempfile

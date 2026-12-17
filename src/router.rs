@@ -1990,7 +1990,21 @@ impl Router {
             }
             hit
         };
-        let primary = crate::providers::resolve_cloud_target(&records, cloud_model.as_deref(), &query).ok();
+        // A primary naming a chain member (a stand-in walk's first hop)
+        // resolves strictly and dispatches pinned, never as a passthrough.
+        let chain_primary = cloud_model.is_some()
+            && policy.fallback_chain.iter().filter_map(|sel| cloud_chain_member(sel)).any(|member| member == cloud_model);
+        let primary = if chain_primary {
+            match crate::providers::resolve_chain_hop(&records, cloud_model.as_deref(), &query) {
+                Ok(resolved) => Some(resolved),
+                Err(error) => {
+                    warn!(member = ?cloud_model, %error, "skipping a chain member that no longer resolves");
+                    None
+                }
+            }
+        } else {
+            crate::providers::resolve_cloud_target(&records, cloud_model.as_deref(), &query).ok()
+        };
         match &primary {
             Some(resolved) if is_triage(resolved) => {}
             Some(resolved) if dialed.contains(&(resolved.provider_id.clone(), resolved.model.clone())) => {
@@ -1998,8 +2012,10 @@ impl Router {
             }
             Some(resolved) => {
                 dialed.push((resolved.provider_id.clone(), resolved.model.clone()));
-                plan.push((cloud_model, None, resolved.provider_id.clone(), resolved.model.clone()));
+                let pinned = chain_primary.then(|| resolved.clone());
+                plan.push((cloud_model, pinned, resolved.provider_id.clone(), resolved.model.clone()));
             }
+            None if chain_primary => {}
             None => {
                 let label = cloud_model.clone().unwrap_or_else(|| "auto".to_string());
                 plan.push((cloud_model, None, label.clone(), label));
