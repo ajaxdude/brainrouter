@@ -526,9 +526,9 @@ the estimated prompt plus the request's maximum output (`max_tokens` /
 `max_completion_tokens`; a tenant request naming neither gets `max_tokens: 16384`) is synced to
 the ledger under one lock (no dial if either fails). It is refunded only on a 4xx refusal
 (not 408); for a served exchange, upstream-reported usage replaces it in one write, and without
-reported usage (or with usage but no terminal `[DONE]`) the bill is never below it. Tenant
-requests are normalized before routing: messages must be text (strings or `text` parts, no
-`audio`) and `n` at most 1, else 400 `tenant_unsupported_content`; `max_tokens` becomes the
+reported usage (or with usage but no terminal `[DONE]`) the bill is never below it. A hop that finishes empty with reported usage bills that usage. Tenant
+requests are normalized before routing: messages must be text (strings or `text` parts without `cache_control`, no
+`audio`; on `/v1/messages`, text, `tool_use` and `tool_result` blocks only) and `n` at most 1, else 400 `tenant_unsupported_content`; `max_tokens` becomes the
 single output cap; top-level fields outside `tools`, `tool_choice`, `parallel_tool_calls`,
 `response_format`, `seed`, `presence_penalty`, `frequency_penalty`, `reasoning_effort` and
 `user` are dropped (gateway routing such as `models` never reaches a hop). Provider prices must be non-negative (a hop whose price is not, even one loaded from an

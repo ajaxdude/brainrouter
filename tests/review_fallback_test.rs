@@ -303,6 +303,9 @@ impl MockFleet {
                                         // Output and a usage frame now; [DONE] 300 ms later.
                                         later = Some("data: [DONE]\n\n".to_string());
                                         (200, "data: {\"choices\":[{\"delta\":{\"content\":\"ok\"}}]}\n\ndata: {\"choices\":[],\"usage\":{\"prompt_tokens\":1,\"completion_tokens\":1,\"total_tokens\":2}}\n\n".to_string())
+                                    } else if path.contains("/finishonly") {
+                                        // No output at all, but exact final usage.
+                                        (200, "data: {\"choices\":[{\"delta\":{},\"finish_reason\":\"stop\"}]}\n\ndata: {\"choices\":[],\"usage\":{\"prompt_tokens\":3,\"completion_tokens\":0,\"total_tokens\":3}}\n\ndata: [DONE]\n\n".to_string())
                                     } else if path.contains("/empty") {
                                         (200, String::new())
                                     } else if path.contains("/slow") {
@@ -3666,6 +3669,15 @@ async fn usage_releases_the_reservation_only_with_the_terminal_frame() {
             assert!(spent >= f64::from(brainrouter::tenants::DEFAULT_MAX_OUTPUT_TOKENS), "interim usage keeps it: {spent}");
         }
     }
+}
+
+#[tokio::test]
+async fn an_empty_finish_bills_its_reported_usage_not_the_reservation() {
+    let fleet_srv = MockFleet::start().await;
+    let scope = tenant("acme", Some(&["cloud/pricedfinish/m"]), &[]);
+    let run = tenant_chat(&fleet_srv, Some(scope.clone()), "cloud", false, &[], vec![priced("pricedfinish", format!("{}/finishonly/v1", fleet_srv.url))], Arc::new(HealthTracker::new()), Arc::new(brainrouter::provider_budget::ProviderBudget::in_memory())).await;
+    assert!(run.result.is_err(), "no output fails over");
+    assert_eq!(scope.spend.spent("acme", 1), 3.0, "$1/token x 3 reported prompt tokens");
 }
 
 #[tokio::test]

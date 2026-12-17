@@ -2577,6 +2577,15 @@ impl Router {
                                 Some(format!("provider sent an error frame before output: {message}"));
                         }
                         ManifestPeek::Failed(error) => {
+                            // Finished empty with its final usage: bill exactly that.
+                            if let Some(EmptyFinish { usage: Some((input, output)) }) = error.downcast_ref::<EmptyFinish>() {
+                                if let Some((tenant, reservation)) = charge.0.take() {
+                                    let cost = crate::provider_budget::cost_of(price, *input, *output);
+                                    if let Err(error) = tenant.spend.settle(&tenant.id, cost, Some(reservation), true) {
+                                        warn!(tenant = %tenant.id, %error, "tenant spend accrual failed");
+                                    }
+                                }
+                            }
                             warn!(provider = %record.id, error = %error, "Provider stream failed before output, falling back");
                             self.health.report_failure(&record.id);
                             primary_error = Some(error.to_string());
@@ -4084,6 +4093,38 @@ fn sanitize_assistant_messages(messages: &mut [ChatMessage]) {
 /// forwarded unchanged. An explicit error frame (any provider) or Manifest's
 /// pseudo-success sentinel triggers the fallback path; heartbeats alone
 /// (`: ping` comments, `{"type":"ping"}`) do not commit the route.
+/// A stream that finished (`[DONE]`) without output, with the usage it
+/// reported, if any: a known bill, not an ambiguous failure.
+#[derive(Debug)]
+struct EmptyFinish {
+    usage: Option<(u64, u64)>,
+}
+
+impl std::fmt::Display for EmptyFinish {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("Provider finished the stream without any output")
+    }
+}
+
+impl std::error::Error for EmptyFinish {}
+
+/// `(prompt_tokens, completion_tokens)` from the last SSE `usage` frame.
+fn final_usage(text: &str) -> Option<(u64, u64)> {
+    let mut usage = None;
+    for event in parse_sse_events(text) {
+        for payload in event.payloads() {
+            let Ok(value) = serde_json::from_str::<serde_json::Value>(&payload) else { continue };
+            if let Some(frame) = value.get("usage") {
+                let count = |key: &str| frame.get(key).and_then(serde_json::Value::as_u64);
+                if let (Some(input), Some(output)) = (count("prompt_tokens"), count("completion_tokens")) {
+                    usage = Some((input, output));
+                }
+            }
+        }
+    }
+    usage
+}
+
 enum ManifestPeek {
     Accepted {
         stream: crate::provider::SseStream,
@@ -4181,7 +4222,8 @@ async fn peek_cloud_stream(
             ));
         }
         if metadata.done && !metadata.output {
-            return ManifestPeek::Failed(anyhow!("Provider finished the stream without any output"));
+            let usage = final_usage(&String::from_utf8_lossy(&buffered[..complete_frames_len(&buffered)]));
+            return ManifestPeek::Failed(anyhow::Error::new(EmptyFinish { usage }));
         }
         if metadata.output {
             let reassembled: crate::provider::SseStream =

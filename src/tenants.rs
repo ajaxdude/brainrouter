@@ -513,7 +513,8 @@ pub fn tenant_request(mut request: crate::types::ChatCompletionRequest) -> Resul
             && match &message.content {
                 None | Some(serde_json::Value::String(_)) | Some(serde_json::Value::Null) => true,
                 Some(serde_json::Value::Array(parts)) => {
-                    parts.iter().all(|part| part.get("type").and_then(|t| t.as_str()) == Some("text"))
+                    // `cache_control` would bill cache writes above the input price.
+                    parts.iter().all(|part| part.get("type").and_then(|t| t.as_str()) == Some("text") && part.get("cache_control").is_none())
                 }
                 Some(_) => false,
             }
@@ -543,7 +544,8 @@ pub fn tenant_request(mut request: crate::types::ChatCompletionRequest) -> Resul
 /// text, assistant `tool_use` and user `tool_result` (text) blocks only.
 pub fn anthropic_text_only(request: &crate::anthropic::AnthropicMessagesRequest) -> bool {
     use serde_json::Value;
-    let kind = |block: &Value| block.get("type").and_then(Value::as_str).map(str::to_owned);
+    // A `cache_control` block would bill cache writes above the input price.
+    let kind = |block: &Value| block.get("cache_control").is_none().then(|| block.get("type").and_then(Value::as_str).map(str::to_owned)).flatten();
     let has = |block: &Value, key: &str| block.get(key).is_some_and(Value::is_string);
     let text_blocks = |value: Option<&Value>| match value {
         None | Some(Value::Null) | Some(Value::String(_)) => true,
@@ -736,6 +738,7 @@ mod tests {
             serde_json::json!({"model": "m", "messages": [{"role": "user", "content": [{"type": "image_url", "image_url": {"url": "x"}}]}]}),
             serde_json::json!({"model": "m", "messages": [{"role": "assistant", "content": null, "audio": {"id": "a"}}]}),
             serde_json::json!({"model": "m", "messages": [], "n": 3}),
+            serde_json::json!({"model": "m", "messages": [{"role": "user", "content": [{"type": "text", "text": "hi", "cache_control": {"type": "ephemeral"}}]}]}),
         ] {
             assert_eq!(tenant_request(request(refused.clone())).err(), Some(Refusal::UnsupportedContent), "{refused}");
         }
@@ -766,6 +769,7 @@ mod tests {
             serde_json::json!([{"role": "user", "content": [{"type": "tool_result", "tool_use_id": "i", "content": [image]}]}]),
             serde_json::json!([{"role": "assistant", "content": [{"type": "thinking", "thinking": "x"}]}]),
             serde_json::json!([{"role": "user", "content": [{"type": "tool_use", "id": "i", "name": "n"}]}]),
+            serde_json::json!([{"role": "user", "content": [{"type": "text", "text": "hi", "cache_control": {"type": "ephemeral"}}]}]),
         ] {
             assert!(!anthropic_text_only(&body(serde_json::json!({"model": "m", "max_tokens": 9, "messages": messages}))), "{messages}");
         }
