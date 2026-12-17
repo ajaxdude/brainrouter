@@ -2987,6 +2987,8 @@ impl Router {
         let review = review_traffic();
         if review && self.is_triage_dial(record, model) {
             warn!(provider = %record.id, model, "refusing to dial the triage model for a review");
+            // Nothing was sent: a tenant's reservation for this hop is refunded.
+            let _ = HOP_STATE.try_with(|hop| hop.unsent.store(true, std::sync::atomic::Ordering::SeqCst));
             return Err(crate::provider::ProviderError {
                 message: format!("the triage route ({}) never serves reviews", crate::config::TRIAGE_SELECTOR),
                 is_backend_fault: false,

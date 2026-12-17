@@ -542,7 +542,8 @@ stop is checked when a request arrives, so requests already in flight can oversh
 With `tenancy.required` the TCP listener serves only `POST /v1/chat/completions`,
 `POST /v1/messages` and `GET /health` (anything else, including `GET /v1/models`, is 404): the dashboard,
 `/api/*` and `/review` are not tenant-scoped and stay on the local Unix socket, so seed
-providers through it (`brainrouter cli provider ...`) or in `providers.json` before boot.
+providers through it (`brainrouter cli provider ...`) or in `providers.json` before boot. The socket then
+accepts only peers running as the daemon's own user (others, and unreadable credentials, are dropped).
 
 
 ---

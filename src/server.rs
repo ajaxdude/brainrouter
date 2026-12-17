@@ -526,6 +526,11 @@ fn request_is_destructive(method: &str, path: &str, _has_query: bool) -> bool {
         ))
 }
 
+/// A Unix-socket peer runs as this daemon's account (unknown is not).
+fn same_account(peer_uid: Option<u32>, own_uid: u32) -> bool {
+    peer_uid == Some(own_uid)
+}
+
 /// Handle incoming HTTP requests
 async fn handle_request(
     req: Request<Incoming>,
@@ -6014,6 +6019,16 @@ pub async fn run_with_listeners(
             match uds_listener.accept().await {
                 Ok((stream, _addr)) => {
                     debug!("New Unix socket connection");
+                    // Hosted: the socket is the management plane (events
+                    // of every tenant, providers): this account's peers only.
+                    if uds_state.tenancy.required {
+                        let peer = stream.peer_cred().ok().map(|cred| cred.uid());
+                        // SAFETY: geteuid has no preconditions and cannot fail.
+                        if !same_account(peer, unsafe { libc::geteuid() }) {
+                            warn!(peer_uid = ?peer, "refusing a Unix socket peer from another account (tenancy.required)");
+                            continue;
+                        }
+                    }
                     // The peer pid (UDS credentials). The cwd is read PER
                     // REQUEST, not cached at accept: a CLI process that
                     // chdir'd after connecting (the gate's black-box scope
@@ -6548,6 +6563,13 @@ mod tests {
         let started = tokio::time::Instant::now();
         assert!(await_routing(&mut rx, &walk_rx).await.is_err());
         assert_eq!(started.elapsed(), L3_FAST_FAIL_WINDOW);
+    }
+
+    #[test]
+    fn hosted_socket_peers_are_this_account_only() {
+        assert!(super::same_account(Some(501), 501));
+        assert!(!super::same_account(Some(0), 501));
+        assert!(!super::same_account(None, 501), "unreadable credentials are refused");
     }
 
     #[tokio::test(start_paused = true)]
