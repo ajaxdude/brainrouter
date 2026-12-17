@@ -26,6 +26,11 @@ class Apply(unittest.TestCase):
         self.assertNotIn(": true", out)
         self.assertIn("# comment kept", out)
 
+    def test_matches_the_policy_fixture_the_router_test_runs(self):
+        # tests/review_fallback_test.rs routes on this exact output.
+        fixture = os.path.join(os.path.dirname(os.path.abspath(__file__)), "applied_policy.yaml")
+        self.assertEqual(edit(SAMPLE, "cloud/cpu/cpu-review", "2026-12-14"), open(fixture).read())
+
     def test_idempotent(self):
         once = edit(SAMPLE, "cloud/cpu/cpu-review", "2026-12-14")
         self.assertEqual(edit(once, "cloud/cpu/cpu-review", "2026-12-14"), once)

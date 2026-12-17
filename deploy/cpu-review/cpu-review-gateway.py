@@ -37,8 +37,11 @@ REAP_SECS = float(CFG.get("reap_secs", 15))
 MODELS = CFG["models"]  # ordered by preference: [{alias, path, kv_gib, args}]
 # Flags the gateway owns: overriding them would load something the memory
 # check did not admit, pin the weights, or break the served-model record.
+# GPU placement flags are reserved too: this engine is the CPU-only last hop.
 RESERVED_FLAGS = {"-m", "--model", "-c", "--ctx-size", "--mlock", "--no-mmap", "-nmm", "-rtr", "--run-time-repack",
-                  "-np", "--parallel", "--alias", "-a", "--port", "--host", "-t", "--threads"}
+                  "-np", "--parallel", "--alias", "-a", "--port", "--host", "-t", "--threads",
+                  "-ngl", "--gpu-layers", "--n-gpu-layers", "-dev", "--device", "-ts", "--tensor-split",
+                  "-mg", "--main-gpu", "-sm", "--split-mode"}
 for _model in MODELS:
     _bad = [a for a in _model.get("args", []) if a.split("=")[0] in RESERVED_FLAGS]
     if _bad:
@@ -178,7 +181,7 @@ def status():
 def start_engine(model):
     argv = [SERVER_BIN, "-m", os.path.expanduser(model["path"]), "--alias", model["alias"],
             "--host", "127.0.0.1", "--port", str(UPSTREAM), "-t", THREADS, "-c", CTX,
-            "--parallel", "1", "--jinja"] + list(model.get("args", []))
+            "--parallel", "1", "-ngl", "0", "--jinja"] + list(model.get("args", []))
     # Transient unit: no per-model unit files; mmap is llama-server's default
     # and --mlock is never passed, so the pages stay reclaimable.
     cmd = SYSTEMD_RUN + [f"--unit={UNIT}", "--collect", "--property=Nice=10",

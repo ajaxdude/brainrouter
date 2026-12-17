@@ -16,7 +16,8 @@ actually answered, which the gateway sets.
   start, or the MemAvailable refusal with each model's need.
 - **Engine**: llama-server, CPU-only, run as the transient unit
   `cpu-review-llm` via `systemd-run --user`. It uses mmap, never `--mlock`, and
-  runs with `--parallel 1`. The gateway stops it after `idle_secs` (600 s)
+  runs with `--parallel 1` and `-ngl 0`; a model's `args` may not set GPU placement
+  flags (`-ngl`, `--device`, `--split-mode` and the like). The gateway stops it after `idle_secs` (600 s)
   without requests. A caller that disconnects cancels its generation.
 - **Operator block** (for GPU windows): `echo "reason" > ~/.config/cpu-review/block`,
   then `systemctl --user stop cpu-review-llm`. Remove the file to allow loads

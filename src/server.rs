@@ -2766,8 +2766,8 @@ async fn await_routing<T>(
     }
 }
 
-/// Messages: commit headers as soon as the route is known not to be a
-/// no-local cloud walk (`None`: defer, as before); wait out such a walk.
+/// Messages: wait for the routing headline within the fast-fail window
+/// (`None`: defer, as before), and wait out a no-local cloud walk.
 async fn await_cloud_walk<T>(
     rx: &mut tokio::sync::oneshot::Receiver<T>,
     signal: &mut tokio::sync::watch::Receiver<crate::router::RouteSignal>,
@@ -2777,11 +2777,12 @@ async fn await_cloud_walk<T>(
     loop {
         let current = *signal.borrow_and_update();
         match current {
-            crate::router::RouteSignal::Other => return None,
             crate::router::RouteSignal::CloudWalk(deadline) => {
                 return Some(tokio::time::timeout_at(deadline + CLOUD_WALK_GRACE, &mut *rx).await)
             }
-            crate::router::RouteSignal::Pending => {}
+            // Any other route: wait for its headline within the window, as chat
+            // does, so a route ready in time sends its provenance as headers.
+            crate::router::RouteSignal::Other | crate::router::RouteSignal::Pending => {}
         }
         tokio::select! {
             result = &mut *rx => return Some(Ok(result)),
@@ -2879,10 +2880,10 @@ pub(crate) async fn anthropic_messages_from_bytes(
         let _ = tx.send(stream_result);
     }));
 
-    // Headers wait only while the route resolves and, for a no-local cloud
-    // walk, until it ends, so an exhausted walk answers 429/503 with
-    // `Retry-After` before any 200. Every other route commits its headers as
-    // soon as it is known, and streams exactly as before.
+    // Headers wait for the routing headline up to the fast-fail window, as on
+    // chat, and for a no-local cloud walk until it ends, so an exhausted walk
+    // answers 429/503 with `Retry-After` before any 200. A slower route
+    // commits its headers at the window and streams exactly as before.
     let mut rx = rx;
     // Set when the routed stream is ready before headers: they carry the provenance.
     let mut known = None;
@@ -6356,7 +6357,7 @@ mod tests {
     #[tokio::test(start_paused = true)]
     async fn messages_headers_wait_only_for_a_no_local_cloud_walk() {
         use crate::router::RouteSignal;
-        // A route known to be something else commits headers at once.
+        // Any other route: headers wait for its headline, up to the window.
         let (_tx, mut rx) = tokio::sync::oneshot::channel::<u8>();
         let (walk_tx, mut walk_rx) = tokio::sync::watch::channel(RouteSignal::Pending);
         let started = tokio::time::Instant::now();
@@ -6366,7 +6367,19 @@ mod tests {
             std::future::pending::<()>().await;
         });
         assert!(await_cloud_walk(&mut rx, &mut walk_rx).await.is_none());
-        assert_eq!(started.elapsed(), std::time::Duration::from_millis(5));
+        assert_eq!(started.elapsed(), L3_FAST_FAIL_WINDOW);
+        // ... and a route ready in time answers before headers.
+        let (tx, mut rx) = tokio::sync::oneshot::channel::<u8>();
+        let (walk_tx, mut walk_rx) = tokio::sync::watch::channel(RouteSignal::Pending);
+        let started = tokio::time::Instant::now();
+        tokio::spawn(async move {
+            walk_tx.send_replace(RouteSignal::Other);
+            tokio::time::sleep(std::time::Duration::from_secs(2)).await;
+            let _ = tx.send(4);
+            std::future::pending::<()>().await;
+        });
+        assert_eq!(await_cloud_walk(&mut rx, &mut walk_rx).await.expect("ready").unwrap().unwrap(), 4);
+        assert_eq!(started.elapsed(), std::time::Duration::from_secs(2));
 
         // A no-local cloud walk is waited out until it answers.
         let (tx, mut rx) = tokio::sync::oneshot::channel::<u8>();

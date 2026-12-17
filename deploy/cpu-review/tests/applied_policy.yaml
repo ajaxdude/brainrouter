@@ -1,0 +1,20 @@
+review:
+  max_iterations: 5
+  fallback_chain:
+    - cloud/deepinfra/deepseek
+    - cloud/cpu/cpu-review
+  # comment kept
+  # 2026-12-14: Jerome - chat and review fall through Synthetic -> DeepInfra ->
+  # the on-demand CPU engine (cloud/cpu, ik_llama.cpp); Crucible is not in
+  # this chain. Revert: ~/.local/bin/brainrouter-config-rollback.sh
+  allow_local_fallback: false
+bridge:
+  x: 1
+cloud:
+  fallback_chain:
+    - cloud/deepinfra/deepseek
+    - cloud/cpu/cpu-review
+  # 2026-12-14: Jerome - chat and review fall through Synthetic -> DeepInfra ->
+  # the on-demand CPU engine (cloud/cpu, ik_llama.cpp); Crucible is not in
+  # this chain. Revert: ~/.local/bin/brainrouter-config-rollback.sh
+  local_fallback: false

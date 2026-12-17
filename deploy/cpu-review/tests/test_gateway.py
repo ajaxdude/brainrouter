@@ -113,6 +113,7 @@ class Gateway(unittest.TestCase):
         self.assertIn("LGTM", body); self.assertIn("[DONE]", body)
         start = self.starts()[0]
         self.assertIn("--alias big-model", start); self.assertNotIn("--mlock", start)
+        self.assertIn(" -ngl 0 ", start, "the engine is pinned to the CPU")
         self.assertEqual(self.chat()[0], 200)
         self.assertEqual(len(self.starts()), 1, "a warm engine is reused")
         deadline = time.time() + 6
@@ -180,11 +181,12 @@ class Gateway(unittest.TestCase):
 
 class Config(unittest.TestCase):
     def test_reserved_engine_flags_are_rejected(self):
-        tmp = tempfile.mkdtemp(); cfg = os.path.join(tmp, "c.json")
-        json.dump({"server_bin": "x", "models": [{"alias": "m", "path": "p", "args": ["--mlock"]}]}, open(cfg, "w"))
-        run = subprocess.run([sys.executable, os.path.join(HERE, "..", "cpu-review-gateway.py")],
-                             env=dict(os.environ, CPU_REVIEW_CONFIG=cfg), capture_output=True, text=True, timeout=10)
-        self.assertNotEqual(run.returncode, 0); self.assertIn("--mlock", run.stderr)
+        for flag in ["--mlock", "-ngl", "--n-gpu-layers=99", "--device", "--split-mode"]:
+            tmp = tempfile.mkdtemp(); cfg = os.path.join(tmp, "c.json")
+            json.dump({"server_bin": "x", "models": [{"alias": "m", "path": "p", "args": [flag]}]}, open(cfg, "w"))
+            run = subprocess.run([sys.executable, os.path.join(HERE, "..", "cpu-review-gateway.py")],
+                                 env=dict(os.environ, CPU_REVIEW_CONFIG=cfg), capture_output=True, text=True, timeout=10)
+            self.assertNotEqual(run.returncode, 0, flag); self.assertIn(flag, run.stderr)
 
 
 if __name__ == "__main__":

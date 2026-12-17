@@ -2749,7 +2749,6 @@ async fn no_chat_failure_class_after_output_is_replayed() {
         ("5xx", "mid5xx"),
         ("ambiguous 503 after output", "mid503"),
         ("reset", "midreset"),
-        ("stall", "midstall"),
     ] {
         checks.push(tokio::spawn(async move {
             let fleet = MockFleet::start().await;
@@ -2762,23 +2761,17 @@ async fn no_chat_failure_class_after_output_is_replayed() {
             let brainrouter::provider::ProviderResponse::Stream(mut stream) = response;
             let mut text = String::new();
             let mut failed = false;
-            // A mid-stream stall only ends at the 180 s stall timeout: watch 2 s.
-            let _ = tokio::time::timeout(std::time::Duration::from_secs(2), async {
-                while let Some(chunk) = futures_util::StreamExt::next(&mut stream).await {
-                    match chunk {
-                        Ok(bytes) => text.push_str(&String::from_utf8_lossy(&bytes)),
-                        Err(_) => failed = true,
-                    }
+            while let Some(chunk) = futures_util::StreamExt::next(&mut stream).await {
+                match chunk {
+                    Ok(bytes) => text.push_str(&String::from_utf8_lossy(&bytes)),
+                    Err(_) => failed = true,
                 }
-            })
-            .await;
-            assert!(text.contains("appro"), "{class}: the started answer reaches the caller: {text}");
-            if provider != "midstall" {
-                assert!(
-                    failed || text.contains("error") || text.contains("Insufficient"),
-                    "{class}: the failure is visible to the caller: {text}"
-                );
             }
+            assert!(text.contains("appro"), "{class}: the started answer reaches the caller: {text}");
+            assert!(
+                failed || text.contains("error") || text.contains("Insufficient"),
+                "{class}: the failure is visible to the caller: {text}"
+            );
             let calls: Vec<String> = fleet.calls().into_iter().map(|(path, _)| path).collect();
             assert!(!calls.iter().any(|path| path.starts_with("/deep/") || path.starts_with("/local/")), "{class}: replayed: {calls:?}");
         }));
@@ -2786,6 +2779,36 @@ async fn no_chat_failure_class_after_output_is_replayed() {
     for check in checks {
         check.await.unwrap();
     }
+}
+
+/// A chat that goes silent after output ends with the stall error at the
+/// stall deadline (paused clock), and is never replayed on the next hop.
+#[tokio::test]
+async fn a_chat_that_stalls_after_output_errors_at_the_deadline_and_is_not_replayed() {
+    isolate_user_state();
+    let fleet = MockFleet::start().await;
+    let router = proxy_router(&fleet, format!("{}/local/v1", fleet.url), &["cloud/deep/model-b"], false, Arc::new(HealthTracker::new()));
+    let (response, info) = proxy_chat(&router, "cloud/midstall/model-a").await.expect("committed on output");
+    assert_eq!(served_provider(&info).as_deref(), Some("midstall"));
+    let brainrouter::provider::ProviderResponse::Stream(mut stream) = response;
+    let first = futures_util::StreamExt::next(&mut stream).await.unwrap().unwrap();
+    assert!(String::from_utf8_lossy(&first).contains("appro"));
+    tokio::time::pause();
+    let started = tokio::time::Instant::now();
+    let error = futures_util::StreamExt::next(&mut stream).await.unwrap().expect_err("the stall surfaces");
+    assert!(format!("{error:#}").contains("stalled"), "{error:#}");
+    assert!(started.elapsed() >= std::time::Duration::from_secs(180), "{:?}", started.elapsed());
+    assert!(futures_util::StreamExt::next(&mut stream).await.is_none(), "the stream ends after the stall");
+    let calls: Vec<String> = fleet.calls().into_iter().map(|(path, _)| path).collect();
+    assert_eq!(calls, vec!["/midstall/v1/chat/completions".to_string()], "never replayed");
+}
+
+/// The deployed cloud policy: `deploy/cpu-review/apply_brainrouter_config.py`
+/// output (its tests pin the fixture), parsed as the daemon parses `cloud:`.
+fn deployed_cloud_policy() -> brainrouter::config::CloudChatConfig {
+    let yaml: serde_yaml::Value =
+        serde_yaml::from_str(include_str!("../deploy/cpu-review/tests/applied_policy.yaml")).unwrap();
+    serde_yaml::from_value(yaml["cloud"].clone()).unwrap()
 }
 
 /// The approved cloud chain, as live: the bare `cloud` selector on the
@@ -2810,11 +2833,10 @@ async fn the_cloud_chain_is_synthetic_then_deepinfra_then_cpu_and_never_local() 
         set_local_base(Some(format!("{}/local/v1", fleet.url)));
         let mut router = build_router(&fleet.url, Arc::new(RoleCardStore::memory(Default::default())), Arc::new(HealthTracker::new()), providers);
         set_local_base(None);
-        router.install_cloud_chat(brainrouter::config::CloudChatConfig {
-            fallback_chain: vec!["cloud/deepinfra/deepseek-v4".into(), "cloud/cpu/cpu-review".into()],
-            local_fallback: false,
-            ..Default::default()
-        });
+        let policy = deployed_cloud_policy();
+        assert_eq!(policy.fallback_chain, vec!["cloud/deepinfra/deepseek", "cloud/cpu/cpu-review"]);
+        assert!(!policy.local_fallback, "no local (resident GPU engine) hop");
+        router.install_cloud_chat(policy);
         let result = proxy_chat(&router, "cloud").await;
         let paths: Vec<String> = fleet.calls().into_iter().map(|(path, _)| path).collect();
         assert_eq!(
