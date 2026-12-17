@@ -2585,6 +2585,12 @@ impl Router {
                                     if let Err(error) = tenant.spend.settle(&tenant.id, cost, Some(reservation), true) {
                                         warn!(tenant = %tenant.id, %error, "tenant spend accrual failed");
                                     }
+                                    // On the operator's key it counts toward the provider's month too.
+                                    if !byo {
+                                        if let Err(error) = self.budget.record(&record.id, cost, false, *input, *output) {
+                                            debug!(provider = %record.id, %error, "budget accrual failed");
+                                        }
+                                    }
                                 }
                             }
                             warn!(provider = %record.id, error = %error, "Provider stream failed before output, falling back");
@@ -4276,7 +4282,7 @@ async fn peek_cloud_stream(
                     return ManifestPeek::Accepted { stream: converted, model };
                 }
                 // A complete empty answer with its usage: a known bill.
-                if has_choices {
+                if value.get("choices").is_some_and(serde_json::Value::is_array) {
                     if let Some(usage) = final_usage(&format!("data: {value}\n\n")) {
                         return ManifestPeek::Failed(anyhow::Error::new(EmptyFinish { usage: Some(usage) }));
                     }

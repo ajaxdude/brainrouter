@@ -401,8 +401,12 @@ impl TenantSpend {
         bump(&mut ledger, tenant, &reservation.day, reservation.usd);
         match self.persist(&ledger) {
             Ok(()) if !self.dirty.load(std::sync::atomic::Ordering::SeqCst) => Ok(reservation),
-            // Published but not synced: it stays billed, the hop is not dialed.
-            Ok(()) => Err(Refusal::Unavailable),
+            // Published but not synced: not dialed, so rolled back; the ledger
+            // stays dirty until the corrected snapshot is durable.
+            Ok(()) => {
+                bump(&mut ledger, tenant, &reservation.day, -reservation.usd);
+                Err(Refusal::Unavailable)
+            }
             Err(error) => {
                 // Never published or dialed: the charge must not land on a retry.
                 bump(&mut ledger, tenant, &reservation.day, -reservation.usd);
@@ -487,7 +491,17 @@ fn durable_write_0600(path: &Path, bytes: &[u8]) -> Result<bool> {
     tmp.as_file().set_permissions(std::fs::Permissions::from_mode(0o600))?;
     tmp.as_file().sync_all()?;
     tmp.persist(path).map_err(|error| error.error)?;
+    #[cfg(test)]
+    if UNSYNCED_DIR.with(std::cell::Cell::get) {
+        return Ok(false);
+    }
     Ok(dir.sync_all().is_ok())
+}
+
+#[cfg(test)]
+thread_local! {
+    /// Simulates a directory sync failure after a published rename.
+    static UNSYNCED_DIR: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
 
 /// Output cap set on a tenant request that names none, so its reservation
@@ -702,6 +716,21 @@ mod tests {
         std::fs::set_permissions(dir.path(), std::fs::Permissions::from_mode(0o700)).unwrap();
         assert_eq!(free, Some(Refusal::Unavailable), "not even a free hop dials on a dirty ledger");
         assert!(spend.reserve("acme", 0.0, &roomy).is_ok(), "the retry flushes it");
+    }
+
+    #[test]
+    fn an_unsynced_reservation_is_never_billed() {
+        let roomy = Budget { window_days: 1, warn_usd: 1e9, limit_usd: 1e9 };
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("tenant_spend.json");
+        let spend = TenantSpend::load(path.clone()).unwrap();
+        UNSYNCED_DIR.with(|c| c.set(true));
+        let refused = spend.reserve("acme", 5.0, &roomy).err();
+        UNSYNCED_DIR.with(|c| c.set(false));
+        assert_eq!(refused, Some(Refusal::Unavailable));
+        assert_eq!(spend.spent("acme", 1), 0.0, "not dialed, not billed");
+        assert!(spend.reserve("acme", 0.0, &roomy).is_ok(), "the retry flushes the corrected snapshot");
+        assert_eq!(TenantSpend::load(path).unwrap().spent("acme", 1), 0.0);
     }
 
     #[test]
