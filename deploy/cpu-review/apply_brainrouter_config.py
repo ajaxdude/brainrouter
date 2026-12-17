@@ -107,7 +107,7 @@ def main(argv):
         sys.exit(f"{argv[0]!r} is not a model id Brainrouter accepts; nothing changed")
     edits = []
     # A symlinked config is edited at its target, not replaced by a file.
-    for path in map(os.path.realpath, argv[1:]):
+    for path in dict.fromkeys(map(os.path.realpath, argv[1:])):
         text = open(path).read()
         try:
             edits.append((path, text, edit(text, member, datetime.date.today().isoformat())))

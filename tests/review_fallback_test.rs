@@ -3131,3 +3131,59 @@ async fn the_lan_preview_of_a_cloud_routed_auto_review_skips_the_triage_model() 
         assert!(!seen.iter().any(|model| model == "oss" || model.contains("triage-canonical")), "{card}: {seen:?}");
     }
 }
+
+/// The LAN preview resolves a chain-member primary strictly, like dispatch:
+/// with DeepInfra removed it requires the CPU peer that will serve, not a
+/// `deepinfra/deepseek` passthrough on Synthetic.
+#[tokio::test]
+async fn the_lan_preview_of_a_removed_chain_member_is_the_rest_of_the_chain() {
+    isolate_user_state();
+    let fleet = MockFleet::start().await;
+    let mut synthetic = record("synthetic", format!("{}/local/v1", fleet.url));
+    synthetic.kind = ProviderKind::Manifest;
+    synthetic.auto = true;
+    let providers = Arc::new(ProviderStore::in_memory_with(vec![
+        synthetic,
+        record_with("cpu", format!("{}/cpuslow/v1", fleet.url), true),
+    ]));
+    let mut router = build_router(&fleet.url, Arc::new(RoleCardStore::memory(Default::default())), Arc::new(HealthTracker::new()), providers);
+    router.install_cloud_chat(deployed_cloud_policy());
+    let request: brainrouter::types::ChatCompletionRequest = serde_json::from_value(
+        json!({"model": "cloud/deepinfra/deepseek", "messages": [{"role": "user", "content": "hi"}]}),
+    )
+    .unwrap();
+    let seen = router.expose_candidates(&request, "main", "").await;
+    assert!(seen.iter().any(|model| model.contains("cpu-review")), "{seen:?}");
+    assert!(!seen.iter().any(|model| model.contains("deepseek")), "{seen:?}");
+}
+
+/// A `review`-tagged `subs` request (role subagent) is still review traffic:
+/// its preview skips the triage model as dispatch does.
+#[tokio::test]
+async fn the_lan_preview_of_review_tagged_subs_skips_the_triage_model() {
+    isolate_user_state();
+    let fleet = MockFleet::start().await;
+    let mut synthetic = record("synthetic", format!("{}/local/v1", fleet.url));
+    synthetic.kind = ProviderKind::Manifest;
+    synthetic.auto = true;
+    let mut deepinfra = record("deepinfra", format!("{}/http402/v1", fleet.url));
+    deepinfra.models = vec![serde_json::from_value(json!({"id": "triage-canonical", "alias": "oss"})).unwrap()];
+    let providers = Arc::new(ProviderStore::in_memory_with(vec![
+        synthetic,
+        deepinfra,
+        record_with("cpu", format!("{}/cpuslow/v1", fleet.url), true),
+    ]));
+    let cards = Arc::new(RoleCardStore::memory(Default::default()));
+    cards.set_assignment(GLOBAL_SCOPE, Role::Subagent, "cloud").unwrap();
+    let mut router = build_router(&fleet.url, cards, Arc::new(HealthTracker::new()), providers);
+    router.install_cloud_chat(brainrouter::config::CloudChatConfig {
+        fallback_chain: vec!["cloud/deepinfra/oss".into(), "cloud/cpu/cpu-review".into()],
+        local_fallback: false,
+        triage_model: Some("cloud/deepinfra/triage-canonical".into()),
+    });
+    let request: brainrouter::types::ChatCompletionRequest =
+        serde_json::from_value(json!({"model": "subs", "messages": [{"role": "user", "content": "hi"}]})).unwrap();
+    let seen = router.expose_candidates(&request, "review", "").await;
+    assert!(seen.iter().any(|model| model.contains("cpu-review")), "{seen:?}");
+    assert!(!seen.iter().any(|model| model == "oss" || model.contains("triage-canonical")), "{seen:?}");
+}

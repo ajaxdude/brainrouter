@@ -175,6 +175,17 @@ class Writes(unittest.TestCase):
         self.assertIn("cloud/cpu/cpu-review", open(target).read())
         self.assertEqual(os.stat(target).st_mode & 0o777, 0o600)
 
+    def test_two_links_to_one_config_edit_it_once(self):
+        import tempfile
+        import apply_brainrouter_config as apply
+        tmp = tempfile.mkdtemp()
+        target = os.path.join(tmp, "target.yaml")
+        open(target, "w").write(SAMPLE)
+        for name in ("a.yaml", "b.yaml"):
+            os.symlink(target, os.path.join(tmp, name))
+        apply.main(["cpu-review", os.path.join(tmp, "a.yaml"), os.path.join(tmp, "b.yaml")])
+        self.assertEqual(open(target).read().count("cloud/cpu/cpu-review"), 2)
+
     def test_a_full_disk_while_staging_replaces_nothing(self):
         import tempfile
         from unittest import mock

@@ -2924,10 +2924,18 @@ impl Router {
                 let query = self.pool_query(request, None);
                 let records = self.providers.snapshot();
                 let policy = &self.cloud_chat;
-                // Dispatch never dials the triage model for a review.
-                let triage = if review_strict { self.triage_identity() } else { None };
-                let mut targets: Vec<_> =
-                    crate::providers::resolve_cloud_target(&records, cloud_model.as_deref(), &query).into_iter().collect();
+                // Dispatch never dials the triage model for review traffic
+                // (a `review` header even when `subs` set the role).
+                let triage = if review_strict || header_role == Role::Review { self.triage_identity() } else { None };
+                // A primary naming a chain member resolves strictly, as in
+                // `route_cloud_chat`.
+                let chain_primary = cloud_model.is_some()
+                    && policy.fallback_chain.iter().filter_map(|sel| cloud_chain_member(sel)).any(|member| member == cloud_model);
+                let mut targets: Vec<_> = if chain_primary {
+                    crate::providers::resolve_chain_hop(&records, cloud_model.as_deref(), &query).into_iter().collect()
+                } else {
+                    crate::providers::resolve_cloud_target(&records, cloud_model.as_deref(), &query).into_iter().collect()
+                };
                 if policy.is_active() {
                     for member in policy.fallback_chain.iter().filter_map(|sel| cloud_chain_member(sel)) {
                         targets.extend(crate::providers::resolve_chain_hop(&records, member.as_deref(), &query));
