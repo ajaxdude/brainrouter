@@ -3671,30 +3671,36 @@ async fn usage_releases_the_reservation_only_with_the_terminal_frame() {
 #[tokio::test]
 async fn a_tenant_never_dials_a_gateway_auto_even_priced() {
     let fleet_srv = MockFleet::start().await;
-    let mut gateway = record("gw", format!("{}/deep/v1", fleet_srv.url));
-    gateway.kind = ProviderKind::Manifest;
-    gateway.models = vec![serde_json::from_value(json!({"id": "auto", "price": {"in": 1000.0, "out": 1000.0}})).unwrap()];
-    let scope = tenant("acme", Some(&["cloud/gw/auto"]), &[]);
-    let run = tenant_chat(&fleet_srv, Some(scope.clone()), "cloud", false, &[], vec![gateway], Arc::new(HealthTracker::new()), Arc::new(brainrouter::provider_budget::ProviderBudget::in_memory())).await;
-    assert!(run.result.is_err());
-    assert!(run.calls.is_empty(), "{:?}", run.calls);
-    assert_eq!(scope.spend.spent("acme", 1), 0.0);
+    for model in ["auto", "openrouter/auto"] {
+        let mut gateway = record("gw", format!("{}/deep/v1", fleet_srv.url));
+        gateway.kind = ProviderKind::Manifest;
+        gateway.models = vec![serde_json::from_value(json!({"id": model, "price": {"in": 1000.0, "out": 1000.0}})).unwrap()];
+        let selector = format!("cloud/gw/{model}");
+        let scope = tenant("acme", Some(&[selector.as_str()]), &[]);
+        let run = tenant_chat(&fleet_srv, Some(scope.clone()), "cloud", false, &[], vec![gateway], Arc::new(HealthTracker::new()), Arc::new(brainrouter::provider_budget::ProviderBudget::in_memory())).await;
+        assert!(run.result.is_err(), "{model}");
+        assert!(run.calls.is_empty(), "{model}: {:?}", run.calls);
+        assert_eq!(scope.spend.spent("acme", 1), 0.0);
+    }
 }
 
 #[tokio::test]
 async fn a_tenant_tool_exchange_skips_an_anthropic_hop() {
     let fleet_srv = MockFleet::start().await;
-    let mut anthro = priced("anthro", format!("{}/deep/v1", fleet_srv.url));
-    anthro.kind = ProviderKind::Anthropic;
-    let scope = tenant("acme", Some(&["cloud/anthro/m", "cloud/deep/m"]), &[]);
-    let request: brainrouter::types::ChatCompletionRequest = serde_json::from_value(json!({
+    let offered = json!({"model": "cloud", "stream": true, "messages": [{"role": "user", "content": "weather?"}],
+        "tools": [{"type": "function", "function": {"name": "w", "parameters": {"type": "object"}}}]});
+    let exchange = json!({
         "model": "cloud", "stream": true, "messages": [
             {"role": "user", "content": "weather?"},
             {"role": "assistant", "content": "checking", "tool_calls": [{"id": "c1", "type": "function", "function": {"name": "w", "arguments": "{}"}}]},
             {"role": "tool", "tool_call_id": "c1", "content": "sunny"}
         ]
-    }))
-    .unwrap();
+    });
+    for body in [offered, exchange] {
+    let mut anthro = priced("anthro", format!("{}/deep/v1", fleet_srv.url));
+    anthro.kind = ProviderKind::Anthropic;
+    let scope = tenant("acme", Some(&["cloud/anthro/m", "cloud/deep/m"]), &[]);
+    let request: brainrouter::types::ChatCompletionRequest = serde_json::from_value(body).unwrap();
     let before = fleet_srv.seen.lock().unwrap().len();
     let router = build_router_with_budget(
         &fleet_srv.url,
@@ -3708,6 +3714,7 @@ async fn a_tenant_tool_exchange_skips_an_anthropic_hop() {
     assert_eq!(info.provider.as_deref(), Some("deep"));
     let paths: Vec<String> = fleet_srv.seen.lock().unwrap()[before..].iter().map(|(path, _)| path.clone()).collect();
     assert!(paths.iter().all(|p| p.ends_with("/chat/completions")), "the Anthropic hop was never dialed: {paths:?}");
+    }
 }
 
 #[tokio::test]

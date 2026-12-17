@@ -2413,7 +2413,7 @@ impl Router {
                 "provider `{}` has no price for `{}`; refused before dispatch for a metered tenant",
                 record.id, resolved.model
             ));
-        } else if tenant.is_some() && dial_model.eq_ignore_ascii_case("auto") {
+        } else if tenant.is_some() && dial_model.rsplit('/').next().is_some_and(|m| m.eq_ignore_ascii_case("auto")) {
             // A gateway `auto` picks the model upstream: its price is not the bill.
             warn!(provider = %record.id, "gateway auto model; not dialed for a tenant");
             primary_error = Some(format!(
@@ -2422,10 +2422,11 @@ impl Router {
             ));
         } else if tenant.is_some()
             && record.kind == crate::providers::ProviderKind::Anthropic
-            && request.messages.iter().any(|m| m.role == "tool" || m.tool_calls.as_ref().is_some_and(|c| !c.is_empty()))
+            && (request.extra.get("tools").is_some_and(|t| t.as_array().is_none_or(|t| !t.is_empty()))
+                || request.messages.iter().any(|m| m.role == "tool" || m.tool_calls.as_ref().is_some_and(|c| !c.is_empty())))
         {
-            // shortcut: the Anthropic adapter drops tool calls from mixed turns and
-            // unlinks tool results; tenant tool exchanges skip such hops until it maps them.
+            // shortcut: the Anthropic adapter drops tool calls and unlinks tool
+            // results; tenant tool use skips such hops until it maps them.
             warn!(provider = %record.id, "tool exchange on an Anthropic hop; not dialed for a tenant");
             primary_error = Some(format!(
                 "provider `{}` cannot carry this tool exchange; refused before dispatch for a tenant",
@@ -2455,7 +2456,7 @@ impl Router {
         let mut accepted: Option<crate::provider::SseStream> = None;
         // A tenant's estimated prompt is on disk before the dial: a cancel,
         // timeout or crash after dispatch can never leave upstream work unbilled.
-        let mut charge = PromptCharge(None);
+        let mut charge = PromptCharge(None, HOP_STATE.try_with(Arc::clone).ok());
         let mut held = None;
         if primary_error.is_none() {
             if tenant.is_some() {
@@ -2477,7 +2478,7 @@ impl Router {
                     u64::from(request.max_tokens.unwrap_or(crate::tenants::DEFAULT_MAX_OUTPUT_TOKENS)),
                 );
                 match tenant.spend.reserve(&tenant.id, cost, &tenant.budget) {
-                    Ok(reservation) => charge = PromptCharge(Some((Arc::clone(tenant), reservation))),
+                    Ok(reservation) => charge.0 = Some((Arc::clone(tenant), reservation)),
                     Err(refusal) => {
                         if refusal == crate::tenants::Refusal::BudgetExhausted {
                             let _ = tenant.refused.set(refusal);
@@ -4686,12 +4687,23 @@ fn wrap_with_timeout(
 /// A tenant hop's reservation (prompt + output cap), already on the ledger:
 /// refunded on a 4xx refusal, handed to the stream meter on success, kept on
 /// any other path (a failed peek, a hop timeout, a cancelled walk).
-struct PromptCharge(Option<(Arc<crate::tenants::Scope>, crate::tenants::Reservation)>);
+/// The hop's state is kept so a refusal whose body never arrived (the hop
+/// timed out reading it) is still refunded when the attempt is dropped.
+struct PromptCharge(Option<(Arc<crate::tenants::Scope>, crate::tenants::Reservation)>, Option<Arc<HopState>>);
 
 impl PromptCharge {
     fn refund(&mut self) {
         if let Some((tenant, reservation)) = self.0.take() {
             tenant.spend.refund(&tenant.id, &reservation);
+        }
+    }
+}
+
+impl Drop for PromptCharge {
+    fn drop(&mut self) {
+        let status = self.1.as_ref().map_or(0, |hop| hop.status.load(std::sync::atomic::Ordering::SeqCst));
+        if (400..500).contains(&status) && status != 408 {
+            self.refund();
         }
     }
 }
@@ -5336,6 +5348,30 @@ fn extract_prompt_excerpt(request: &ChatCompletionRequest) -> String {
         raw[..end].to_string()
     } else {
         raw
+    }
+}
+
+#[cfg(test)]
+mod prompt_charge_tests {
+    use super::*;
+
+    #[test]
+    fn a_refusal_whose_body_never_arrived_is_refunded_when_the_hop_is_dropped() {
+        for (status, refunded) in [(0u16, false), (400, true), (429, true), (408, false), (503, false)] {
+            let scope = Arc::new(crate::tenants::Scope {
+                id: "acme".into(),
+                chain: None,
+                provider_keys: Default::default(),
+                budget: crate::tenants::Budget { window_days: 1, warn_usd: 1e9, limit_usd: 1e9 },
+                spend: Arc::new(crate::tenants::TenantSpend::in_memory()),
+                refused: Default::default(),
+            });
+            let reservation = scope.spend.reserve("acme", 10.0, &scope.budget).unwrap();
+            let hop = Arc::new(HopState::default());
+            hop.status.store(status, std::sync::atomic::Ordering::SeqCst);
+            drop(PromptCharge(Some((Arc::clone(&scope), reservation)), Some(hop)));
+            assert_eq!(scope.spend.spent("acme", 1), if refunded { 0.0 } else { 10.0 }, "HTTP {status}");
+        }
     }
 }
 
