@@ -2492,6 +2492,8 @@ impl Router {
                     Err(refusal) => {
                         if refusal == crate::tenants::Refusal::BudgetExhausted {
                             let _ = tenant.refused.set(refusal);
+                            // The latest hop's outcome answers: this stop, not an earlier dial.
+                            tenant.dialed.store(false, std::sync::atomic::Ordering::SeqCst);
                         }
                         warn!(tenant = %tenant.id, refusal = refusal.kind(), "tenant hop not dialed");
                         primary_error = Some(format!("{}; refused before dispatch", refusal.message()));

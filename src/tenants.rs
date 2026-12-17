@@ -643,8 +643,8 @@ pub struct Scope {
     pub spend: Arc<TenantSpend>,
     /// Why the walk refused this request (the handler's HTTP answer).
     pub refused: std::sync::OnceLock<Refusal>,
-    /// A hop was reserved for and dialed: its outcome, not an unaffordable
-    /// earlier hop, is the answer.
+    /// The latest hop decided was dialed (not refused for budget): its
+    /// outcome, not an earlier unaffordable hop, is the answer.
     pub dialed: std::sync::atomic::AtomicBool,
 }
 

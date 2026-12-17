@@ -3772,6 +3772,12 @@ async fn an_unaffordable_hop_does_not_mask_a_dialed_fallback_failure() {
     costly.models = vec![serde_json::from_value(json!({"id": "m", "price": {"in": 1e15, "out": 1e15}})).unwrap()];
     let _ = tenant_chat(&fleet_srv, Some(scope.clone()), "cloud", false, &[], vec![costly], Arc::new(HealthTracker::new()), Arc::new(brainrouter::provider_budget::ProviderBudget::in_memory())).await;
     assert_eq!(scope.refusal(), Some(brainrouter::tenants::Refusal::BudgetExhausted));
+    // A dialed hop fails, then the next does not fit: 402.
+    let scope = tenant("acme", Some(&["cloud/down/m", "cloud/costly/m"]), &[]);
+    let mut costly = priced("costly", format!("{}/deep/v1", fleet_srv.url));
+    costly.models = vec![serde_json::from_value(json!({"id": "m", "price": {"in": 1e15, "out": 1e15}})).unwrap()];
+    let _ = tenant_chat(&fleet_srv, Some(scope.clone()), "cloud", false, &[], vec![priced("down", format!("{}/down/v1", fleet_srv.url)), costly], Arc::new(HealthTracker::new()), Arc::new(brainrouter::provider_budget::ProviderBudget::in_memory())).await;
+    assert_eq!(scope.refusal(), Some(brainrouter::tenants::Refusal::BudgetExhausted), "the stop after the dial answers");
 }
 
 #[tokio::test]
