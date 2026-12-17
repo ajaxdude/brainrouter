@@ -2015,10 +2015,9 @@ impl Router {
         // A primary naming a chain member (a stand-in walk's first hop)
         // resolves strictly and dispatches pinned, never as a passthrough.
         // A tenant never takes the bare `auto`/pool primary: its plan is its
-        // chain (else the server's explicit chain), every hop bound to the
-        // provider it names.
-        let tenant_chain = crate::tenants::current()
-            .map(|tenant| tenant.chain.clone().unwrap_or_else(|| policy.fallback_chain.clone()));
+        // chain (its own, else `tenancy.default_chain`), every hop bound to
+        // the provider it names.
+        let tenant_chain = crate::tenants::current().map(|tenant| tenant.chain.clone().unwrap_or_default());
         let chain_primary = cloud_model.is_some()
             && policy.fallback_chain.iter().filter_map(|sel| cloud_chain_member(sel)).any(|member| member == cloud_model);
         let primary = if tenant_chain.is_some() {
@@ -2418,6 +2417,22 @@ impl Router {
 
         let mut model_key = requested_cloud_model.clone();
         let mut accepted: Option<crate::provider::SseStream> = None;
+        // A tenant's estimated prompt is on disk before the dial: a cancel,
+        // timeout or crash after dispatch can never leave upstream work unbilled.
+        let mut charge = PromptCharge(None);
+        if primary_error.is_none() {
+            if let Some(tenant) = tenant.as_ref() {
+                let bytes = serde_json::to_vec(&request).map(|v| v.len()).unwrap_or(0);
+                let cost = crate::provider_budget::cost_of(price, crate::provider_budget::estimate_tokens(bytes), 0);
+                match tenant.spend.record(&tenant.id, cost) {
+                    Ok(()) => charge = PromptCharge(Some((Arc::clone(tenant), cost))),
+                    Err(error) => {
+                        warn!(tenant = %tenant.id, %error, "tenant spend reservation not durable; hop not dialed");
+                        primary_error = Some("tenant spend ledger write failed; refused before dispatch".to_string());
+                    }
+                }
+            }
+        }
         if primary_error.is_none() {
             let is_manifest = record.kind == crate::providers::ProviderKind::Manifest;
             // A LAN peer runs a local model whose load or prefill can take
@@ -2453,15 +2468,10 @@ impl Router {
                     // that dies before output falls back instead of reaching
                     // the caller.
                     note_hop_headers();
-                    // The upstream took the request and may bill its prompt.
-                    let mut charge = PromptCharge(tenant.as_ref().map(|t| {
-                        let bytes = serde_json::to_vec(&request).map(|v| v.len()).unwrap_or(0);
-                        (Arc::clone(t), crate::provider_budget::cost_of(price, crate::provider_budget::estimate_tokens(bytes), 0))
-                    }));
                     match peek_cloud_stream(stream, is_manifest, first_output).await {
                         ManifestPeek::Accepted { stream, model } => {
                             // The stream meter bills the whole exchange.
-                            charge.disarm();
+                            charge.refund();
                             if let Some(model) = model {
                                 model_key = model;
                             }
@@ -2471,7 +2481,7 @@ impl Router {
                             accepted = Some(stream);
                         }
                         ManifestPeek::PseudoError(None) => {
-                            charge.disarm();
+                            charge.refund();
                             // Manifest's bare `model: manifest` sentinel:
                             // reachable but cannot fulfill. Fall back WITHOUT
                             // a breaker failure report.
@@ -2490,7 +2500,8 @@ impl Router {
                             );
                         }
                         ManifestPeek::PseudoError(Some(message)) => {
-                            charge.disarm();
+                            // An in-band error may follow billed input (e.g.
+                            // Anthropic `message_start`): the reservation stands.
                             // An explicit error frame (quota, rate limit) on a
                             // 200: the details travel with the failure so the
                             // caller can classify it. No breaker report.
@@ -2517,6 +2528,11 @@ impl Router {
                     }
                 }
                 Err(e) => {
+                    // An HTTP refusal was not billed; a transport failure or
+                    // timeout may have been, so its reservation stands.
+                    if e.status.is_some() {
+                        charge.refund();
+                    }
                     warn!(provider = %record.id, error = %e, "Provider failed, falling back");
                     if crate::health::is_account_fault(e.status, &e.message) {
                         warn!(provider = %record.id, status = ?e.status, "account fault (credit/quota/credential) — cooling the provider down");
@@ -4612,17 +4628,9 @@ fn wrap_with_timeout(
 struct PromptCharge(Option<(Arc<crate::tenants::Scope>, f64)>);
 
 impl PromptCharge {
-    fn disarm(&mut self) {
-        self.0 = None;
-    }
-}
-
-impl Drop for PromptCharge {
-    fn drop(&mut self) {
+    fn refund(&mut self) {
         if let Some((tenant, cost)) = self.0.take() {
-            if let Err(error) = tenant.spend.record(&tenant.id, cost) {
-                warn!(tenant = %tenant.id, %error, "tenant spend accrual failed");
-            }
+            tenant.spend.refund(&tenant.id, cost);
         }
     }
 }

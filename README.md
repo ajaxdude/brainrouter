@@ -495,7 +495,9 @@ local engine, whatever model it names), dials with the tenant's own provider key
 has them, and accrues the tenant's rolling USD spend. Refusals happen before any upstream
 call, with `{"error":{"type":...}}`: 401 `tenant_unauthorized` (unknown tenant or wrong
 key), 403 `tenant_disabled`, 402 `tenant_budget_exhausted`, 503 `tenant_registry_unavailable`
-(registry or spend ledger unreadable; untenanted traffic keeps serving). The LAN listener
+(registry or spend ledger unreadable, or the ledger held by another brainrouter on the
+same state directory; untenanted traffic keeps serving), 503 `tenant_chain_unconfigured`
+(no `--chain` and no `tenancy.default_chain`). The LAN listener
 never serves tenant inference (403 `tenant_lan_unsupported`; all LAN inference is refused
 under `tenancy.required`).
 Served responses carry `x-brainrouter-tenant-budget: ok|warn`. Requests without the header
@@ -514,12 +516,13 @@ The CLI edits `$XDG_STATE_HOME/brainrouter/tenants.json` (0600, key hashes only)
 changes apply on the next request. Chain hops must be exact `cloud/<provider>/<model>` on an
 enabled provider. A tenant added without `--chain` walks `tenancy.default_chain` (e.g.
 `tenancy: {default_chain: [cloud/synthetic/<model>, cloud/deepinfra/<model>, cloud/<cpu>/<model>]}`),
-or failing that only the explicit members of `cloud.fallback_chain`; it never takes the bare
-auto primary. Anthropic-format providers report usage, so their spend is metered too. The service keeps per-tenant UTC-day spend in
+and with neither it is refused: it never inherits the operator's chain or the bare auto
+primary. Anthropic-format providers report usage on tenant requests, so their spend is metered too. The service keeps per-tenant UTC-day spend in
 `tenant_spend.json`. Spend is the provider model's `price` x tokens, and a tenant hop whose
 model has no `price` (a gateway `auto`, an unpriced model) is never dialed for a tenant: price
 every model in tenant chains (`0` is allowed for flat-rate). A hop that answers and dies before
-output bills its estimated prompt. Spend on a tenant's own key is not counted against the provider's
+output bills its estimated prompt: that estimate is written to the ledger before the dial (no
+dial if the write fails) and refunded only on an HTTP refusal, or when the stream meter takes over. Spend on a tenant's own key is not counted against the provider's
 `monthly_budget_usd` (nor stopped by it), and a tenant's refused key opens only that tenant's breaker. The hard
 stop is checked when a request arrives, so requests already in flight can overshoot it.
 Expose only `/v1/chat/completions` and `/v1/messages` to tenants; the dashboard, `/api/*`

@@ -207,6 +207,8 @@ pub enum Refusal {
     Unavailable,
     /// Tenant traffic is not served on the LAN federation listener.
     LanUnsupported,
+    /// The tenant has no chain and `tenancy.default_chain` is unset.
+    ChainUnconfigured,
 }
 
 impl Refusal {
@@ -215,7 +217,7 @@ impl Refusal {
             Refusal::Unauthorized | Refusal::Required => 401,
             Refusal::Disabled => 403,
             Refusal::BudgetExhausted => 402,
-            Refusal::Unavailable => 503,
+            Refusal::Unavailable | Refusal::ChainUnconfigured => 503,
             Refusal::LanUnsupported => 403,
         }
     }
@@ -228,6 +230,7 @@ impl Refusal {
             Refusal::Required => "tenant_required",
             Refusal::Unavailable => "tenant_registry_unavailable",
             Refusal::LanUnsupported => "tenant_lan_unsupported",
+            Refusal::ChainUnconfigured => "tenant_chain_unconfigured",
         }
     }
 
@@ -239,6 +242,7 @@ impl Refusal {
             Refusal::Required => "this server requires the X-Brainrouter-Tenant header and the tenant key",
             Refusal::Unavailable => "the tenant registry is unavailable; try again later",
             Refusal::LanUnsupported => "tenant inference is not served on the LAN listener",
+            Refusal::ChainUnconfigured => "this tenant has no provider chain and the server sets no tenancy.default_chain",
         }
     }
 }
@@ -278,6 +282,8 @@ pub struct TenantSpend {
     /// refused while it still fails, so a restart cannot reopen a tenant on
     /// an older balance.
     dirty: std::sync::atomic::AtomicBool,
+    /// Exclusive lock held for the daemon's life: one writer per ledger file.
+    _writer: Option<std::fs::File>,
 }
 
 fn day(offset_days: i64) -> String {
@@ -291,20 +297,41 @@ impl TenantSpend {
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => SpendLedger::default(),
             Err(error) => return Err(error).with_context(|| format!("reading {}", path.display())),
         };
-        Ok(Self { path: Some(path), ledger: Mutex::new(ledger), unavailable: false, dirty: Default::default() })
+        Ok(Self { path: Some(path), ledger: Mutex::new(ledger), unavailable: false, dirty: Default::default(), _writer: None })
+    }
+
+    /// The daemon's ledger: [`Self::load`] under an exclusive non-blocking
+    /// lock, so a second daemon on the same state directory cannot overwrite
+    /// this one's spend (it refuses tenant traffic instead).
+    fn load_as_writer(path: PathBuf) -> Result<Self> {
+        use std::os::unix::fs::OpenOptionsExt;
+        use std::os::unix::io::AsRawFd;
+        if let Some(parent) = path.parent() {
+            std::fs::create_dir_all(parent)?;
+        }
+        let lock_path = path.with_extension("lock");
+        let lock = std::fs::OpenOptions::new().create(true).truncate(false).write(true).mode(0o600).open(&lock_path)
+            .with_context(|| format!("opening {}", lock_path.display()))?;
+        if unsafe { libc::flock(lock.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) } != 0 {
+            return Err(std::io::Error::last_os_error())
+                .with_context(|| format!("{} is held by another brainrouter", lock_path.display()));
+        }
+        let mut spend = Self::load(path)?;
+        spend._writer = Some(lock);
+        Ok(spend)
     }
 
     /// [`Self::load`], or a ledger that refuses tenant traffic when the file
     /// cannot be read, so untenanted serving still boots.
     pub fn load_or_unavailable(path: PathBuf) -> Self {
-        Self::load(path).unwrap_or_else(|error| {
+        Self::load_as_writer(path).unwrap_or_else(|error| {
             tracing::error!(error = %format!("{error:#}"), "tenant spend ledger unreadable; tenant requests will be refused");
-            Self { path: None, ledger: Mutex::new(SpendLedger::default()), unavailable: true, dirty: Default::default() }
+            Self { path: None, ledger: Mutex::new(SpendLedger::default()), unavailable: true, dirty: Default::default(), _writer: None }
         })
     }
 
     pub fn in_memory() -> Self {
-        Self { path: None, ledger: Mutex::new(SpendLedger::default()), unavailable: false, dirty: Default::default() }
+        Self { path: None, ledger: Mutex::new(SpendLedger::default()), unavailable: false, dirty: Default::default(), _writer: None }
     }
 
     /// Tenant traffic may be admitted: the ledger loaded and its latest
@@ -343,6 +370,19 @@ impl TenantSpend {
         if !(usd.is_finite() && usd > 0.0) {
             return Ok(());
         }
+        self.add(tenant, usd)
+    }
+
+    /// Return a reservation the upstream provably did not bill.
+    pub fn refund(&self, tenant: &str, usd: f64) {
+        if usd.is_finite() && usd > 0.0 {
+            if let Err(error) = self.add(tenant, -usd) {
+                tracing::warn!(tenant, %error, "tenant spend refund not yet on disk");
+            }
+        }
+    }
+
+    fn add(&self, tenant: &str, usd: f64) -> Result<()> {
         let mut ledger = self.ledger.lock().unwrap_or_else(|e| e.into_inner());
         let days = ledger.tenants.entry(tenant.to_string()).or_default();
         *days.entry(day(0)).or_insert(0.0) += usd;
@@ -428,9 +468,10 @@ pub fn provider_key(provider: &str) -> Option<String> {
 
 /// The breaker key for `provider`: a tenant dialing on its own key gets its
 /// own breaker, so its spent or refused key never cools the shared one.
+/// Provider ids never contain `/`, so this key cannot name a shared breaker.
 pub fn health_key(provider: &str) -> String {
     match current() {
-        Some(tenant) if tenant.provider_keys.contains_key(provider) => format!("{provider}@tenant:{}", tenant.id),
+        Some(tenant) if tenant.provider_keys.contains_key(provider) => format!("{provider}/tenant:{}", tenant.id),
         _ => provider.to_string(),
     }
 }
@@ -441,6 +482,17 @@ mod tests {
 
     fn spec(limit: f64) -> NewTenant {
         NewTenant { chain: None, provider_keys: BTreeMap::new(), limit_usd: limit, warn_usd: None, window_days: None }
+    }
+
+    #[test]
+    fn one_daemon_writes_a_ledger() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("tenant_spend.json");
+        let first = TenantSpend::load_or_unavailable(path.clone());
+        assert!(first.available());
+        assert!(!TenantSpend::load_or_unavailable(path.clone()).available(), "a second writer is refused");
+        drop(first);
+        assert!(TenantSpend::load_or_unavailable(path).available());
     }
 
     #[test]
@@ -569,7 +621,7 @@ mod tests {
         });
         assert_eq!(health_key("deep"), "deep");
         scope(Some(tenant), async {
-            assert_eq!(health_key("deep"), "deep@tenant:acme");
+            assert_eq!(health_key("deep"), "deep/tenant:acme");
             assert_eq!(health_key("syn"), "syn", "shared key, shared breaker");
             assert_eq!(provider_key("deep").as_deref(), Some("env:ACME_DEEP"));
             let spawned = tokio::spawn(carry(async { provider_key("deep") })).await.unwrap();

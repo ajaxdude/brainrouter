@@ -140,7 +140,11 @@ impl AnthropicProvider {
                 .bytes_stream()
                 .map(|result| result.map_err(|e| anyhow!("Stream error: {}", e))),
         );
-        let translated: SseStream = Box::pin(AnthropicToOpenAiStream::new(upstream, model));
+        let mut translated = AnthropicToOpenAiStream::new(upstream, model);
+        // Only tenant traffic gets the usage chunk (its meter needs it);
+        // untenanted output and provider-budget accrual stay as they were.
+        translated.emit_usage = crate::tenants::current().is_some();
+        let translated: SseStream = Box::pin(translated);
         Ok(ProviderResponse::Stream(translated))
     }
 }
@@ -256,6 +260,7 @@ pub struct AnthropicToOpenAiStream {
     /// `message_delta` output), forwarded so the meter bills actual usage.
     input_tokens: Option<u64>,
     output_tokens: Option<u64>,
+    pub emit_usage: bool,
 }
 
 impl AnthropicToOpenAiStream {
@@ -269,6 +274,7 @@ impl AnthropicToOpenAiStream {
             done: false,
             input_tokens: None,
             output_tokens: None,
+            emit_usage: false,
         }
     }
 
@@ -380,7 +386,7 @@ impl AnthropicToOpenAiStream {
                 }
             }
             "message_stop" => {
-                if let (Some(input), Some(output)) = (self.input_tokens, self.output_tokens) {
+                if let (true, Some(input), Some(output)) = (self.emit_usage, self.input_tokens, self.output_tokens) {
                     self.pending.push_back(Bytes::from(format!(
                         "data: {}\n\n",
                         json!({
@@ -500,11 +506,14 @@ mod tests {
             "event: message_delta\ndata: {\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"end_turn\"},\"usage\":{\"output_tokens\":42}}\n\n",
             "event: message_stop\ndata: {\"type\":\"message_stop\"}\n\n",
         ];
-        let inner: SseStream = Box::pin(futures_util::stream::iter(frames.map(|f| Ok(Bytes::from(f)))));
-        let out: Vec<String> = AnthropicToOpenAiStream::new(inner, "m".into())
-            .map(|chunk| String::from_utf8(chunk.unwrap().to_vec()).unwrap())
-            .collect()
-            .await;
+        let translate = |emit_usage: bool| {
+            let inner: SseStream = Box::pin(futures_util::stream::iter(frames.map(|f| Ok(Bytes::from(f)))));
+            let mut stream = AnthropicToOpenAiStream::new(inner, "m".into());
+            stream.emit_usage = emit_usage;
+            stream.map(|chunk| String::from_utf8(chunk.unwrap().to_vec()).unwrap()).collect::<Vec<String>>()
+        };
+        assert!(!translate(false).await.iter().any(|c| c.contains("\"usage\"")), "untenanted output is unchanged");
+        let out = translate(true).await;
         let usage = out.iter().find(|c| c.contains("\"usage\"")).expect("a usage chunk");
         let value: Value = serde_json::from_str(usage.trim().trim_start_matches("data: ")).unwrap();
         assert_eq!(value["usage"]["prompt_tokens"], 120);

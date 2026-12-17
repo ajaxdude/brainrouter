@@ -3221,9 +3221,11 @@ fn tenant(id: &str, chain: Option<&[&str]>, keys: &[(&str, &str)]) -> Arc<brainr
 #[tokio::test]
 async fn a_tenant_on_the_default_chain_never_dials_an_unpriced_hop() {
     let fleet_srv = MockFleet::start().await;
-    let scope = tenant("acme", None, &[]);
-    // The server's chain: the unpriced `auto` gateway, then priced `deep`.
-    let run = tenant_chat(&fleet_srv, Some(scope.clone()), "cloud", false, &["cloud/deep/m"], vec![], Arc::new(HealthTracker::new()), Arc::new(brainrouter::provider_budget::ProviderBudget::in_memory())).await;
+    // An unpriced member, then priced `deep`.
+    let mut unpriced = record("unpriced", format!("{}/syn/v1", fleet_srv.url));
+    unpriced.models = vec![serde_json::from_value(json!({"id": "m"})).unwrap()];
+    let scope = tenant("acme", Some(&["cloud/unpriced/m", "cloud/deep/m"]), &[]);
+    let run = tenant_chat(&fleet_srv, Some(scope.clone()), "cloud", false, &[], vec![unpriced], Arc::new(HealthTracker::new()), Arc::new(brainrouter::provider_budget::ProviderBudget::in_memory())).await;
     assert_eq!(run.result.unwrap().1.provider.as_deref(), Some("deep"));
     assert_eq!(paths(&run.calls), vec!["/deep/v1/chat/completions"], "an unmetered hop is never dialed for a tenant");
     assert!(scope.spend.spent("acme", 1) > 0.0);
@@ -3266,12 +3268,12 @@ async fn a_hop_that_dies_before_output_still_bills_the_tenant_its_prompt() {
 async fn a_tenant_never_takes_the_auto_primary_or_an_unnamed_provider() {
     let fleet_srv = MockFleet::start().await;
     let new = || (Arc::new(HealthTracker::new()), Arc::new(brainrouter::provider_budget::ProviderBudget::in_memory()));
-    // Even a priced `auto` gateway is a pool pick: a tenant inheriting the
-    // server's chain gets only its named members.
+    // Even a priced `auto` gateway is a pool pick, and the server's chain is
+    // not the tenant's: a scope with no chain dials nothing.
     let (health, budget) = new();
     let run = tenant_chat_on(&fleet_srv, Some("/syn/v1"), Some(tenant("acme", None, &[])), "cloud", false, &["cloud/deep/m"], vec![], health, budget).await;
-    assert_eq!(run.result.unwrap().1.provider.as_deref(), Some("deep"));
-    assert_eq!(paths(&run.calls), vec!["/deep/v1/chat/completions"]);
+    assert!(run.result.is_err());
+    assert!(run.calls.is_empty(), "nothing dialed: {:?}", run.calls);
     // A hop naming no configured provider is never reinterpreted as another
     // provider's model id (`ghost/m` registered on `other`).
     let mut other = priced("other", format!("{}/syn/v1", fleet_srv.url));
@@ -3422,11 +3424,10 @@ async fn a_tenant_never_runs_on_a_local_engine() {
     let fleet_srv = MockFleet::start().await;
     let health = Arc::new(HealthTracker::new());
     let budget = Arc::new(brainrouter::provider_budget::ProviderBudget::in_memory());
-    // Default chain (the server's): the spent gateway, then a dead member,
-    // with the server's local hop on. The tenant must not reach it.
-    let run = tenant_chat(&fleet_srv, Some(tenant("acme", None, &[])), "cloud", true, &["cloud/down/m"], vec![], health.clone(), budget.clone()).await;
+    // A dead chain with the server's local hop on: the tenant must not reach it.
+    let run = tenant_chat(&fleet_srv, Some(tenant("acme", Some(&["cloud/down/m"]), &[])), "cloud", true, &["cloud/down/m"], vec![], health.clone(), budget.clone()).await;
     assert!(run.result.is_err(), "every cloud hop failed and no local hop ran");
-    assert_eq!(paths(&run.calls), vec!["/down/v1/chat/completions"], "the unpriced gateway is not dialed either");
+    assert_eq!(paths(&run.calls), vec!["/down/v1/chat/completions"], "the gateway is not dialed either");
 
     // The same request without a tenant keeps today's local hop.
     let run = tenant_chat(&fleet_srv, None, "cloud", true, &["cloud/down/m"], vec![], health, budget).await;
@@ -3463,7 +3464,7 @@ async fn a_tenant_dials_with_its_own_provider_key_and_breaker() {
     let run = tenant_chat(&fleet_srv, Some(scope), "cloud", false, &[], extra(), health.clone(), budget).await;
     assert_eq!(run.result.unwrap().1.provider.as_deref(), Some("deep"));
     assert_eq!(health.state("byo401"), "healthy", "a tenant's refused key never cools the shared provider");
-    assert_eq!(health.state("byo401@tenant:acme"), "open");
+    assert_eq!(health.state("byo401/tenant:acme"), "open");
 }
 
 #[tokio::test]
@@ -3490,4 +3491,37 @@ async fn tenant_spend_is_metered_per_tenant_and_byo_spend_stays_off_the_operator
     assert!(acme.spend.spent("beta", 1) > 0.0, "beta's spend is metered");
     assert_eq!(acme.spend.spent("acme", 1), acme_spent, "beta's spend never lands on acme");
     assert_eq!(budget.spent("pricedbyo"), 0.0, "a BYO-key hop is the tenant's money, not the operator's");
+}
+
+#[tokio::test]
+async fn a_refused_hop_is_not_billed_and_an_unrecordable_reservation_is_not_dialed() {
+    let fleet_srv = MockFleet::start().await;
+    let new = || (Arc::new(HealthTracker::new()), Arc::new(brainrouter::provider_budget::ProviderBudget::in_memory()));
+    let refusing = || vec![priced("pricedrefuse", format!("{}/http402/v1", fleet_srv.url))];
+    let clean = tenant("acme", Some(&["cloud/deep/m"]), &[]);
+    let (health, budget) = new();
+    tenant_chat(&fleet_srv, Some(clean.clone()), "cloud", false, &[], refusing(), health, budget).await.result.unwrap();
+    let refused_first = tenant("acme", Some(&["cloud/pricedrefuse/m", "cloud/deep/m"]), &[]);
+    let (health, budget) = new();
+    let run = tenant_chat(&fleet_srv, Some(refused_first.clone()), "cloud", false, &[], refusing(), health, budget).await;
+    assert_eq!(run.result.unwrap().1.provider.as_deref(), Some("deep"));
+    let (clean, refused) = (clean.spend.spent("acme", 1), refused_first.spend.spent("acme", 1));
+    assert!((refused - clean).abs() < 1e-6, "an HTTP refusal refunds its reservation: {refused} vs {clean}");
+
+    // The reservation must be on disk before the dial.
+    use std::os::unix::fs::PermissionsExt;
+    let dir = tempfile::tempdir().unwrap();
+    let spend = Arc::new(brainrouter::tenants::TenantSpend::load(dir.path().join("tenant_spend.json")).unwrap());
+    std::fs::set_permissions(dir.path(), std::fs::Permissions::from_mode(0o500)).unwrap();
+    let scope = Arc::new(brainrouter::tenants::Scope {
+        id: "acme".into(),
+        chain: Some(vec!["cloud/deep/m".into()]),
+        provider_keys: Default::default(),
+        spend,
+    });
+    let (health, budget) = new();
+    let run = tenant_chat(&fleet_srv, Some(scope), "cloud", false, &[], vec![], health, budget).await;
+    std::fs::set_permissions(dir.path(), std::fs::Permissions::from_mode(0o700)).unwrap();
+    assert!(run.result.is_err());
+    assert!(run.calls.is_empty(), "nothing dialed without a durable reservation: {:?}", run.calls);
 }

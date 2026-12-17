@@ -2544,10 +2544,15 @@ fn tenant_gate(state: &AppState, headers: &hyper::HeaderMap) -> std::result::Res
     }
     let scope = crate::tenants::Scope {
         id: id.to_string(),
-        chain: tenant
-            .chain
-            .clone()
-            .or_else(|| (!state.tenancy.default_chain.is_empty()).then(|| state.tenancy.default_chain.clone())),
+        chain: Some(
+            tenant
+                .chain
+                .clone()
+                .or_else(|| (!state.tenancy.default_chain.is_empty()).then(|| state.tenancy.default_chain.clone()))
+                // Never the operator's chain: it may omit the auto primary
+                // (Synthetic) that is today's first hop.
+                .ok_or(Refusal::ChainUnconfigured)?,
+        ),
         provider_keys: tenant.provider_keys.clone(),
         spend: Arc::clone(&state.tenant_spend),
     };

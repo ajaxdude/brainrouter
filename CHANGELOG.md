@@ -7,7 +7,7 @@ rollback").
 ## Per-tenant routing and budgets
 
 Hosted multi-tenant mode: `X-Brainrouter-Tenant` + the tenant's bearer key route a request
-on that tenant's cloud chain only (default: the server's cloud chain; never a local engine),
+on that tenant's cloud chain only (else `tenancy.default_chain`, else refused; never a local engine),
 with its own provider keys and breaker, and meter its rolling USD spend; unknown/bad keys,
 disabled tenants and tenants at their hard stop are refused before any upstream call. New
 `brainrouter tenant add|rotate|disable|enable|spend` CLI and opt-in `tenancy.required`.

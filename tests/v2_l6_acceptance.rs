@@ -4752,6 +4752,10 @@ async fn tenants_are_authenticated_and_budgeted_before_any_upstream_dial() {
         let (got, _, body) = tenant_post(&fx.d, path, Some(tenant)).await;
         assert_eq!((got, refusal_type(&body).as_str()), (status, kind), "{path} as {}: {body}", tenant.0);
     }
+    // No chain of its own and no `tenancy.default_chain`: never the server's chain.
+    let bare = tenant_cli(&fx.env, &["add", "bare", "--limit-usd", "1000000000"])["key"].as_str().unwrap().to_string();
+    let (got, _, body) = tenant_post(&fx.d, "/v1/chat/completions", Some(("bare", &bare))).await;
+    assert_eq!((got, refusal_type(&body).as_str()), (503, "tenant_chain_unconfigured"), "{body}");
     assert_eq!(dials(&fx), 0, "every refusal happens before any upstream call");
 
     let (status, badge, body) = tenant_post(&fx.d, "/v1/chat/completions", Some(("rich", &rich))).await;
@@ -4799,7 +4803,12 @@ async fn tenants_are_authenticated_and_budgeted_before_any_upstream_dial() {
 #[tokio::test(flavor = "multi_thread")]
 async fn tenancy_required_refuses_untenanted_inference() {
     let _gate = gate().await;
-    let mut fx = fixture("tenancy-required", true, json!({"tenancy": {"required": true}})).await;
+    let mut fx = fixture(
+        "tenancy-required",
+        true,
+        json!({"tenancy": {"required": true, "default_chain": ["cloud/priced/priced-model"]}}),
+    )
+    .await;
     for path in ["/v1/chat/completions", "/v1/messages"] {
         let (status, _, body) = tenant_post(&fx.d, path, None).await;
         assert_eq!((status, refusal_type(&body).as_str()), (401, "tenant_required"), "{path}: {body}");
@@ -4807,10 +4816,12 @@ async fn tenancy_required_refuses_untenanted_inference() {
     assert_eq!(fx.manifest.count() + fx.local.count(), 0);
     let mock = MockGateway::spawn(MockCfg::default());
     provider_added(&fx.d, budgeted_provider("priced", &mock.url, "warn", 1000.0)).await;
-    let key = tenant_cli(&fx.env, &["add", "acme", "--limit-usd", "1000000000", "--chain", "cloud/priced/priced-model"])["key"].as_str().unwrap().to_string();
+    // No `--chain`: the tenant walks `tenancy.default_chain`.
+    let key = tenant_cli(&fx.env, &["add", "acme", "--limit-usd", "1000000000"])["key"].as_str().unwrap().to_string();
     let (status, badge, body) = tenant_post(&fx.d, "/v1/chat/completions", Some(("acme", &key))).await;
     assert_eq!(status, 200, "{body}");
     assert_eq!(badge.as_deref(), Some("ok"));
+    assert_eq!((mock.count(), fx.manifest.count()), (1, 0), "served on the default chain");
     fx.d.stop();
 }
 
