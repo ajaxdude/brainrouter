@@ -3745,6 +3745,15 @@ async fn a_tenant_error_text_never_cools_down_a_shared_provider() {
         }
         assert_eq!(health.state("shared"), "healthy", "{path}");
     }
+    // Nor does a tenant's success clear failures its traffic did not record.
+    let health = Arc::new(HealthTracker::new());
+    health.report_failure("shared");
+    health.report_failure("shared");
+    assert_eq!(health.state("shared"), "degraded");
+    let scope = tenant("acme", Some(&["cloud/shared/m"]), &[]);
+    let run = tenant_chat(&fleet_srv, Some(scope), "cloud", false, &[], vec![priced("shared", format!("{}/deep/v1", fleet_srv.url))], Arc::clone(&health), Arc::new(brainrouter::provider_budget::ProviderBudget::in_memory())).await;
+    assert!(run.result.is_ok());
+    assert_eq!(health.state("shared"), "degraded", "a tenant on the operator's key never resets it");
 }
 
 #[tokio::test]

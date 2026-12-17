@@ -540,6 +540,18 @@ pub fn tenant_request(mut request: crate::types::ChatCompletionRequest) -> Resul
         return Err(Refusal::UnsupportedContent);
     }
     let extra = request.extra.as_object().cloned().unwrap_or_default();
+    // Anywhere in the kept options (tool definitions included), a cache
+    // directive would bill cache writes above the flat input price.
+    fn has_cache_control(value: &serde_json::Value) -> bool {
+        match value {
+            serde_json::Value::Object(map) => map.iter().any(|(k, v)| k == "cache_control" || has_cache_control(v)),
+            serde_json::Value::Array(items) => items.iter().any(has_cache_control),
+            _ => false,
+        }
+    }
+    if TENANT_FIELDS.iter().any(|field| extra.get(*field).is_some_and(has_cache_control)) {
+        return Err(Refusal::UnsupportedContent);
+    }
     if extra.get("n").is_some_and(|n| n.as_u64() != Some(1)) {
         return Err(Refusal::UnsupportedContent);
     }
@@ -802,6 +814,7 @@ mod tests {
             serde_json::json!({"model": "m", "messages": [{"role": "user", "content": [{"type": "image_url", "image_url": {"url": "x"}}]}]}),
             serde_json::json!({"model": "m", "messages": [{"role": "assistant", "content": null, "audio": {"id": "a"}}]}),
             serde_json::json!({"model": "m", "messages": [], "n": 3}),
+            serde_json::json!({"model": "m", "messages": [], "tools": [{"type": "function", "function": {"name": "f"}, "cache_control": {"type": "ephemeral"}}]}),
             serde_json::json!({"model": "m", "messages": [{"role": "user", "content": [{"type": "text", "text": "hi", "cache_control": {"type": "ephemeral"}}]}]}),
         ] {
             assert_eq!(tenant_request(request(refused.clone())).err(), Some(Refusal::UnsupportedContent), "{refused}");

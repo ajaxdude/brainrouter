@@ -4889,10 +4889,14 @@ impl BudgetCaptureStream {
             return;
         }
         self.settled = true;
+        // A tenant on the operator's key neither opens nor closes the shared
+        // breaker (see `tenants::writes_shared_breaker`).
+        if self.plan.tenant.is_some() && !self.plan.byo {
+            return;
+        }
         if success {
             self.health.report_success(&self.plan.health_id);
-        } else if self.plan.tenant.is_none() || self.plan.byo {
-            // (A tenant on the operator's key: see `tenants::writes_shared_breaker`.)
+        } else {
             self.health.report_failure(&self.plan.health_id);
         }
     }

@@ -150,6 +150,9 @@ impl HealthTracker {
     }
 
     pub fn report_success(&self, provider_id: &str) {
+        if !crate::tenants::writes_shared_breaker(provider_id) {
+            return;
+        }
         let provider_id = &crate::tenants::health_key(provider_id);
         let mut states = self.states.lock().unwrap();
         if let Some(state) = states.get_mut(provider_id) {
