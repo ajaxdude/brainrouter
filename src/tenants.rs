@@ -353,7 +353,7 @@ impl TenantSpend {
         let Some(path) = &self.path else { return Ok(()) };
         let written = serde_json::to_vec_pretty(ledger)
             .map_err(anyhow::Error::from)
-            .and_then(|bytes| crate::plugins::store::atomic_write_0600(path, &bytes))
+            .and_then(|bytes| durable_write_0600(path, &bytes))
             .with_context(|| format!("writing {}", path.display()));
         self.dirty.store(written.is_err(), std::sync::atomic::Ordering::SeqCst);
         written
@@ -362,8 +362,28 @@ impl TenantSpend {
     /// Spend over the last `window_days` UTC days, today included.
     pub fn spent(&self, tenant: &str, window_days: u32) -> f64 {
         let ledger = self.ledger.lock().unwrap_or_else(|e| e.into_inner());
-        let since = day(i64::from(window_days.max(1)) - 1);
-        ledger.tenants.get(tenant).map_or(0.0, |days| days.range(since..).map(|(_, usd)| usd).sum())
+        window_spend(&ledger, tenant, window_days)
+    }
+
+    /// Hold `usd` against the tenant before a dial: refused at the hard stop,
+    /// and on disk (or rolled back) before it returns, under one lock.
+    pub fn reserve(&self, tenant: &str, usd: f64, budget: &Budget) -> Result<Reservation, Refusal> {
+        let mut ledger = self.ledger.lock().unwrap_or_else(|e| e.into_inner());
+        if window_spend(&ledger, tenant, budget.window_days) >= budget.limit_usd {
+            return Err(Refusal::BudgetExhausted);
+        }
+        let reservation = Reservation { day: day(0), usd: if usd.is_finite() && usd > 0.0 { usd } else { 0.0 } };
+        if reservation.usd == 0.0 {
+            return Ok(reservation);
+        }
+        bump(&mut ledger, tenant, &reservation.day, reservation.usd);
+        if let Err(error) = self.persist(&ledger) {
+            // Never dialed: the charge must not land on a later retry.
+            bump(&mut ledger, tenant, &reservation.day, -reservation.usd);
+            tracing::warn!(tenant, error = %format!("{error:#}"), "tenant spend reservation not durable");
+            return Err(Refusal::Unavailable);
+        }
+        Ok(reservation)
     }
 
     pub fn record(&self, tenant: &str, usd: f64) -> Result<()> {
@@ -373,10 +393,12 @@ impl TenantSpend {
         self.add(tenant, usd)
     }
 
-    /// Return a reservation the upstream provably did not bill.
-    pub fn refund(&self, tenant: &str, usd: f64) {
-        if usd.is_finite() && usd > 0.0 {
-            if let Err(error) = self.add(tenant, -usd) {
+    /// Return a reservation, to the day it was taken from.
+    pub fn refund(&self, tenant: &str, reservation: &Reservation) {
+        if reservation.usd > 0.0 {
+            let mut ledger = self.ledger.lock().unwrap_or_else(|e| e.into_inner());
+            bump(&mut ledger, tenant, &reservation.day, -reservation.usd);
+            if let Err(error) = self.persist(&ledger) {
                 tracing::warn!(tenant, %error, "tenant spend refund not yet on disk");
             }
         }
@@ -384,12 +406,42 @@ impl TenantSpend {
 
     fn add(&self, tenant: &str, usd: f64) -> Result<()> {
         let mut ledger = self.ledger.lock().unwrap_or_else(|e| e.into_inner());
-        let days = ledger.tenants.entry(tenant.to_string()).or_default();
-        *days.entry(day(0)).or_insert(0.0) += usd;
-        let oldest = day(i64::from(MAX_WINDOW_DAYS));
-        days.retain(|d, _| *d >= oldest);
+        bump(&mut ledger, tenant, &day(0), usd);
         self.persist(&ledger)
     }
+}
+
+/// A prompt estimate held against a tenant (see [`TenantSpend::reserve`]).
+pub struct Reservation {
+    day: String,
+    usd: f64,
+}
+
+fn window_spend(ledger: &SpendLedger, tenant: &str, window_days: u32) -> f64 {
+    let since = day(i64::from(window_days.max(1)) - 1);
+    ledger.tenants.get(tenant).map_or(0.0, |days| days.range(since..).map(|(_, usd)| usd).sum())
+}
+
+fn bump(ledger: &mut SpendLedger, tenant: &str, on: &str, usd: f64) {
+    let days = ledger.tenants.entry(tenant.to_string()).or_default();
+    *days.entry(on.to_string()).or_insert(0.0) += usd;
+    let oldest = day(i64::from(MAX_WINDOW_DAYS));
+    days.retain(|d, _| *d >= oldest);
+}
+
+/// Atomic 0600 write that survives a host crash: the file is synced before
+/// the rename and the directory after it.
+fn durable_write_0600(path: &Path, bytes: &[u8]) -> Result<()> {
+    use std::io::Write;
+    use std::os::unix::fs::PermissionsExt;
+    let dir = path.parent().context("path has no parent dir")?;
+    let mut tmp = tempfile::NamedTempFile::new_in(dir)?;
+    tmp.write_all(bytes)?;
+    tmp.as_file().set_permissions(std::fs::Permissions::from_mode(0o600))?;
+    tmp.as_file().sync_all()?;
+    tmp.persist(path).map_err(|error| error.error)?;
+    std::fs::File::open(dir)?.sync_all()?;
+    Ok(())
 }
 
 /// `ok` / `warn` / `stopped` for a tenant at `spent`.
@@ -437,6 +489,7 @@ pub struct Scope {
     pub id: String,
     pub chain: Option<Vec<String>>,
     pub provider_keys: BTreeMap<String, String>,
+    pub budget: Budget,
     pub spend: Arc<TenantSpend>,
 }
 
@@ -482,6 +535,27 @@ mod tests {
 
     fn spec(limit: f64) -> NewTenant {
         NewTenant { chain: None, provider_keys: BTreeMap::new(), limit_usd: limit, warn_usd: None, window_days: None }
+    }
+
+    #[test]
+    fn reservations_roll_back_unwritten_and_refund_their_own_day() {
+        use std::os::unix::fs::PermissionsExt;
+        let roomy = Budget { window_days: 30, warn_usd: 1e9, limit_usd: 1e9 };
+        let dir = tempfile::tempdir().unwrap();
+        let spend = TenantSpend::load(dir.path().join("tenant_spend.json")).unwrap();
+        std::fs::set_permissions(dir.path(), std::fs::Permissions::from_mode(0o500)).unwrap();
+        assert_eq!(spend.reserve("acme", 1.0, &roomy).err(), Some(Refusal::Unavailable));
+        std::fs::set_permissions(dir.path(), std::fs::Permissions::from_mode(0o700)).unwrap();
+        assert!(spend.available());
+        assert_eq!(spend.spent("acme", 30), 0.0, "a never-dialed reservation is not billed later");
+
+        let yesterday = Reservation { day: day(1), usd: 2.0 };
+        spend.add("acme", 0.5).unwrap();
+        bump(&mut spend.ledger.lock().unwrap(), "acme", &yesterday.day, yesterday.usd);
+        spend.refund("acme", &yesterday);
+        assert_eq!(spend.spent("acme", 1), 0.5, "today's bucket is untouched");
+        assert_eq!(spend.spent("acme", 2), 0.5);
+        assert_eq!(spend.reserve("acme", 1.0, &Budget { window_days: 1, warn_usd: 0.1, limit_usd: 0.5 }).err(), Some(Refusal::BudgetExhausted));
     }
 
     #[test]
@@ -617,6 +691,7 @@ mod tests {
             id: "acme".into(),
             chain: None,
             provider_keys: BTreeMap::from([("deep".to_string(), "env:ACME_DEEP".to_string())]),
+            budget: Budget { window_days: 1, warn_usd: 1.0, limit_usd: 1.0 },
             spend: Arc::new(TenantSpend::in_memory()),
         });
         assert_eq!(health_key("deep"), "deep");

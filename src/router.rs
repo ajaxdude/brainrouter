@@ -2424,11 +2424,11 @@ impl Router {
             if let Some(tenant) = tenant.as_ref() {
                 let bytes = serde_json::to_vec(&request).map(|v| v.len()).unwrap_or(0);
                 let cost = crate::provider_budget::cost_of(price, crate::provider_budget::estimate_tokens(bytes), 0);
-                match tenant.spend.record(&tenant.id, cost) {
-                    Ok(()) => charge = PromptCharge(Some((Arc::clone(tenant), cost))),
-                    Err(error) => {
-                        warn!(tenant = %tenant.id, %error, "tenant spend reservation not durable; hop not dialed");
-                        primary_error = Some("tenant spend ledger write failed; refused before dispatch".to_string());
+                match tenant.spend.reserve(&tenant.id, cost, &tenant.budget) {
+                    Ok(reservation) => charge = PromptCharge(Some((Arc::clone(tenant), reservation))),
+                    Err(refusal) => {
+                        warn!(tenant = %tenant.id, refusal = refusal.kind(), "tenant hop not dialed");
+                        primary_error = Some(format!("{}; refused before dispatch", refusal.message()));
                     }
                 }
             }
@@ -2470,11 +2470,15 @@ impl Router {
                     note_hop_headers();
                     match peek_cloud_stream(stream, is_manifest, first_output).await {
                         ManifestPeek::Accepted { stream, model } => {
-                            // The stream meter bills the whole exchange.
-                            charge.refund();
                             if let Some(model) = model {
                                 model_key = model;
                             }
+                            // The reservation stands until the stream meter
+                            // (outside this wrapper) has billed the exchange.
+                            let stream: crate::provider::SseStream = match charge.0.take() {
+                                Some(held) => Box::pin(ReservedStream { inner: stream, charge: PromptCharge(Some(held)) }),
+                                None => stream,
+                            };
                             // Breaker success is reported when the stream
                             // completes (BudgetCaptureStream): a 200 that
                             // then stalls or drops is not a success.
@@ -2528,9 +2532,10 @@ impl Router {
                     }
                 }
                 Err(e) => {
-                    // An HTTP refusal was not billed; a transport failure or
-                    // timeout may have been, so its reservation stands.
-                    if e.status.is_some() {
+                    // A 4xx refusal was not billed; a 5xx (a gateway may have
+                    // forwarded it), a 408, a transport failure or a timeout
+                    // may have been, so its reservation stands.
+                    if e.status.is_some_and(|status| (400..500).contains(&status) && status != 408) {
                         charge.refund();
                     }
                     warn!(provider = %record.id, error = %e, "Provider failed, falling back");
@@ -4625,13 +4630,34 @@ fn wrap_with_timeout(
 /// unless disarmed (the stream meter took over, or the provider refused):
 /// dropped on any other path (a failed peek, a hop timeout, a cancelled
 /// walk), it charges.
-struct PromptCharge(Option<(Arc<crate::tenants::Scope>, f64)>);
+struct PromptCharge(Option<(Arc<crate::tenants::Scope>, crate::tenants::Reservation)>);
 
 impl PromptCharge {
     fn refund(&mut self) {
-        if let Some((tenant, cost)) = self.0.take() {
-            tenant.spend.refund(&tenant.id, cost);
+        if let Some((tenant, reservation)) = self.0.take() {
+            tenant.spend.refund(&tenant.id, &reservation);
         }
+    }
+}
+
+/// An accepted tenant stream that keeps its prompt reservation until it is
+/// dropped: the stream meter wrapping it bills in its own drop first, so a
+/// crash in between leaves the reservation, never nothing.
+struct ReservedStream {
+    inner: crate::provider::SseStream,
+    charge: PromptCharge,
+}
+
+impl futures_util::Stream for ReservedStream {
+    type Item = <crate::provider::SseStream as futures_util::Stream>::Item;
+    fn poll_next(mut self: std::pin::Pin<&mut Self>, cx: &mut std::task::Context<'_>) -> std::task::Poll<Option<Self::Item>> {
+        self.inner.as_mut().poll_next(cx)
+    }
+}
+
+impl Drop for ReservedStream {
+    fn drop(&mut self) {
+        self.charge.refund();
     }
 }
 

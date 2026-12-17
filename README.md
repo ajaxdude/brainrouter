@@ -521,8 +521,10 @@ primary. Anthropic-format providers report usage on tenant requests, so their sp
 `tenant_spend.json`. Spend is the provider model's `price` x tokens, and a tenant hop whose
 model has no `price` (a gateway `auto`, an unpriced model) is never dialed for a tenant: price
 every model in tenant chains (`0` is allowed for flat-rate). A hop that answers and dies before
-output bills its estimated prompt: that estimate is written to the ledger before the dial (no
-dial if the write fails) and refunded only on an HTTP refusal, or when the stream meter takes over. Spend on a tenant's own key is not counted against the provider's
+output bills its estimated prompt: before every dial the hard stop is checked and that estimate
+is synced to the ledger under one lock (no dial if either fails); it is refunded only on a 4xx
+refusal (not 408), or after the stream meter has billed the served exchange. A tenant whose walk
+reaches its hard stop gets 402 `tenant_budget_exhausted`. Spend on a tenant's own key is not counted against the provider's
 `monthly_budget_usd` (nor stopped by it), and a tenant's refused key opens only that tenant's breaker. The hard
 stop is checked when a request arrives, so requests already in flight can overshoot it.
 Expose only `/v1/chat/completions` and `/v1/messages` to tenants; the dashboard, `/api/*`

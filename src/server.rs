@@ -2554,6 +2554,7 @@ fn tenant_gate(state: &AppState, headers: &hyper::HeaderMap) -> std::result::Res
                 .ok_or(Refusal::ChainUnconfigured)?,
         ),
         provider_keys: tenant.provider_keys.clone(),
+        budget: tenant.budget.clone(),
         spend: Arc::clone(&state.tenant_spend),
     };
     Ok((Some(Arc::new(scope)), Some(badge)))
@@ -2692,6 +2693,12 @@ async fn handle_chat_completion(
                         error: shortfall.to_string(),
                     },
                 )));
+            }
+            // A tenant whose walk reached its hard stop gets the budget error.
+            if let Some(tenant) = crate::tenants::current() {
+                if tenant.spend.spent(&tenant.id, tenant.budget.window_days) >= tenant.budget.limit_usd {
+                    return Ok(tenant_refusal(crate::tenants::Refusal::BudgetExhausted));
+                }
             }
             // Typed first: a hop's error text may mention the swap queue.
             if let Some(exhausted) = error.downcast_ref::<crate::router::CloudChatExhausted>() {

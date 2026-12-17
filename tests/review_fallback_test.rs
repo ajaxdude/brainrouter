@@ -3209,11 +3209,21 @@ async fn the_lan_preview_of_review_tagged_subs_skips_the_triage_model() {
 // its own spend (its BYO-key spend stays off the operator's provider budget).
 // ---------------------------------------------------------------------------
 
+thread_local! {
+    /// [`tenant_chat`] hands back the stream unread.
+    static KEEP_STREAM: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+fn roomy() -> brainrouter::tenants::Budget {
+    brainrouter::tenants::Budget { window_days: 30, warn_usd: 1e12, limit_usd: 1e12 }
+}
+
 fn tenant(id: &str, chain: Option<&[&str]>, keys: &[(&str, &str)]) -> Arc<brainrouter::tenants::Scope> {
     Arc::new(brainrouter::tenants::Scope {
         id: id.into(),
         chain: chain.map(|chain| chain.iter().map(|sel| sel.to_string()).collect()),
         provider_keys: keys.iter().map(|(p, k)| (p.to_string(), k.to_string())).collect(),
+        budget: roomy(),
         spend: Arc::new(brainrouter::tenants::TenantSpend::in_memory()),
     })
 }
@@ -3391,7 +3401,7 @@ async fn tenant_chat_on(
         router.route_tagged_role(request, None, String::new(), "test".into(), "main"),
     )
     .await;
-    if let Ok((brainrouter::provider::ProviderResponse::Stream(stream), _)) = &mut result {
+    if let (false, Ok((brainrouter::provider::ProviderResponse::Stream(stream), _))) = (KEEP_STREAM.with(|c| c.get()), &mut result) {
         while stream.next().await.is_some() {}
     }
     TenantRun { result, calls: fleet_srv.calls()[before..].to_vec() }
@@ -3485,6 +3495,7 @@ async fn tenant_spend_is_metered_per_tenant_and_byo_spend_stays_off_the_operator
         id: "beta".into(),
         chain: Some(vec!["cloud/pricedbyo/m".into()]),
         provider_keys: [("pricedbyo".to_string(), "env:BR_TENANT_TEST_BETA_KEY".to_string())].into(),
+        budget: roomy(),
         spend: Arc::clone(&acme.spend),
     });
     tenant_chat(&fleet_srv, Some(beta), "cloud", false, &[], extra(), health, budget.clone()).await.result.unwrap();
@@ -3517,6 +3528,7 @@ async fn a_refused_hop_is_not_billed_and_an_unrecordable_reservation_is_not_dial
         id: "acme".into(),
         chain: Some(vec!["cloud/deep/m".into()]),
         provider_keys: Default::default(),
+        budget: roomy(),
         spend,
     });
     let (health, budget) = new();
@@ -3524,4 +3536,39 @@ async fn a_refused_hop_is_not_billed_and_an_unrecordable_reservation_is_not_dial
     std::fs::set_permissions(dir.path(), std::fs::Permissions::from_mode(0o700)).unwrap();
     assert!(run.result.is_err());
     assert!(run.calls.is_empty(), "nothing dialed without a durable reservation: {:?}", run.calls);
+}
+
+#[tokio::test]
+async fn a_tenant_reservation_holds_until_billed_and_stops_at_the_limit() {
+    let fleet_srv = MockFleet::start().await;
+    let new = || (Arc::new(HealthTracker::new()), Arc::new(brainrouter::provider_budget::ProviderBudget::in_memory()));
+    // While the accepted stream is unread its prompt stays reserved.
+    let scope = tenant("acme", Some(&["cloud/deep/m"]), &[]);
+    let (health, budget) = new();
+    KEEP_STREAM.with(|c| c.set(true));
+    let run = tenant_chat(&fleet_srv, Some(scope.clone()), "cloud", false, &[], vec![], health, budget).await;
+    KEEP_STREAM.with(|c| c.set(false));
+    let held = run.result.unwrap();
+    assert!(scope.spend.spent("acme", 1) > 0.0, "the reservation stands until the meter bills");
+    drop(held);
+    assert!(scope.spend.spent("acme", 1) > 0.0, "the meter billed the exchange");
+
+    // A 5xx may have been billed upstream: its reservation stays.
+    let fivexx = || vec![priced("priced500", format!("{}/http500/v1", fleet_srv.url))];
+    let clean = tenant("acme", Some(&["cloud/deep/m"]), &[]);
+    let (health, budget) = new();
+    tenant_chat(&fleet_srv, Some(clean.clone()), "cloud", false, &[], fivexx(), health, budget).await.result.unwrap();
+    let after_500 = tenant("acme", Some(&["cloud/priced500/m", "cloud/deep/m"]), &[]);
+    let (health, budget) = new();
+    tenant_chat(&fleet_srv, Some(after_500.clone()), "cloud", false, &[], fivexx(), health, budget).await.result.unwrap();
+    assert!(after_500.spend.spent("acme", 1) > clean.spend.spent("acme", 1));
+
+    // The hard stop is checked before every dial: a dead hop's retained
+    // charge crossing the limit keeps the next hop from dialing.
+    let mut capped = tenant("acme", Some(&["cloud/pricedempty/m", "cloud/deep/m"]), &[]);
+    Arc::get_mut(&mut capped).unwrap().budget.limit_usd = 1e-9;
+    let (health, budget) = new();
+    let run = tenant_chat(&fleet_srv, Some(capped), "cloud", false, &[], vec![priced("pricedempty", format!("{}/empty/v1", fleet_srv.url))], health, budget).await;
+    assert!(run.result.is_err());
+    assert_eq!(paths(&run.calls), vec!["/empty/v1/chat/completions"], "the next hop is not dialed past the stop");
 }
