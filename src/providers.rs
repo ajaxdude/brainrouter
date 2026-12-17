@@ -736,6 +736,7 @@ mod tests {
             spend: std::sync::Arc::new(crate::tenants::TenantSpend::in_memory()),
             refused: Default::default(),
             dialed: Default::default(),
+        dialed_hops: Default::default(),
         });
         let id = crate::tenants::scope(Some(tenant), async { record.model_match("b").map(|m| m.id.clone()) }).await;
         assert_eq!(id.as_deref(), Some("b"), "a tenant resolves what it dials");

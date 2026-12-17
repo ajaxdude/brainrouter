@@ -59,15 +59,15 @@ impl OpenAiProvider {
         Self::new_for(name, base_url, api_key, false)
     }
 
-    /// `tenant`: the adapter dials tenant traffic and follows same-origin
-    /// redirects only, so a prompt never leaves the tenant's chain.
+    /// `tenant`: the adapter dials tenant traffic and follows no redirect,
+    /// so a prompt never leaves the tenant's chain.
     pub fn new_for(name: String, base_url: String, api_key: Option<String>, tenant: bool) -> Self {
         let mut builder = reqwest::Client::builder()
             .pool_max_idle_per_host(10)
             .pool_idle_timeout(Duration::from_secs(90))
             .connect_timeout(Duration::from_secs(30));
         if tenant {
-            builder = builder.redirect(super::same_origin_redirects());
+            builder = builder.redirect(super::tenant_redirects());
         }
         let client = builder
             .build()

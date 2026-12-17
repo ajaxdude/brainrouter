@@ -646,6 +646,8 @@ pub struct Scope {
     /// The latest hop decided was dialed (not refused for budget): its
     /// outcome, not an earlier unaffordable hop, is the answer.
     pub dialed: std::sync::atomic::AtomicBool,
+    /// (provider, model) pairs this request has reserved for and dialed.
+    pub dialed_hops: std::sync::Mutex<Vec<(String, String)>>,
 }
 
 impl Scope {
@@ -990,6 +992,7 @@ mod tests {
             spend: Arc::new(TenantSpend::in_memory()),
             refused: Default::default(),
         dialed: Default::default(),
+        dialed_hops: Default::default(),
         });
         assert_eq!(health_key("deep"), "deep");
         scope(Some(tenant), async {

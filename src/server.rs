@@ -2576,6 +2576,7 @@ fn tenant_gate(state: &AppState, headers: &hyper::HeaderMap) -> std::result::Res
         spend: Arc::clone(&state.tenant_spend),
         refused: Default::default(),
         dialed: Default::default(),
+        dialed_hops: Default::default(),
     };
     Ok((Some(Arc::new(scope)), Some(badge)))
 }
@@ -6560,6 +6561,7 @@ mod tests {
             spend: Arc::new(crate::tenants::TenantSpend::in_memory()),
             refused: Default::default(),
         dialed: Default::default(),
+        dialed_hops: Default::default(),
         });
         let late = crate::router::CLOUD_CHAT_NO_LOCAL_BUDGET * 3;
         crate::tenants::scope(Some(tenant), async move {

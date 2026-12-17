@@ -3241,6 +3241,7 @@ fn tenant(id: &str, chain: Option<&[&str]>, keys: &[(&str, &str)]) -> Arc<brainr
         budget: roomy(),
         refused: Default::default(),
         dialed: Default::default(),
+        dialed_hops: Default::default(),
         spend: Arc::new(brainrouter::tenants::TenantSpend::in_memory()),
     })
 }
@@ -3530,6 +3531,7 @@ async fn tenant_spend_is_metered_per_tenant_and_byo_spend_stays_off_the_operator
         budget: roomy(),
         refused: Default::default(),
         dialed: Default::default(),
+        dialed_hops: Default::default(),
         spend: Arc::clone(&acme.spend),
     });
     tenant_chat(&fleet_srv, Some(beta), "cloud", false, &[], extra(), health, budget.clone()).await.result.unwrap();
@@ -3565,6 +3567,7 @@ async fn a_refused_hop_is_not_billed_and_an_unrecordable_reservation_is_not_dial
         budget: roomy(),
         refused: Default::default(),
         dialed: Default::default(),
+        dialed_hops: Default::default(),
         spend,
     });
     let (health, budget) = new();

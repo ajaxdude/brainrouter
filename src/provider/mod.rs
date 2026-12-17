@@ -53,18 +53,11 @@ pub trait Provider: Send + Sync {
 pub mod anthropic;
 pub mod fault_inject;
 pub mod openai;
-/// Redirects that stay on the first request's origin (at most 10): a tenant's
-/// prompt never leaves its provider, and an `x-api-key` (which reqwest does
-/// not strip cross-origin) never reaches another host.
-pub fn same_origin_redirects() -> reqwest::redirect::Policy {
-    reqwest::redirect::Policy::custom(|attempt| {
-        let same = attempt.previous().first().is_some_and(|first| first.origin() == attempt.url().origin());
-        if same && attempt.previous().len() < 10 {
-            attempt.follow()
-        } else {
-            attempt.stop()
-        }
-    })
+/// Tenant dispatch follows no redirect: a tenant's prompt and key never
+/// leave the provider's endpoint, and a redirect's answer (a 3xx, never a
+/// refund) is billed as the sent request it is.
+pub fn tenant_redirects() -> reqwest::redirect::Policy {
+    reqwest::redirect::Policy::none()
 }
 
 #[cfg(test)]

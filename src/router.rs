@@ -2486,6 +2486,14 @@ impl Router {
                 }
             }
         }
+        // The model this hop would actually dial, once per request: a
+        // catalog change mid-walk cannot make two plan hops bill one model.
+        if let (None, Some(tenant)) = (&primary_error, tenant.as_ref()) {
+            let hop = (record.id.clone(), dial_model.clone());
+            if tenant.dialed_hops.lock().unwrap_or_else(|e| e.into_inner()).contains(&hop) {
+                primary_error = Some(format!("provider `{}` model `{}` was already dialed for this request", record.id, dial_model));
+            }
+        }
         if primary_error.is_none() {
             if let Some(tenant) = tenant.as_ref() {
                 let bytes = serde_json::to_vec(&request).map(|v| v.len()).unwrap_or(0);
@@ -2502,6 +2510,7 @@ impl Router {
                 match tenant.spend.reserve(&tenant.id, cost, &tenant.budget) {
                     Ok(reservation) => {
                         tenant.dialed.store(true, std::sync::atomic::Ordering::SeqCst);
+                        tenant.dialed_hops.lock().unwrap_or_else(|e| e.into_inner()).push((record.id.clone(), dial_model.clone()));
                         charge.0 = Some((Arc::clone(tenant), reservation));
                     }
                     Err(refusal) => {
@@ -2886,7 +2895,7 @@ impl Router {
             None => None,
         };
         let fingerprint = fingerprint_of(record, secret.as_deref());
-        // Tenant traffic gets its own adapter (same-origin redirects only);
+        // Tenant traffic gets its own adapter (no redirects);
         // provider ids never contain `/`, so the keys cannot collide.
         let tenant = crate::tenants::current().is_some();
         if tenant {
@@ -5509,6 +5518,7 @@ mod prompt_charge_tests {
                 spend: Arc::new(crate::tenants::TenantSpend::in_memory()),
                 refused: Default::default(),
         dialed: Default::default(),
+        dialed_hops: Default::default(),
             });
             let reservation = scope.spend.reserve("acme", 10.0, &scope.budget).unwrap();
             let hop = Arc::new(HopState::default());
@@ -6812,6 +6822,7 @@ mod tests {
             spend: std::sync::Arc::new(crate::tenants::TenantSpend::in_memory()),
             refused: Default::default(),
             dialed: Default::default(),
+        dialed_hops: Default::default(),
         });
         let drilled = crate::tenants::scope(Some(tenant), async {
             let ProviderAdapter::OpenAi(adapter) = router.adapter_for(&record).await.unwrap() else { panic!("openai") };
