@@ -3224,7 +3224,7 @@ fn tenant(id: &str, chain: Option<&[&str]>, keys: &[(&str, &str)]) -> Arc<brainr
         chain: chain.map(|chain| chain.iter().map(|sel| sel.to_string()).collect()),
         provider_keys: keys.iter().map(|(p, k)| (p.to_string(), k.to_string())).collect(),
         budget: roomy(),
-        stopped: Default::default(),
+        refused: Default::default(),
         spend: Arc::new(brainrouter::tenants::TenantSpend::in_memory()),
     })
 }
@@ -3490,14 +3490,17 @@ async fn tenant_spend_is_metered_per_tenant_and_byo_spend_stays_off_the_operator
     tenant_chat(&fleet_srv, Some(acme.clone()), "cloud", false, &[], extra(), health.clone(), budget.clone()).await.result.unwrap();
     let acme_spent = acme.spend.spent("acme", 1);
     assert!(acme_spent > 0.0, "the tenant's spend is metered");
-    assert_eq!(budget.spent("priced"), acme_spent, "a shared-key hop is the operator's spend too");
+    // The mock reports no usage: the operator's provider budget accrues the
+    // estimate, the tenant at least its reservation (prompt + output cap).
+    assert!(budget.spent("priced") > 0.0, "a shared-key hop is the operator's spend too");
+    assert!(acme_spent >= budget.spent("priced"));
 
     let beta = Arc::new(brainrouter::tenants::Scope {
         id: "beta".into(),
         chain: Some(vec!["cloud/pricedbyo/m".into()]),
         provider_keys: [("pricedbyo".to_string(), "env:BR_TENANT_TEST_BETA_KEY".to_string())].into(),
         budget: roomy(),
-        stopped: Default::default(),
+        refused: Default::default(),
         spend: Arc::clone(&acme.spend),
     });
     tenant_chat(&fleet_srv, Some(beta), "cloud", false, &[], extra(), health, budget.clone()).await.result.unwrap();
@@ -3531,7 +3534,7 @@ async fn a_refused_hop_is_not_billed_and_an_unrecordable_reservation_is_not_dial
         chain: Some(vec!["cloud/deep/m".into()]),
         provider_keys: Default::default(),
         budget: roomy(),
-        stopped: Default::default(),
+        refused: Default::default(),
         spend,
     });
     let (health, budget) = new();
@@ -3579,7 +3582,7 @@ async fn a_tenant_reservation_holds_until_billed_and_stops_at_the_limit() {
     let (health, budget) = new();
     let run = tenant_chat(&fleet_srv, Some(capped.clone()), "cloud", false, &[], empty(), health, budget).await;
     assert!(run.result.is_err());
-    assert!(capped.stopped.load(std::sync::atomic::Ordering::SeqCst), "the walk reports the hard stop (402)");
+    assert_eq!(capped.refused.get(), Some(&brainrouter::tenants::Refusal::BudgetExhausted), "the walk reports the hard stop (402)");
     assert_eq!(paths(&run.calls), vec!["/empty/v1/chat/completions"], "the next hop is not dialed past the stop");
 }
 
@@ -3591,4 +3594,31 @@ async fn a_tenant_hop_with_a_missing_key_is_neither_dialed_nor_billed() {
     assert!(run.result.is_err());
     assert!(run.calls.is_empty(), "{:?}", run.calls);
     assert_eq!(scope.spend.spent("acme", 1), 0.0);
+}
+
+#[tokio::test]
+async fn a_tenant_reserves_its_output_cap_and_sends_text_only() {
+    let fleet_srv = MockFleet::start().await;
+    let new = || (Arc::new(HealthTracker::new()), Arc::new(brainrouter::provider_budget::ProviderBudget::in_memory()));
+    // No max_tokens: the default cap is reserved (and kept by a dead hop).
+    let scope = tenant("acme", Some(&["cloud/pricedempty/m"]), &[]);
+    let (health, budget) = new();
+    let run = tenant_chat(&fleet_srv, Some(scope.clone()), "cloud", false, &[], vec![priced("pricedempty", format!("{}/empty/v1", fleet_srv.url))], health, budget).await;
+    assert!(run.result.is_err());
+    assert!(scope.spend.spent("acme", 1) >= f64::from(brainrouter::tenants::DEFAULT_MAX_OUTPUT_TOKENS), "$1/token x the output cap");
+
+    // An image part is refused before any dial.
+    let scope = tenant("acme", Some(&["cloud/deep/m"]), &[]);
+    let request: brainrouter::types::ChatCompletionRequest = serde_json::from_value(json!({
+        "model": "cloud", "stream": true,
+        "messages": [{"role": "user", "content": [{"type": "image_url", "image_url": {"url": "https://x/y.png"}}]}]
+    }))
+    .unwrap();
+    let before = fleet_srv.calls().len();
+    let (health, budget) = new();
+    let router = build_router_with_budget(&fleet_srv.url, Arc::new(RoleCardStore::memory(Default::default())), health, Arc::new(ProviderStore::in_memory_with(vec![priced("deep", format!("{}/deep/v1", fleet_srv.url))])), budget);
+    let result = brainrouter::tenants::scope(Some(scope.clone()), router.route_tagged_role(request, None, String::new(), "test".into(), "main")).await;
+    assert!(result.is_err());
+    assert_eq!(scope.refused.get(), Some(&brainrouter::tenants::Refusal::UnsupportedContent));
+    assert_eq!(fleet_srv.calls().len(), before, "nothing dialed");
 }

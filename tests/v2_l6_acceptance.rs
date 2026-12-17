@@ -4770,8 +4770,10 @@ async fn tenants_are_authenticated_and_budgeted_before_any_upstream_dial() {
     assert_eq!(fx.manifest.count(), 1, "served on the server's cloud route as before");
 
     // A metered tenant runs into its hard stop; the others are unaffected.
-    // $70 fits the prompt estimate (~$30 at $1/token) but not the billed exchange.
-    let metered = tenant_cli(&fx.env, &["add", "metered", "--limit-usd", "70", "--warn-usd", "0", "--chain", "cloud/priced/priced-model"])["key"]
+    // At $1/token one reservation (prompt + the 16,384-token default output
+    // cap) fits $25,000; with no upstream usage it is what the exchange bills,
+    // so a second one does not fit.
+    let metered = tenant_cli(&fx.env, &["add", "metered", "--limit-usd", "25000", "--warn-usd", "0", "--chain", "cloud/priced/priced-model"])["key"]
         .as_str()
         .unwrap()
         .to_string();
@@ -4781,10 +4783,10 @@ async fn tenants_are_authenticated_and_budgeted_before_any_upstream_dial() {
     assert_eq!(mock.count(), 2, "the tenant's own chain served it");
     let report = poll_until("the tenant's spend lands in the ledger", 10, || async {
         let report = tenant_cli(&fx.env, &["spend", "metered"]);
-        (report["tenants"][0]["state"] == "stopped").then_some(report)
+        (report["tenants"][0]["spent_usd"].as_f64().unwrap_or(0.0) > 16_384.0).then_some(report)
     })
     .await;
-    assert!(report["tenants"][0]["spent_usd"].as_f64().unwrap() > 0.0, "{report}");
+    assert_eq!(report["tenants"][0]["state"], "warn", "{report}");
     assert_eq!(mode_of(&fx.env.state_dir().join("tenant_spend.json")), 0o600);
     let (status, _, body) = tenant_post(&fx.d, "/v1/chat/completions", Some(("metered", &metered))).await;
     assert_eq!((status, refusal_type(&body).as_str()), (402, "tenant_budget_exhausted"));

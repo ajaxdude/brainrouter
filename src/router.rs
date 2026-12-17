@@ -963,10 +963,19 @@ impl Router {
         role_header: &str,
     ) -> Result<(ProviderResponse, RouteInfo)> {
         let header_role = Role::parse(role_header).unwrap_or(Role::Main);
-        if crate::tenants::current().is_some() {
+        if let Some(tenant) = crate::tenants::current() {
             // A tenant walks only its cloud chain: whatever model it names,
             // no card, slot, or local engine is consulted.
             publish_route_signal(RouteSignal::Other);
+            if !crate::tenants::text_only(&request.messages) {
+                let refusal = crate::tenants::Refusal::UnsupportedContent;
+                let _ = tenant.refused.set(refusal);
+                anyhow::bail!(refusal.message());
+            }
+            let mut request = request;
+            if crate::tenants::max_output_tokens(&request) == 0 {
+                request.max_tokens = Some(crate::tenants::DEFAULT_MAX_OUTPUT_TOKENS);
+            }
             let resolution = Resolution {
                 role: header_role,
                 target: Selector::Cloud,
@@ -2434,12 +2443,18 @@ impl Router {
         if primary_error.is_none() {
             if let Some(tenant) = tenant.as_ref() {
                 let bytes = serde_json::to_vec(&request).map(|v| v.len()).unwrap_or(0);
-                let cost = crate::provider_budget::cost_of(price, crate::provider_budget::estimate_tokens(bytes), 0);
+                // Prompt plus the most output it may bill: an upper bound
+                // that only upstream-reported usage brings down.
+                let cost = crate::provider_budget::cost_of(
+                    price,
+                    crate::provider_budget::estimate_tokens(bytes),
+                    crate::tenants::max_output_tokens(&request),
+                );
                 match tenant.spend.reserve(&tenant.id, cost, &tenant.budget) {
                     Ok(reservation) => charge = PromptCharge(Some((Arc::clone(tenant), reservation))),
                     Err(refusal) => {
                         if refusal == crate::tenants::Refusal::BudgetExhausted {
-                            tenant.stopped.store(true, std::sync::atomic::Ordering::SeqCst);
+                            let _ = tenant.refused.set(refusal);
                         }
                         warn!(tenant = %tenant.id, refusal = refusal.kind(), "tenant hop not dialed");
                         primary_error = Some(format!("{}; refused before dispatch", refusal.message()));
@@ -4637,10 +4652,9 @@ fn wrap_with_timeout(
     ProviderResponse::Stream(Box::pin(timeout_stream))
 }
 
-/// Bills a tenant the estimated prompt of a hop whose upstream answered,
-/// unless disarmed (the stream meter took over, or the provider refused):
-/// dropped on any other path (a failed peek, a hop timeout, a cancelled
-/// walk), it charges.
+/// A tenant hop's reservation (prompt + output cap), already on the ledger:
+/// refunded on a 4xx refusal, handed to the stream meter on success, kept on
+/// any other path (a failed peek, a hop timeout, a cancelled walk).
 struct PromptCharge(Option<(Arc<crate::tenants::Scope>, crate::tenants::Reservation)>);
 
 impl PromptCharge {
@@ -4797,7 +4811,7 @@ impl BudgetCaptureStream {
         let cost = crate::provider_budget::cost_of(self.plan.price, input, output);
         if let Some((spend, tenant, held)) = &self.plan.tenant {
             let reservation = held.lock().unwrap_or_else(|e| e.into_inner()).take();
-            if let Err(error) = spend.settle(tenant, cost, reservation) {
+            if let Err(error) = spend.settle(tenant, cost, reservation, !estimated) {
                 warn!(%tenant, %error, "tenant spend accrual failed");
             }
         }

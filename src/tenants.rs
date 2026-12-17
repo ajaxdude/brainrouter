@@ -209,6 +209,9 @@ pub enum Refusal {
     LanUnsupported,
     /// The tenant has no chain and `tenancy.default_chain` is unset.
     ChainUnconfigured,
+    /// A non-text content part (image, audio): its input cost cannot be
+    /// bounded before dispatch.
+    UnsupportedContent,
 }
 
 impl Refusal {
@@ -218,6 +221,7 @@ impl Refusal {
             Refusal::Disabled => 403,
             Refusal::BudgetExhausted => 402,
             Refusal::Unavailable | Refusal::ChainUnconfigured => 503,
+            Refusal::UnsupportedContent => 400,
             Refusal::LanUnsupported => 403,
         }
     }
@@ -231,6 +235,7 @@ impl Refusal {
             Refusal::Unavailable => "tenant_registry_unavailable",
             Refusal::LanUnsupported => "tenant_lan_unsupported",
             Refusal::ChainUnconfigured => "tenant_chain_unconfigured",
+            Refusal::UnsupportedContent => "tenant_unsupported_content",
         }
     }
 
@@ -243,6 +248,7 @@ impl Refusal {
             Refusal::Unavailable => "the tenant registry is unavailable; try again later",
             Refusal::LanUnsupported => "tenant inference is not served on the LAN listener",
             Refusal::ChainUnconfigured => "this tenant has no provider chain and the server sets no tenancy.default_chain",
+            Refusal::UnsupportedContent => "tenant requests accept text content only",
         }
     }
 }
@@ -384,8 +390,9 @@ impl TenantSpend {
             return Err(Refusal::Unavailable);
         }
         let reservation = Reservation { day: day(0), usd: if usd.is_finite() && usd > 0.0 { usd } else { 0.0 } };
-        // The prompt alone must fit what is left.
-        if window_spend(&ledger, tenant, budget.window_days) + reservation.usd > budget.limit_usd {
+        // At the stop nothing dials, and the reservation must fit what is left.
+        let spent = window_spend(&ledger, tenant, budget.window_days);
+        if spent >= budget.limit_usd || spent + reservation.usd > budget.limit_usd {
             return Err(Refusal::BudgetExhausted);
         }
         if reservation.usd == 0.0 {
@@ -412,14 +419,21 @@ impl TenantSpend {
         self.add(tenant, usd)
     }
 
-    /// Bill a served exchange and release its reservation in one snapshot.
-    pub fn settle(&self, tenant: &str, usd: f64, reservation: Option<Reservation>) -> Result<()> {
+    /// Bill a served exchange in one snapshot. Upstream-reported usage
+    /// replaces the reservation; an estimate (no usage arrived: a disconnect,
+    /// a provider that reports none) never bills below it.
+    pub fn settle(&self, tenant: &str, usd: f64, reservation: Option<Reservation>, reported: bool) -> Result<()> {
+        let usd = if usd.is_finite() && usd > 0.0 { usd } else { 0.0 };
+        let held = reservation.filter(|r| r.usd > 0.0);
         let mut ledger = self.ledger.lock().unwrap_or_else(|e| e.into_inner());
-        if usd.is_finite() && usd > 0.0 {
-            bump(&mut ledger, tenant, &day(0), usd);
-        }
-        if let Some(reservation) = reservation.filter(|r| r.usd > 0.0) {
-            bump(&mut ledger, tenant, &reservation.day, -reservation.usd);
+        match held {
+            Some(held) if reported => {
+                bump(&mut ledger, tenant, &day(0), usd);
+                bump(&mut ledger, tenant, &held.day, -held.usd);
+            }
+            Some(held) if usd > held.usd => bump(&mut ledger, tenant, &day(0), usd - held.usd),
+            Some(_) => {}
+            None => bump(&mut ledger, tenant, &day(0), usd),
         }
         self.persist(&ledger)
     }
@@ -476,6 +490,27 @@ fn durable_write_0600(path: &Path, bytes: &[u8]) -> Result<bool> {
     Ok(dir.sync_all().is_ok())
 }
 
+/// Output cap set on a tenant request that names none, so its reservation
+/// (prompt + maximum output) bounds the bill.
+// shortcut: one server-wide cap; make it `tenancy.max_output_tokens` if tenants need more.
+pub const DEFAULT_MAX_OUTPUT_TOKENS: u32 = 16_384;
+
+/// Every message is text (a string, or `text` parts only).
+pub fn text_only(messages: &[crate::types::ChatMessage]) -> bool {
+    messages.iter().all(|message| match &message.content {
+        None | Some(serde_json::Value::String(_)) | Some(serde_json::Value::Null) => true,
+        Some(serde_json::Value::Array(parts)) => parts.iter().all(|part| part.get("type").and_then(|t| t.as_str()) == Some("text")),
+        Some(_) => false,
+    })
+}
+
+/// The output tokens a request may bill: its `max_tokens` or
+/// `max_completion_tokens`, whichever is larger.
+pub fn max_output_tokens(request: &crate::types::ChatCompletionRequest) -> u64 {
+    let completion = request.extra.get("max_completion_tokens").and_then(|v| v.as_u64()).unwrap_or(0);
+    u64::from(request.max_tokens.unwrap_or(0)).max(completion)
+}
+
 /// `ok` / `warn` / `stopped` for a tenant at `spent`.
 pub fn budget_state(budget: &Budget, spent: f64) -> &'static str {
     if spent >= budget.limit_usd {
@@ -523,8 +558,8 @@ pub struct Scope {
     pub provider_keys: BTreeMap<String, String>,
     pub budget: Budget,
     pub spend: Arc<TenantSpend>,
-    /// A hop of this request was refused at the hard stop.
-    pub stopped: std::sync::atomic::AtomicBool,
+    /// Why the walk refused this request (the handler's HTTP answer).
+    pub refused: std::sync::OnceLock<Refusal>,
 }
 
 tokio::task_local! {
@@ -604,7 +639,7 @@ mod tests {
         let path = dir.path().join("tenant_spend.json");
         let spend = TenantSpend::load(path.clone()).unwrap();
         let held = spend.reserve("acme", 1.0, &roomy).unwrap();
-        spend.settle("acme", 3.0, Some(held)).unwrap();
+        spend.settle("acme", 3.0, Some(held), true).unwrap();
         assert_eq!(TenantSpend::load(path).unwrap().spent("acme", 1), 3.0, "one snapshot: the bill, not bill + reservation");
 
         std::fs::set_permissions(dir.path(), std::fs::Permissions::from_mode(0o500)).unwrap();
@@ -613,6 +648,38 @@ mod tests {
         std::fs::set_permissions(dir.path(), std::fs::Permissions::from_mode(0o700)).unwrap();
         assert_eq!(free, Some(Refusal::Unavailable), "not even a free hop dials on a dirty ledger");
         assert!(spend.reserve("acme", 0.0, &roomy).is_ok(), "the retry flushes it");
+    }
+
+    #[test]
+    fn an_unreported_bill_never_lands_below_its_reservation() {
+        let spend = TenantSpend::in_memory();
+        let roomy = Budget { window_days: 1, warn_usd: 1e9, limit_usd: 1e9 };
+        let held = spend.reserve("acme", 5.0, &roomy).unwrap();
+        spend.settle("acme", 1.0, Some(held), false).unwrap();
+        assert_eq!(spend.spent("acme", 1), 5.0);
+        let held = spend.reserve("acme", 5.0, &roomy).unwrap();
+        spend.settle("acme", 9.0, Some(held), false).unwrap();
+        assert_eq!(spend.spent("acme", 1), 14.0);
+        // Exactly at the limit, even a free hop is refused.
+        let at = Budget { window_days: 1, warn_usd: 1.0, limit_usd: 14.0 };
+        assert_eq!(spend.reserve("acme", 0.0, &at).err(), Some(Refusal::BudgetExhausted));
+    }
+
+    #[test]
+    fn tenant_content_and_output_bounds() {
+        let request = |body: serde_json::Value| -> crate::types::ChatCompletionRequest { serde_json::from_value(body).unwrap() };
+        let text = request(serde_json::json!({"model": "m", "messages": [
+            {"role": "user", "content": "hi"},
+            {"role": "user", "content": [{"type": "text", "text": "hi"}]},
+            {"role": "assistant", "content": null, "tool_calls": []}
+        ]}));
+        assert!(text_only(&text.messages));
+        let image = request(serde_json::json!({"model": "m", "messages": [
+            {"role": "user", "content": [{"type": "text", "text": "hi"}, {"type": "image_url", "image_url": {"url": "x"}}]}
+        ]}));
+        assert!(!text_only(&image.messages));
+        assert_eq!(max_output_tokens(&text), 0);
+        assert_eq!(max_output_tokens(&request(serde_json::json!({"model": "m", "messages": [], "max_tokens": 10, "max_completion_tokens": 99}))), 99);
     }
 
     #[test]
@@ -750,7 +817,7 @@ mod tests {
             provider_keys: BTreeMap::from([("deep".to_string(), "env:ACME_DEEP".to_string())]),
             budget: Budget { window_days: 1, warn_usd: 1.0, limit_usd: 1.0 },
             spend: Arc::new(TenantSpend::in_memory()),
-            stopped: Default::default(),
+            refused: Default::default(),
         });
         assert_eq!(health_key("deep"), "deep");
         scope(Some(tenant), async {

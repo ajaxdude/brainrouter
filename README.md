@@ -521,9 +521,13 @@ primary. Anthropic-format providers report usage on tenant requests, so their sp
 `tenant_spend.json`. Spend is the provider model's `price` x tokens, and a tenant hop whose
 model has no `price` (a gateway `auto`, an unpriced model) is never dialed for a tenant: price
 every model in tenant chains (`0` is allowed for flat-rate). A hop that answers and dies before
-output bills its estimated prompt: before every dial the hard stop is checked and that estimate
-is synced to the ledger under one lock (no dial if either fails); it is refunded only on a 4xx
-refusal (not 408), and for a served exchange the meter replaces it with the bill in one write. A tenant whose walk
+output keeps its reservation. Before every dial the hard stop is checked and a reservation of
+the estimated prompt plus the request's maximum output (`max_tokens` /
+`max_completion_tokens`; a tenant request naming neither gets `max_tokens: 16384`) is synced to
+the ledger under one lock (no dial if either fails). It is refunded only on a 4xx refusal
+(not 408); for a served exchange, upstream-reported usage replaces it in one write, and without
+reported usage the bill is never below it. Tenant messages must be text (strings or `text`
+parts): other content parts get 400 `tenant_unsupported_content`. A tenant whose walk
 reaches its hard stop (or whose prompt estimate exceeds what is left) gets 402
 `tenant_budget_exhausted`: tenant responses hold their headers until the walk resolves.
 OpenAI-format hops are asked for `stream_options.include_usage`, so tenants get a final

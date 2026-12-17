@@ -2556,7 +2556,7 @@ fn tenant_gate(state: &AppState, headers: &hyper::HeaderMap) -> std::result::Res
         provider_keys: tenant.provider_keys.clone(),
         budget: tenant.budget.clone(),
         spend: Arc::clone(&state.tenant_spend),
-        stopped: Default::default(),
+        refused: Default::default(),
     };
     Ok((Some(Arc::new(scope)), Some(badge)))
 }
@@ -2696,8 +2696,8 @@ async fn handle_chat_completion(
                 )));
             }
             // A tenant whose walk reached its hard stop gets the budget error.
-            if crate::tenants::current().is_some_and(|t| t.stopped.load(std::sync::atomic::Ordering::SeqCst)) {
-                return Ok(tenant_refusal(crate::tenants::Refusal::BudgetExhausted));
+            if let Some(refusal) = crate::tenants::current().and_then(|t| t.refused.get().copied()) {
+                return Ok(tenant_refusal(refusal));
             }
             // Typed first: a hop's error text may mention the swap queue.
             if let Some(exhausted) = error.downcast_ref::<crate::router::CloudChatExhausted>() {
@@ -3026,8 +3026,9 @@ pub(crate) async fn anthropic_messages_from_bytes(
     let rx = match await_cloud_walk(&mut rx, &mut walk_rx).await {
         None => rx,
         Some(outcome) => match outcome {
-        Ok(Ok(Err(_))) if crate::tenants::current().is_some_and(|t| t.stopped.load(std::sync::atomic::Ordering::SeqCst)) => {
-            return Ok(tenant_refusal(crate::tenants::Refusal::BudgetExhausted));
+        Ok(Ok(Err(_))) if crate::tenants::current().is_some_and(|t| t.refused.get().is_some()) => {
+            let refusal = crate::tenants::current().and_then(|t| t.refused.get().copied()).expect("matched above");
+            return Ok(tenant_refusal(refusal));
         }
         Ok(Ok(Err(error))) if error.downcast_ref::<crate::router::CloudChatExhausted>().is_some() => {
             let exhausted = error
@@ -6519,7 +6520,7 @@ mod tests {
             provider_keys: Default::default(),
             budget: crate::tenants::Budget { window_days: 1, warn_usd: 1.0, limit_usd: 1.0 },
             spend: Arc::new(crate::tenants::TenantSpend::in_memory()),
-            stopped: Default::default(),
+            refused: Default::default(),
         });
         let late = crate::router::CLOUD_CHAT_NO_LOCAL_BUDGET * 3;
         crate::tenants::scope(Some(tenant), async move {
