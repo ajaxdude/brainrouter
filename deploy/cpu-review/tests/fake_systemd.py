@@ -24,6 +24,7 @@ if os.path.exists(os.path.join(state, "systemd_broken")) and cmd in ("stop", "is
 if os.path.exists(os.path.join(state, "systemd_activating")):
     if cmd == "show":
         print("ActiveState=activating\nJob=7")
+        sys.exit(0)
     sys.exit(1 if cmd == "stop" else 3)  # a start in progress that stop does not cancel
 if cmd == "show":
     print(f"ActiveState={'active' if alive() else 'inactive'}\nJob=")

@@ -8,6 +8,12 @@
 #     start until ~/.config/cpu-review/block is removed.
 set -euo pipefail
 HERE=$(cd "$(dirname "$0")" && pwd)
+# The gateway binds only after any old engine has stopped (up to its 20 s stop
+# timeout): poll for it instead of probing once.
+wait_gateway() {  # <url>; prints the body
+  for _ in $(seq 1 45); do curl -sf -m2 "$1" && return 0; sleep 1; done
+  return 1
+}
 if [ "${1:-}" = "--stage" ]; then
   REASON=${2:?block reason, e.g. "staged; awaiting operator release"}
   mkdir -p ~/.config/cpu-review ~/.config/systemd/user ~/.local/bin
@@ -22,8 +28,7 @@ if [ "${1:-}" = "--stage" ]; then
   systemctl --user daemon-reload
   systemctl --user enable cpu-review-gateway.service
   systemctl --user restart cpu-review-gateway.service
-  sleep 1
-  st=$(curl -sf -m5 "127.0.0.1:$PORT/status") || st=""
+  st=$(wait_gateway "127.0.0.1:$PORT/status") || st=""
   echo "$st"
   echo "$st" | python3 -c 'import json,sys; s=json.load(sys.stdin); sys.exit(0 if s.get("blocked") and not s.get("would_start") else 1)' 2>/dev/null \
     || { echo "gateway block NOT confirmed; stopping it"; systemctl --user stop cpu-review-gateway.service; exit 1; }
@@ -63,8 +68,7 @@ install -m 755 "$HERE/cpu-review-gateway.py" ~/.local/bin/
 install -m 644 "$HERE/cpu-review-gateway.service" ~/.config/systemd/user/
 systemctl --user daemon-reload
 systemctl --user enable --now cpu-review-gateway.service
-sleep 1
-curl -sf -m2 127.0.0.1:8740/v1/models >/dev/null || { echo "gateway not answering"; exit 1; }
+wait_gateway 127.0.0.1:8740/v1/models >/dev/null || { echo "gateway not answering"; exit 1; }
 
 # 3. Wait for a quiet window (no request in flight, no pending review).
 quiet() {
@@ -82,8 +86,7 @@ done
 echo "quiet at $(date +%r)"
 # New gateway code takes effect now, with nothing in flight.
 systemctl --user restart cpu-review-gateway.service
-sleep 1
-curl -sf -m2 127.0.0.1:8740/v1/models >/dev/null || { echo "gateway not answering after restart"; exit 1; }
+wait_gateway 127.0.0.1:8740/v1/models >/dev/null || { echo "gateway not answering after restart"; exit 1; }
 # 4. Provider record (via the running daemon) and the chains.
 "$LIVE_BIN" cli provider add cpu --base-url http://127.0.0.1:8740/v1 --lan-peer --model cpu-review
 python3 "$HERE/apply_brainrouter_config.py" cpu-review "$CFG/brainrouter.yaml" "$CFG/brainrouter-headless.yaml"

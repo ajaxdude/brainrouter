@@ -232,6 +232,21 @@ class Gateway(unittest.TestCase):
         self.assertTrue(self.stopped_after_start(), "idle stop despite a 60 s silent prefill")
 
 
+class Install(unittest.TestCase):
+    def test_install_waits_for_a_gateway_that_binds_after_a_slow_engine_stop(self):
+        text = open(os.path.join(HERE, "..", "install.sh")).read()
+        start = text.index("wait_gateway() {"); func = text[start:text.index("\n}\n", start) + 3]
+        port = free_port()
+        late = subprocess.Popen([sys.executable, "-c",
+                                 f"import time, http.server; time.sleep(3); http.server.HTTPServer(('127.0.0.1', {port}), "
+                                 "http.server.SimpleHTTPRequestHandler).handle_request()"], cwd=HERE)
+        try:
+            run = subprocess.run(["bash", "-c", func + f"wait_gateway 127.0.0.1:{port}/ >/dev/null"], timeout=60)
+            self.assertEqual(run.returncode, 0)
+        finally:
+            late.kill(); late.wait()
+
+
 class Config(unittest.TestCase):
     def test_reserved_engine_flags_are_rejected(self):
         for flag in ["--mlock", "-ngl", "--n-gpu-layers=99", "--device", "--split-mode"]:
