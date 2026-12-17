@@ -138,6 +138,26 @@ class Gateway(unittest.TestCase):
         self.assertEqual(self.chat()[0], 200)
         self.assertIn(" -ngl 0 ", self.starts()[-1])
 
+    def test_a_gateway_that_cannot_confirm_the_old_engine_stopped_refuses_to_serve(self):
+        self.proc.kill(); self.proc.wait()
+        legacy = [os.path.join(HERE, "fake_engine.py"), "--alias", "big-model", "--port", str(self.llm), "-ngl", "99"]
+        subprocess.run(FAKE + ["run", "--", sys.executable] + legacy, env=self.env, check=True)
+        for _ in range(100):
+            try:
+                socket.create_connection(("127.0.0.1", self.llm), 0.1).close(); break
+            except OSError:
+                time.sleep(0.05)
+        open(os.path.join(self.tmp, "systemd_broken"), "w").close()
+        try:
+            run = subprocess.run([sys.executable, os.path.join(HERE, "..", "cpu-review-gateway.py")], env=self.env,
+                                 capture_output=True, text=True, timeout=20)
+            self.assertNotEqual(run.returncode, 0); self.assertIn("not confirmed stopped", run.stderr)
+            with self.assertRaises(OSError):
+                socket.create_connection(("127.0.0.1", self.gw), 0.2).close()
+        finally:
+            os.remove(os.path.join(self.tmp, "systemd_broken"))
+        self.proc = subprocess.Popen([sys.executable, "-c", "pass"])
+
     def test_concurrent_cold_requests_start_one_engine(self):
         import concurrent.futures
         with concurrent.futures.ThreadPoolExecutor(4) as pool:

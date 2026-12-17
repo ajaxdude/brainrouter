@@ -19,6 +19,8 @@ if sys.argv[1] == "run":  # systemd-run: run argv after "--"
     open(pidfile, "w").write(str(p.pid))
     sys.exit(0)
 cmd = [a for a in sys.argv[1:] if not a.startswith("--")][0]
+if os.path.exists(os.path.join(state, "systemd_broken")) and cmd in ("stop", "is-active"):
+    sys.exit(1)  # the bus is unreachable: neither stops nor answers
 if cmd == "stop":
     if alive():
         os.kill(int(open(pidfile).read()), signal.SIGTERM)

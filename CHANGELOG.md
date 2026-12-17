@@ -20,7 +20,7 @@ chat before committing headers.
 The CPU review gateway always launches its engine with `-ngl 0` and refuses GPU placement
 flags in a model's `args`, so the last hop of Synthetic -> DeepInfra -> CPU stays CPU-only
 even on a GPU build; a gateway that starts while an engine from older code is running
-stops it first. The router test runs on the exact policy `apply_brainrouter_config.py`
+stops it first and serves only once the unit is confirmed inactive and the engine port closed. The router test runs on the exact policy `apply_brainrouter_config.py`
 writes (`deploy/cpu-review/tests/applied_policy.yaml`, pinned by its Python test).
 
 ## P5 Part B: strixite native engine operations (design `docs/design/p5-ops-redesign.md`)
