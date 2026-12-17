@@ -631,6 +631,27 @@ pub struct Scope {
     pub spend: Arc<TenantSpend>,
     /// Why the walk refused this request (the handler's HTTP answer).
     pub refused: std::sync::OnceLock<Refusal>,
+    /// A hop was reserved for and dialed: its outcome, not an unaffordable
+    /// earlier hop, is the answer.
+    pub dialed: std::sync::atomic::AtomicBool,
+}
+
+impl Scope {
+    /// The refusal the handler answers with, if any.
+    pub fn refusal(&self) -> Option<Refusal> {
+        self.refused
+            .get()
+            .copied()
+            .filter(|r| *r != Refusal::BudgetExhausted || !self.dialed.load(std::sync::atomic::Ordering::SeqCst))
+    }
+}
+
+/// Whether this traffic may write `provider`'s shared breaker: untenanted
+/// traffic, or a tenant on its own key (a breaker of its own). A tenant's
+/// failure on the operator's key stays request-scoped: its cause (its cap,
+/// its model, its content) may be its alone.
+pub fn writes_shared_breaker(provider: &str) -> bool {
+    current().is_none_or(|tenant| tenant.provider_keys.contains_key(provider))
 }
 
 tokio::task_local! {
@@ -955,6 +976,7 @@ mod tests {
             budget: Budget { window_days: 1, warn_usd: 1.0, limit_usd: 1.0 },
             spend: Arc::new(TenantSpend::in_memory()),
             refused: Default::default(),
+        dialed: Default::default(),
         });
         assert_eq!(health_key("deep"), "deep");
         scope(Some(tenant), async {

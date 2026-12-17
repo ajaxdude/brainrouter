@@ -538,7 +538,7 @@ reaches its hard stop (or whose prompt estimate exceeds what is left) gets 402
 `tenant_budget_exhausted`: tenant responses hold their headers until the walk resolves.
 OpenAI-format hops are asked for `stream_options.include_usage`, so tenants get a final
 usage chunk and are billed for tokens the stream does not show. Spend on a tenant's own key is not counted against the provider's
-`monthly_budget_usd` (nor stopped by it), and a tenant's refused key opens only that tenant's breaker. The hard
+`monthly_budget_usd` (nor stopped by it), and a tenant's refused key opens only that tenant's breaker; on the operator's key a tenant's failure never opens or cools the shared breaker (its cause may be its request alone), it just fails over. The hard
 stop is checked when a request arrives, so requests already in flight can overshoot it.
 With `tenancy.required` the TCP listener serves only `POST /v1/chat/completions`,
 `POST /v1/messages` and `GET /health` (anything else, including `GET /v1/models`, is 404): the dashboard,

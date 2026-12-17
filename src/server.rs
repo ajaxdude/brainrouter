@@ -2575,6 +2575,7 @@ fn tenant_gate(state: &AppState, headers: &hyper::HeaderMap) -> std::result::Res
         budget: tenant.budget.clone(),
         spend: Arc::clone(&state.tenant_spend),
         refused: Default::default(),
+        dialed: Default::default(),
     };
     Ok((Some(Arc::new(scope)), Some(badge)))
 }
@@ -2717,7 +2718,7 @@ async fn handle_chat_completion(
                 )));
             }
             // A tenant whose walk reached its hard stop gets the budget error.
-            if let Some(refusal) = crate::tenants::current().and_then(|t| t.refused.get().copied()) {
+            if let Some(refusal) = crate::tenants::current().and_then(|t| t.refusal()) {
                 return Ok(tenant_refusal(refusal));
             }
             // Typed first: a hop's error text may mention the swap queue.
@@ -3052,8 +3053,8 @@ pub(crate) async fn anthropic_messages_from_bytes(
     let rx = match await_cloud_walk(&mut rx, &mut walk_rx).await {
         None => rx,
         Some(outcome) => match outcome {
-        Ok(Ok(Err(_))) if crate::tenants::current().is_some_and(|t| t.refused.get().is_some()) => {
-            let refusal = crate::tenants::current().and_then(|t| t.refused.get().copied()).expect("matched above");
+        Ok(Ok(Err(_))) if crate::tenants::current().is_some_and(|t| t.refusal().is_some()) => {
+            let refusal = crate::tenants::current().and_then(|t| t.refusal()).expect("matched above");
             return Ok(tenant_refusal(refusal));
         }
         Ok(Ok(Err(error))) if error.downcast_ref::<crate::router::CloudChatExhausted>().is_some() => {
@@ -6558,6 +6559,7 @@ mod tests {
             budget: crate::tenants::Budget { window_days: 1, warn_usd: 1.0, limit_usd: 1.0 },
             spend: Arc::new(crate::tenants::TenantSpend::in_memory()),
             refused: Default::default(),
+        dialed: Default::default(),
         });
         let late = crate::router::CLOUD_CHAT_NO_LOCAL_BUDGET * 3;
         crate::tenants::scope(Some(tenant), async move {

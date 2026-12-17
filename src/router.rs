@@ -2485,7 +2485,10 @@ impl Router {
                     u64::from(request.max_tokens.unwrap_or(crate::tenants::DEFAULT_MAX_OUTPUT_TOKENS)),
                 );
                 match tenant.spend.reserve(&tenant.id, cost, &tenant.budget) {
-                    Ok(reservation) => charge.0 = Some((Arc::clone(tenant), reservation)),
+                    Ok(reservation) => {
+                        tenant.dialed.store(true, std::sync::atomic::Ordering::SeqCst);
+                        charge.0 = Some((Arc::clone(tenant), reservation));
+                    }
                     Err(refusal) => {
                         if refusal == crate::tenants::Refusal::BudgetExhausted {
                             let _ = tenant.refused.set(refusal);
@@ -4888,7 +4891,8 @@ impl BudgetCaptureStream {
         self.settled = true;
         if success {
             self.health.report_success(&self.plan.health_id);
-        } else {
+        } else if self.plan.tenant.is_none() || self.plan.byo {
+            // (A tenant on the operator's key: see `tenants::writes_shared_breaker`.)
             self.health.report_failure(&self.plan.health_id);
         }
     }
@@ -5476,6 +5480,7 @@ mod prompt_charge_tests {
                 budget: crate::tenants::Budget { window_days: 1, warn_usd: 1e9, limit_usd: 1e9 },
                 spend: Arc::new(crate::tenants::TenantSpend::in_memory()),
                 refused: Default::default(),
+        dialed: Default::default(),
             });
             let reservation = scope.spend.reserve("acme", 10.0, &scope.budget).unwrap();
             let hop = Arc::new(HopState::default());

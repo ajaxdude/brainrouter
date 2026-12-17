@@ -3240,6 +3240,7 @@ fn tenant(id: &str, chain: Option<&[&str]>, keys: &[(&str, &str)]) -> Arc<brainr
         provider_keys: keys.iter().map(|(p, k)| (p.to_string(), k.to_string())).collect(),
         budget: roomy(),
         refused: Default::default(),
+        dialed: Default::default(),
         spend: Arc::new(brainrouter::tenants::TenantSpend::in_memory()),
     })
 }
@@ -3528,6 +3529,7 @@ async fn tenant_spend_is_metered_per_tenant_and_byo_spend_stays_off_the_operator
         provider_keys: [("pricedbyo".to_string(), "env:BR_TENANT_TEST_BETA_KEY".to_string())].into(),
         budget: roomy(),
         refused: Default::default(),
+        dialed: Default::default(),
         spend: Arc::clone(&acme.spend),
     });
     tenant_chat(&fleet_srv, Some(beta), "cloud", false, &[], extra(), health, budget.clone()).await.result.unwrap();
@@ -3562,6 +3564,7 @@ async fn a_refused_hop_is_not_billed_and_an_unrecordable_reservation_is_not_dial
         provider_keys: Default::default(),
         budget: roomy(),
         refused: Default::default(),
+        dialed: Default::default(),
         spend,
     });
     let (health, budget) = new();
@@ -3732,11 +3735,34 @@ async fn an_empty_finish_bills_its_reported_usage_not_the_reservation() {
 #[tokio::test]
 async fn a_tenant_error_text_never_cools_down_a_shared_provider() {
     let fleet_srv = MockFleet::start().await;
-    let scope = tenant("acme", Some(&["cloud/p403/m"]), &[]);
-    let health = Arc::new(HealthTracker::new());
-    let run = tenant_chat(&fleet_srv, Some(scope), "cloud", false, &[], vec![priced("p403", format!("{}/http403/v1", fleet_srv.url))], Arc::clone(&health), Arc::new(brainrouter::provider_budget::ProviderBudget::in_memory())).await;
+    // On the operator's key a tenant's failure stays request-scoped: its
+    // cause (its cap, its model, its content) may be its alone.
+    for path in ["http403", "http402", "http500", "mid5xx"] {
+        let health = Arc::new(HealthTracker::new());
+        for _ in 0..3 {
+            let scope = tenant("acme", Some(&["cloud/shared/m"]), &[]);
+            let _ = tenant_chat(&fleet_srv, Some(scope), "cloud", false, &[], vec![priced("shared", format!("{}/{path}/v1", fleet_srv.url))], Arc::clone(&health), Arc::new(brainrouter::provider_budget::ProviderBudget::in_memory())).await;
+        }
+        assert_eq!(health.state("shared"), "healthy", "{path}");
+    }
+}
+
+#[tokio::test]
+async fn an_unaffordable_hop_does_not_mask_a_dialed_fallback_failure() {
+    let fleet_srv = MockFleet::start().await;
+    let mut costly = priced("costly", format!("{}/deep/v1", fleet_srv.url));
+    costly.models = vec![serde_json::from_value(json!({"id": "m", "price": {"in": 1e15, "out": 1e15}})).unwrap()];
+    let scope = tenant("acme", Some(&["cloud/costly/m", "cloud/down/m"]), &[]);
+    let run = tenant_chat(&fleet_srv, Some(scope.clone()), "cloud", false, &[], vec![costly, priced("down", format!("{}/down/v1", fleet_srv.url))], Arc::new(HealthTracker::new()), Arc::new(brainrouter::provider_budget::ProviderBudget::in_memory())).await;
     assert!(run.result.is_err());
-    assert_eq!(health.state("p403"), "healthy", "only a 401/402 status cools the operator's key for a tenant");
+    assert_eq!(scope.refused.get(), Some(&brainrouter::tenants::Refusal::BudgetExhausted), "the costly hop did not fit");
+    assert_eq!(scope.refusal(), None, "the dialed fallback's failure is the answer, not 402");
+    // Nothing affordable at all: 402.
+    let scope = tenant("acme", Some(&["cloud/costly/m"]), &[]);
+    let mut costly = priced("costly", format!("{}/deep/v1", fleet_srv.url));
+    costly.models = vec![serde_json::from_value(json!({"id": "m", "price": {"in": 1e15, "out": 1e15}})).unwrap()];
+    let _ = tenant_chat(&fleet_srv, Some(scope.clone()), "cloud", false, &[], vec![costly], Arc::new(HealthTracker::new()), Arc::new(brainrouter::provider_budget::ProviderBudget::in_memory())).await;
+    assert_eq!(scope.refusal(), Some(brainrouter::tenants::Refusal::BudgetExhausted));
 }
 
 #[tokio::test]
