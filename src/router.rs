@@ -385,6 +385,8 @@ struct HopState {
     headers: std::sync::atomic::AtomicBool,
     /// A non-success status arrived (its error body may still be in flight).
     status: std::sync::atomic::AtomicU16,
+    /// The connection was never established: nothing was transmitted.
+    unsent: std::sync::atomic::AtomicBool,
 }
 
 tokio::task_local! {
@@ -398,6 +400,14 @@ fn note_hop_headers() {
 
 /// Called by the provider adapters on a non-success status, before they read
 /// its error body, so a hop cut mid-read still knows it was rate limited.
+/// Record a send failure on the current hop; a failed connect sent nothing.
+pub(crate) fn note_send_error(error: reqwest::Error) -> reqwest::Error {
+    if error.is_connect() {
+        let _ = HOP_STATE.try_with(|hop| hop.unsent.store(true, std::sync::atomic::Ordering::SeqCst));
+    }
+    error
+}
+
 pub(crate) fn note_hop_status(status: u16) {
     let _ = HOP_STATE.try_with(|hop| hop.status.store(status, std::sync::atomic::Ordering::SeqCst));
 }
@@ -2073,7 +2083,12 @@ impl Router {
             match resolved {
                 Ok(resolved) if is_triage(&resolved) => {}
                 Ok(resolved) => {
-                    let key = (resolved.provider_id.clone(), resolved.model.clone());
+                    // A tenant's alias and exact id are one hop (as dialed and priced).
+                    let key = if tenant_chain.is_some() {
+                        canonical_target(&records, &resolved)
+                    } else {
+                        (resolved.provider_id.clone(), resolved.model.clone())
+                    };
                     if !dialed.contains(&key) {
                         dialed.push(key);
                         let (provider, model) = (resolved.provider_id.clone(), resolved.model.clone());
@@ -4821,8 +4836,10 @@ impl PromptCharge {
 
 impl Drop for PromptCharge {
     fn drop(&mut self) {
-        let status = self.1.as_ref().map_or(0, |hop| hop.status.load(std::sync::atomic::Ordering::SeqCst));
-        if (400..500).contains(&status) && status != 408 {
+        let Some(hop) = self.1.as_ref() else { return };
+        let status = hop.status.load(std::sync::atomic::Ordering::SeqCst);
+        // A refusal (not 408), or a connection never made: nothing billable was sent.
+        if ((400..500).contains(&status) && status != 408) || hop.unsent.load(std::sync::atomic::Ordering::SeqCst) {
             self.refund();
         }
     }

@@ -3781,6 +3781,23 @@ async fn an_unaffordable_hop_does_not_mask_a_dialed_fallback_failure() {
 }
 
 #[tokio::test]
+async fn a_tenant_hop_named_twice_is_dialed_once_and_a_refused_connect_is_not_billed() {
+    let fleet_srv = MockFleet::start().await;
+    let mut down = record("twice", format!("{}/down/v1", fleet_srv.url));
+    down.models = vec![serde_json::from_value(json!({"id": "m", "alias": "malias", "price": {"in": 1000.0, "out": 1000.0}})).unwrap()];
+    let scope = tenant("acme", Some(&["cloud/twice/m", "cloud/twice/malias"]), &[]);
+    let run = tenant_chat(&fleet_srv, Some(scope), "cloud", false, &[], vec![down], Arc::new(HealthTracker::new()), Arc::new(brainrouter::provider_budget::ProviderBudget::in_memory())).await;
+    assert!(run.result.is_err());
+    assert_eq!(run.calls.len(), 1, "{:?}", run.calls);
+
+    // Nothing listens on port 1: the connection is refused, nothing was sent.
+    let scope = tenant("acme", Some(&["cloud/dead/m"]), &[]);
+    let run = tenant_chat(&fleet_srv, Some(scope.clone()), "cloud", false, &[], vec![priced("dead", "http://127.0.0.1:1/v1".to_string())], Arc::new(HealthTracker::new()), Arc::new(brainrouter::provider_budget::ProviderBudget::in_memory())).await;
+    assert!(run.result.is_err());
+    assert_eq!(scope.spend.spent("acme", 1), 0.0);
+}
+
+#[tokio::test]
 async fn a_tenant_never_dials_a_gateway_auto_even_priced() {
     let fleet_srv = MockFleet::start().await;
     for model in ["auto", "openrouter/auto"] {

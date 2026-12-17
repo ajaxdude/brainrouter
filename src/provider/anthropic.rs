@@ -124,7 +124,7 @@ impl AnthropicProvider {
                 status: None,
             })?
             .map_err(|e| ProviderError {
-                message: format!("Failed to connect to {}: {}", self.name, e),
+                message: format!("Failed to connect to {}: {}", self.name, crate::router::note_send_error(e)),
                 is_backend_fault: true,
                 status: None,
             })?;
