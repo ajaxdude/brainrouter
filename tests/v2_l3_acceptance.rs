@@ -432,6 +432,8 @@ struct MockCfg {
     fail_models: Vec<String>,
     /// every chat.completions answers 500 (dead cloud).
     fail_chat_all: bool,
+    /// hold every chat.completions this long before answering (a slow load).
+    chat_delay: Duration,
     /// these keys answer 200 + one SSE chunk, then the connection dies
     /// mid-stream (no [DONE], truncated chunked body).
     die_midstream_models: Vec<String>,
@@ -544,6 +546,7 @@ fn spawn_mock(cfg: MockCfg) -> MockUpstream {
                 }
                 if req_path.contains("/chat/completions") {
                     hits_record(&h, &req_path, &model);
+                    tokio::time::sleep(cfg.chat_delay).await;
                 }
                 if cfg.classifier {
                     c.lock().unwrap().push(body.clone());
@@ -3131,4 +3134,52 @@ async fn l3_auto_chain_next_candidate_and_midstream_never_retried() {
         "mid-stream failure must NEVER be retried upstream (chain is connect/headline-only)"
     );
     d.stop();
+}
+
+/// POST an inference endpoint; (the `x-brainrouter-provider` and
+/// `x-brainrouter-model` headers, the body text).
+async fn served_by(d: &Daemon, path: &str, body: Value) -> (Option<String>, Option<String>, String) {
+    let resp = d.client.post(format!("{}{path}", d.url)).json(&body).send().await.expect("reaches daemon");
+    assert_eq!(resp.status().as_u16(), 200, "{path}");
+    let header = |name: &str| resp.headers().get(name).map(|v| v.to_str().unwrap().to_string());
+    let (provider, model) = (header("x-brainrouter-provider"), header("x-brainrouter-model"));
+    (provider, model, resp.text().await.expect("stream completes"))
+}
+
+/// Both inference endpoints name the backend that served: as headers when
+/// the route is ready inside the fast-fail window, else (headers already
+/// sent) as exactly one leading SSE comment.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn l3_provenance_on_chat_and_messages_ready_and_deferred() {
+    let _gate = suite_gate().lock().await;
+    for (label, delay) in [("ready", Duration::ZERO), ("deferred", Duration::from_secs(17))] {
+        let env = TestEnv::new(&format!("provenance-{label}"));
+        let local = spawn_mock(MockCfg { chat_delay: delay, ..Default::default() });
+        let cloud = spawn_mock(MockCfg::default());
+        let cfg = l3_config_yaml(&local.url, &cloud.url, "ray-l3-fallback", &[], None, json!({"enabled": true, "kind": "heuristic"}));
+        let mut d = Daemon::start(&env, &cfg);
+        d.ready().await;
+        roles_set(&d, "main", "local", None);
+        let messages = json!([{"role": "user", "content": "r3-provenance"}]);
+        let (chat, anthropic) = tokio::join!(
+            served_by(&d, "/v1/chat/completions", json!({"model": "brainrouter/auto", "messages": messages, "stream": true, "max_tokens": 32})),
+            served_by(&d, "/v1/messages", json!({"model": "brainrouter/auto", "messages": messages, "stream": true, "max_tokens": 32})),
+        );
+        for (endpoint, (provider, model, body)) in [("chat", chat), ("messages", anthropic)] {
+            let comments = body.matches(": x-brainrouter-provider: ").count();
+            if delay.is_zero() {
+                assert!(provider.as_deref().is_some_and(|p| !p.is_empty()), "{label} {endpoint}: provider header: {body}");
+                assert_eq!(model.as_deref(), Some("ray-l3-fallback"), "{label} {endpoint}");
+                assert_eq!(comments, 0, "{label} {endpoint}: no duplicate comment: {body}");
+            } else {
+                assert_eq!((provider, model), (None, None), "{label} {endpoint}: headers were sent before the route");
+                assert_eq!(comments, 1, "{label} {endpoint}: {body}");
+                assert!(body.contains(": x-brainrouter-model: ray-l3-fallback\n"), "{label} {endpoint}: {body}");
+                let first_event = body.find("data:").or_else(|| body.find("event:")).expect("events");
+                assert!(body.find(": x-brainrouter-provider: ").unwrap() < first_event, "{label} {endpoint}: leads: {body}");
+            }
+            assert!(body.contains("ray-l3-pong"), "{label} {endpoint}: served: {body}");
+        }
+        d.stop();
+    }
 }

@@ -2549,7 +2549,7 @@ async fn handle_chat_completion(
     let provenance = Arc::new(std::sync::OnceLock::<Provenance>::new());
     let provenance_out = Arc::clone(&provenance);
     // The Pimp scope (if any) moves with the routing task and its stream.
-    let routing_task = tokio::spawn(crate::provider::fault_inject::carry(async move {
+    let routing_task = RoutingTask(Some(tokio::spawn(crate::provider::fault_inject::carry(async move {
         let cancel_row = Arc::clone(&handle);
         let result = tokio::select! {
             // v2 L4: the in-flight row travels into `ensure_with_cancel`, so
@@ -2573,7 +2573,7 @@ async fn handle_chat_completion(
             }
         });
         let _ = tx.send(stream_result);
-    }));
+    }))));
 
     // v2 L3 fast-fail window: a routing failure that lands within the first
     // few seconds (explicit selector refused, chain exhausted, reviewer strict
@@ -2651,7 +2651,7 @@ async fn handle_chat_completion(
 
     let deferred = DeferredStream::new(
         tag_deferred(rx, provenance),
-        routing_task.abort_handle(),
+        routing_task.hand_off(),
         KEEPALIVE_INTERVAL,
         DEFERRED_STREAM_TIMEOUT,
         StreamFormat::OpenAi,
@@ -2714,6 +2714,29 @@ impl Provenance {
             text.push('\n');
         }
         Bytes::from(text)
+    }
+}
+
+/// The routing task of one inference request: aborted if the handler is
+/// dropped (client gone) while headers are held, until handed to the body.
+struct RoutingTask(Option<tokio::task::JoinHandle<()>>);
+
+impl RoutingTask {
+    fn abort(&self) {
+        if let Some(task) = &self.0 {
+            task.abort();
+        }
+    }
+
+    /// For the response body, which aborts it when dropped.
+    fn hand_off(mut self) -> tokio::task::AbortHandle {
+        self.0.take().expect("handed off once").abort_handle()
+    }
+}
+
+impl Drop for RoutingTask {
+    fn drop(&mut self) {
+        self.abort();
     }
 }
 
@@ -2856,7 +2879,7 @@ pub(crate) async fn anthropic_messages_from_bytes(
     let provenance = Arc::new(std::sync::OnceLock::<Provenance>::new());
     let provenance_out = Arc::clone(&provenance);
     // The Pimp scope (if any) moves with the routing task and its stream.
-    let routing_task = tokio::spawn(crate::provider::fault_inject::carry(async move {
+    let routing_task = RoutingTask(Some(tokio::spawn(crate::provider::fault_inject::carry(async move {
         let cancel_row = Arc::clone(&handle);
         let result = tokio::select! {
             result = crate::router::with_route_signal(walk_tx, crate::router::with_request_cancel(
@@ -2878,7 +2901,7 @@ pub(crate) async fn anthropic_messages_from_bytes(
             }
         });
         let _ = tx.send(stream_result);
-    }));
+    }))));
 
     // Headers wait for the routing headline up to the fast-fail window, as on
     // chat, and for a no-local cloud walk until it ends, so an exhausted walk
@@ -2922,7 +2945,7 @@ pub(crate) async fn anthropic_messages_from_bytes(
     };
     let deferred = DeferredStream::new(
         rx,
-        routing_task.abort_handle(),
+        routing_task.hand_off(),
         KEEPALIVE_INTERVAL,
         DEFERRED_STREAM_TIMEOUT,
         StreamFormat::Anthropic,
@@ -6303,6 +6326,23 @@ mod tests {
             assert_eq!(response.status().as_u16(), status);
             assert_eq!(response.headers()["retry-after"], "30");
         }
+    }
+
+    #[tokio::test]
+    async fn a_dropped_handler_aborts_its_routing_task_until_handed_off() {
+        let (_tx, rx) = tokio::sync::oneshot::channel::<()>();
+        let task = tokio::spawn(async move { let _ = rx.await; });
+        let probe = task.abort_handle();
+        drop(RoutingTask(Some(task)));
+        tokio::task::yield_now().await;
+        assert!(probe.is_finished(), "a client gone before headers stops routing");
+
+        let (_tx, rx) = tokio::sync::oneshot::channel::<()>();
+        let task = tokio::spawn(async move { let _ = rx.await; });
+        let handed = RoutingTask(Some(task)).hand_off();
+        tokio::task::yield_now().await;
+        assert!(!handed.is_finished(), "the response body owns it now");
+        handed.abort();
     }
 
     #[tokio::test]

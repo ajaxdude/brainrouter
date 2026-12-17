@@ -165,7 +165,10 @@ impl MockFleet {
                                     let error_body = |message: &str, kind: &str| {
                                         json!({"error":{"message":message,"type":kind}}).to_string()
                                     };
-                                    let (status, text) = if path.contains("/down") {
+                                    let (status, text) = if path.contains("/void503") {
+                                        // Dispatched, then a 503 with no body at all.
+                                        (503, String::new())
+                                    } else if path.contains("/down") {
                                         (503, "{}".to_string())
                                     } else if path.contains("/http401") {
                                         (401, error_body("Invalid API key provided", "invalid_api_key"))
@@ -395,6 +398,7 @@ fn fleet_records(url: &str) -> Vec<ProviderRecord> {
         record("mid5xx", format!("{url}/mid5xx/v1")),
         record("midevent", format!("{url}/midevent/v1")),
         record("mid503", format!("{url}/mid503/v1")),
+        record("void503", format!("{url}/void503/v1")),
         record("rolequota", format!("{url}/rolequota/v1")),
         record("oom", format!("{url}/oom/v1")),
         record("loading", format!("{url}/loading/v1")),
@@ -2671,9 +2675,9 @@ async fn a_pimp_review_drill_fails_over_with_a_joinable_trail() {
 // ── B30: proxy-chat failover classes ───────────────────────────────────────
 
 /// Every failure class a cloud hop can return before any output, on the proxy
-/// chat path: (class, mock provider). A 503 with an empty body is the
+/// chat path: (class, mock provider). A 503 with a zero-byte body is the
 /// ambiguous one: the request was dispatched and nothing came back.
-const CHAT_PRE_OUTPUT_CLASSES: [(&str, &str); 13] = [
+const CHAT_PRE_OUTPUT_CLASSES: [(&str, &str); 14] = [
     ("quota: 429", "limited"),
     ("quota: 429 frame before output", "frame429"),
     ("quota: split error frame after a role opener", "rolequota"),
@@ -2682,7 +2686,8 @@ const CHAT_PRE_OUTPUT_CLASSES: [(&str, &str); 13] = [
     ("credit: 402", "http402"),
     ("5xx: 500", "http500"),
     ("5xx: 500 out of memory", "oom"),
-    ("ambiguous 503 after dispatch", "down"),
+    ("ambiguous 503 after dispatch: zero-byte body", "void503"),
+    ("503 after dispatch: `{}` body", "down"),
     ("5xx: 503 loading", "loading"),
     ("stall: headers, then silence", "stall"),
     ("reset before output", "reset"),
