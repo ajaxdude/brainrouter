@@ -484,6 +484,29 @@ fn target(record: &ProviderRecord, model: String) -> CloudTarget {
     }
 }
 
+/// Resolve a `fallback_chain` hop: as [`resolve_cloud_target`], except that a
+/// slash-form hop must name a configured provider or a registered model. It
+/// never becomes another provider's passthrough id (a removed `cpu` peer's
+/// `cpu/cpu-review` is not a Synthetic model).
+pub fn resolve_chain_hop(
+    records: &[ProviderRecord],
+    hop: Option<&str>,
+    query: &PoolQuery,
+) -> Result<CloudTarget, CloudSelectorError> {
+    let resolved = resolve_cloud_target(records, hop, query)?;
+    if let Some((first, _)) = hop.and_then(|h| h.split_once('/')) {
+        let named = resolved.provider_id == first;
+        let registered = records.iter().any(|p| p.id == resolved.provider_id && p.model_match(hop.unwrap_or_default()).is_some());
+        if !named && !registered {
+            return Err(CloudSelectorError(format!(
+                "chain hop `{}` names no configured provider or registered model",
+                hop.unwrap_or_default()
+            )));
+        }
+    }
+    Ok(resolved)
+}
+
 /// Resolve a cloud selector against the enabled registry.
 ///
 /// * `cloud_model = None` — bare `cloud`: the enabled manifest auto provider

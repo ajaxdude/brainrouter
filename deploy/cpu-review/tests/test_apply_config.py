@@ -45,6 +45,12 @@ class Apply(unittest.TestCase):
         with self.assertRaises(ValueError):
             edit(tricky, "cloud/cpu/cpu-review", "2026-12-14")
 
+    def test_refuses_duplicate_keys(self):
+        dup = SAMPLE.replace("  local_fallback: true\n", "  local_fallback: true\n  local_fallback: false\n")
+        with self.assertRaises(ValueError) as caught:
+            edit(dup, "cloud/cpu/cpu-review", "2026-12-14")
+        self.assertIn("duplicate", str(caught.exception))
+
     def test_a_rejected_second_file_leaves_the_first_unchanged(self):
         import tempfile
         from apply_brainrouter_config import main

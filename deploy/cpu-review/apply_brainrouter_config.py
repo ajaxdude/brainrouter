@@ -27,7 +27,19 @@ def check(text, member):
     """ValueError unless both chains parse as DeepInfra hop(s) then exactly
     `member`, with local fallback off (what the daemon will read)."""
     import yaml
-    doc = yaml.safe_load(text) or {}
+
+    class Strict(yaml.SafeLoader):
+        pass
+
+    def mapping(loader, node):
+        keys = [loader.construct_object(k) for k, _ in node.value]
+        dupes = sorted({k for k in keys if keys.count(k) > 1}, key=str)
+        if dupes:
+            raise ValueError(f"duplicate keys {dupes} (Brainrouter refuses to load them)")
+        return loader.construct_mapping(node)
+
+    Strict.add_constructor(yaml.resolver.BaseResolver.DEFAULT_MAPPING_TAG, mapping)
+    doc = yaml.load(text, Loader=Strict) or {}
     for name, flag in (("review", "allow_local_fallback"), ("cloud", "local_fallback")):
         section = doc.get(name) or {}
         chain = section.get("fallback_chain") or []

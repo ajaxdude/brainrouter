@@ -1966,18 +1966,8 @@ impl Router {
             }
         }
         for member in policy.fallback_chain.iter().filter_map(|sel| cloud_chain_member(sel)) {
-            match crate::providers::resolve_cloud_target(&records, member.as_deref(), &query) {
+            match crate::providers::resolve_chain_hop(&records, member.as_deref(), &query) {
                 Ok(resolved) if is_triage(&resolved) => {}
-                // `p/m` naming no configured provider became a passthrough
-                // model id on a provider this walk already dials: that is the
-                // same upstream again, not the next hop (e.g. a removed CPU peer).
-                Ok(resolved)
-                    if member.as_deref().is_some_and(|m| {
-                        m.contains('/') && m == resolved.model && dialed.iter().any(|(p, _)| *p == resolved.provider_id)
-                    }) =>
-                {
-                    warn!(member = ?member, provider = %resolved.provider_id, "cloud.fallback_chain member names no configured provider; skipped");
-                }
                 Ok(resolved) => {
                     let key = (resolved.provider_id.clone(), resolved.model.clone());
                     if !dialed.contains(&key) {
@@ -2859,7 +2849,7 @@ impl Router {
             let query = self.pool_query(request, None);
             let records = self.providers.snapshot();
             for member in self.cloud_chat.fallback_chain.iter().filter_map(|sel| cloud_chain_member(sel)) {
-                if let Ok(resolved) = crate::providers::resolve_cloud_target(&records, member.as_deref(), &query) {
+                if let Ok(resolved) = crate::providers::resolve_chain_hop(&records, member.as_deref(), &query) {
                     self.push_cloud_candidate(&mut out, &resolved);
                 }
             }
@@ -2878,15 +2868,14 @@ impl Router {
                 let query = self.pool_query(request, None);
                 let records = self.providers.snapshot();
                 let policy = &self.cloud_chat;
-                let mut targets = vec![cloud_model];
-                if policy.is_active() {
-                    targets.extend(policy.fallback_chain.iter().filter_map(|sel| cloud_chain_member(sel)));
+                if let Ok(resolved) = crate::providers::resolve_cloud_target(&records, cloud_model.as_deref(), &query) {
+                    self.push_cloud_candidate(&mut out, &resolved);
                 }
-                for target in targets {
-                    if let Ok(resolved) =
-                        crate::providers::resolve_cloud_target(&records, target.as_deref(), &query)
-                    {
-                        self.push_cloud_candidate(&mut out, &resolved);
+                if policy.is_active() {
+                    for member in policy.fallback_chain.iter().filter_map(|sel| cloud_chain_member(sel)) {
+                        if let Ok(resolved) = crate::providers::resolve_chain_hop(&records, member.as_deref(), &query) {
+                            self.push_cloud_candidate(&mut out, &resolved);
+                        }
                     }
                 }
                 if !review_strict && (!policy.is_active() || policy.local_fallback) {
@@ -3110,7 +3099,7 @@ impl Router {
             .iter()
             .filter_map(|sel| cloud_chain_member(sel))
             .find(|member| {
-                crate::providers::resolve_cloud_target(&records, member.as_deref(), &query).is_ok_and(|target| {
+                crate::providers::resolve_chain_hop(&records, member.as_deref(), &query).is_ok_and(|target| {
                     exclude.as_ref() != Some(&(target.provider_id.clone(), target.model.clone()))
                 })
             });

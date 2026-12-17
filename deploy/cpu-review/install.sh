@@ -89,9 +89,12 @@ echo "quiet at $(date +%r)"
 # New gateway code takes effect now, with nothing in flight.
 systemctl --user restart cpu-review-gateway.service
 wait_gateway 127.0.0.1:8740/v1/models >/dev/null || { echo "gateway not answering after restart"; exit 1; }
-# 4. Provider record (via the running daemon) and the chains.
-"$LIVE_BIN" cli provider add cpu --base-url http://127.0.0.1:8740/v1 --lan-peer --model cpu-review
+# 4. The chains (validated in full before either file is written; the daemon
+# reads them at the restart below), then the provider record via the running
+# daemon. A failure in either leaves nothing half-applied.
 python3 "$HERE/apply_brainrouter_config.py" cpu-review "$CFG/brainrouter.yaml" "$CFG/brainrouter-headless.yaml"
+"$LIVE_BIN" cli provider add cpu --base-url http://127.0.0.1:8740/v1 --lan-peer --model cpu-review \
+  || { echo "PROVIDER ADD FAILED - restoring configs"; cp -p "$BAK/brainrouter.yaml" "$BAK/brainrouter-headless.yaml" "$CFG/"; exit 1; }
 
 # 5. Binary + restart, with automatic rollback.
 cp "$NEW_BIN" "$LIVE_BIN.new" && mv -f "$LIVE_BIN.new" "$LIVE_BIN"
