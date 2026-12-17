@@ -2741,7 +2741,8 @@ impl Drop for RoutingTask {
 }
 
 /// A deferred response has committed its headers before the route is known:
-/// the routed stream then opens with the provenance as one SSE comment.
+/// the routed stream then opens with the provenance as one SSE comment, ahead
+/// of every upstream event (heartbeats sent while routing may precede it).
 fn tag_deferred<F>(
     rx: F,
     provenance: Arc<std::sync::OnceLock<Provenance>>,

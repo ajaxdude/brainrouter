@@ -395,6 +395,12 @@ class Server(socketserver.ThreadingMixIn, http.server.HTTPServer):
 
 
 if __name__ == "__main__":
+    # An engine left from an older gateway was launched by older code (perhaps
+    # with GPU offload): stop it, so every engine served is launched as above.
+    if unit_active():
+        systemctl("stop", UNIT, timeout=30)
+        if unit_active():
+            raise SystemExit(f"engine unit {UNIT} still active after stop; not serving")
     threading.Thread(target=idle_reaper, daemon=True).start()
     log(f"gateway :{LISTEN} -> :{UPSTREAM}; models: " + ", ".join(m["alias"] for m in MODELS))
     Server(("127.0.0.1", LISTEN), Handler).serve_forever()

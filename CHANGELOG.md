@@ -11,7 +11,7 @@ rollback").
 before headers were sent. A deferred response (a slow CPU hop, a model load) and every
 `/v1/messages` response now carry the same pairs: as headers when the route is known in
 time, otherwise as one SSE comment (`: x-brainrouter-provider: cpu`, one line per pair)
-ahead of the first event. Failover classes on the proxy chat path are pinned by tests:
+ahead of the first upstream event (brainrouter's own heartbeats may precede it). Failover classes on the proxy chat path are pinned by tests:
 quota, auth, credit, 5xx, an ambiguous 503, stall, reset and timeout fail over before
 output; none is replayed after output (a stall ends with the stall error at its deadline).
 `/v1/messages` now waits for the routing headline within the same 15 s fast-fail window as
@@ -19,7 +19,8 @@ chat before committing headers.
 
 The CPU review gateway always launches its engine with `-ngl 0` and refuses GPU placement
 flags in a model's `args`, so the last hop of Synthetic -> DeepInfra -> CPU stays CPU-only
-even on a GPU build. The router test runs on the exact policy `apply_brainrouter_config.py`
+even on a GPU build; a gateway that starts while an engine from older code is running
+stops it first. The router test runs on the exact policy `apply_brainrouter_config.py`
 writes (`deploy/cpu-review/tests/applied_policy.yaml`, pinned by its Python test).
 
 ## P5 Part B: strixite native engine operations (design `docs/design/p5-ops-redesign.md`)

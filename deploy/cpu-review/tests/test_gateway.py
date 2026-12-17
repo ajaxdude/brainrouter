@@ -121,6 +121,23 @@ class Gateway(unittest.TestCase):
             time.sleep(0.2)
         self.assertTrue(any(c.split()[0:1] == ["stop"] or "stop" in c.split() for c in self.calls()), self.calls())
 
+    def test_a_restarted_gateway_stops_an_engine_launched_by_older_code(self):
+        self.proc.kill(); self.proc.wait()
+        legacy = [os.path.join(HERE, "fake_engine.py"), "--alias", "big-model", "--port", str(self.llm), "-ngl", "99"]
+        subprocess.run(FAKE + ["run", "--", sys.executable] + legacy, env=self.env, check=True)
+        pid = int(open(os.path.join(self.tmp, "engine.pid")).read())
+        self.proc = subprocess.Popen([sys.executable, os.path.join(HERE, "..", "cpu-review-gateway.py")], env=self.env,
+                                     stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        for _ in range(100):
+            try:
+                socket.create_connection(("127.0.0.1", self.gw), 0.1).close(); break
+            except OSError:
+                time.sleep(0.05)
+        with self.assertRaises(OSError):
+            os.kill(pid, 0)
+        self.assertEqual(self.chat()[0], 200)
+        self.assertIn(" -ngl 0 ", self.starts()[-1])
+
     def test_concurrent_cold_requests_start_one_engine(self):
         import concurrent.futures
         with concurrent.futures.ThreadPoolExecutor(4) as pool:

@@ -3148,11 +3148,11 @@ async fn served_by(d: &Daemon, path: &str, body: Value) -> (Option<String>, Opti
 
 /// Both inference endpoints name the backend that served: as headers when
 /// the route is ready inside the fast-fail window, else (headers already
-/// sent) as exactly one leading SSE comment.
+/// sent) as exactly one SSE comment ahead of the first upstream event.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn l3_provenance_on_chat_and_messages_ready_and_deferred() {
     let _gate = suite_gate().lock().await;
-    for (label, delay) in [("ready", Duration::ZERO), ("deferred", Duration::from_secs(17))] {
+    for (label, delay) in [("ready", Duration::ZERO), ("deferred", Duration::from_secs(22))] {
         let env = TestEnv::new(&format!("provenance-{label}"));
         let local = spawn_mock(MockCfg { chat_delay: delay, ..Default::default() });
         let cloud = spawn_mock(MockCfg::default());
@@ -3175,8 +3175,14 @@ async fn l3_provenance_on_chat_and_messages_ready_and_deferred() {
                 assert_eq!((provider, model), (None, None), "{label} {endpoint}: headers were sent before the route");
                 assert_eq!(comments, 1, "{label} {endpoint}: {body}");
                 assert!(body.contains(": x-brainrouter-model: ray-l3-fallback\n"), "{label} {endpoint}: {body}");
-                let first_event = body.find("data:").or_else(|| body.find("event:")).expect("events");
-                assert!(body.find(": x-brainrouter-provider: ").unwrap() < first_event, "{label} {endpoint}: leads: {body}");
+                // Headers at 15 s, a heartbeat at 20 s, the route at 22 s: the
+                // comment follows brainrouter's own heartbeats and leads every
+                // upstream event.
+                let comment = body.find(": x-brainrouter-provider: ").unwrap();
+                let (heartbeat, upstream) =
+                    if endpoint == "chat" { ("\"model\":\"\"", "chatcmpl-ray-l3") } else { (": ping", "message_start") };
+                assert!(body.find(heartbeat).expect("a heartbeat") < comment, "{label} {endpoint}: a heartbeat came first: {body}");
+                assert!(comment < body.find(upstream).expect("upstream event"), "{label} {endpoint}: leads: {body}");
             }
             assert!(body.contains("ray-l3-pong"), "{label} {endpoint}: served: {body}");
         }
