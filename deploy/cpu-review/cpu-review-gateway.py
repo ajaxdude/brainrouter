@@ -37,11 +37,14 @@ REAP_SECS = float(CFG.get("reap_secs", 15))
 MODELS = CFG["models"]  # ordered by preference: [{alias, path, kv_gib, args}]
 # Flags the gateway owns: overriding them would load something the memory
 # check did not admit, pin the weights, or break the served-model record.
-# GPU placement flags are reserved too: this engine is the CPU-only last hop.
+# GPU placement (main or draft model, tensor overrides, RPC offload) is reserved
+# too: this engine is the CPU-only last hop.
 RESERVED_FLAGS = {"-m", "--model", "-c", "--ctx-size", "--mlock", "--no-mmap", "-nmm", "-rtr", "--run-time-repack",
                   "-np", "--parallel", "--alias", "-a", "--port", "--host", "-t", "--threads",
                   "-ngl", "--gpu-layers", "--n-gpu-layers", "-dev", "--device", "-ts", "--tensor-split",
-                  "-mg", "--main-gpu", "-sm", "--split-mode"}
+                  "-mg", "--main-gpu", "-sm", "--split-mode", "-ot", "--override-tensor", "--rpc",
+                  "-md", "--model-draft", "-ngld", "--gpu-layers-draft", "--n-gpu-layers-draft",
+                  "-devd", "--device-draft"}
 for _model in MODELS:
     _bad = [a for a in _model.get("args", []) if a.split("=")[0] in RESERVED_FLAGS]
     if _bad:

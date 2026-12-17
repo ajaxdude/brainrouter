@@ -249,7 +249,8 @@ class Install(unittest.TestCase):
 
 class Config(unittest.TestCase):
     def test_reserved_engine_flags_are_rejected(self):
-        for flag in ["--mlock", "-ngl", "--n-gpu-layers=99", "--device", "--split-mode"]:
+        for flag in ["--mlock", "-ngl", "--n-gpu-layers=99", "--device", "--split-mode", "-ot",
+                     "--rpc", "--model-draft", "-ngld", "--gpu-layers-draft=99", "--device-draft"]:
             tmp = tempfile.mkdtemp(); cfg = os.path.join(tmp, "c.json")
             json.dump({"server_bin": "x", "models": [{"alias": "m", "path": "p", "args": [flag]}]}, open(cfg, "w"))
             run = subprocess.run([sys.executable, os.path.join(HERE, "..", "cpu-review-gateway.py")],
