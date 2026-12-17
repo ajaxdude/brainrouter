@@ -248,6 +248,15 @@ def ensure_engine():
         return None, f"CPU review engine not ready within {READY_SECS:.0f} s; stopped it"
 
 
+def client_gone(client):
+    """The caller already closed (e.g. gave up during a cold load)."""
+    try:
+        readable, _, _ = select.select([client], [], [], 0)
+        return bool(readable) and not client.recv(1, socket.MSG_PEEK)
+    except (OSError, ValueError):
+        return True
+
+
 def watch_client(client, upstream, done):
     """Cancel the upstream when the caller goes away (Brainrouter cancels a
     stalled hop by closing): llama-server then stops generating, and the
@@ -336,6 +345,10 @@ class Handler(http.server.BaseHTTPRequestHandler):
             if error:
                 log(error)
                 self.send_json(503, {"error": {"message": error, "type": "cpu_engine_unavailable"}})
+                return
+            if client_gone(self.connection):
+                log("caller left before dispatch; not sending stale work to the engine")
+                self.close_connection = True
                 return
             payload["model"] = alias
             body = json.dumps(payload).encode()

@@ -2899,3 +2899,26 @@ async fn a_disabled_chain_member_is_skipped_not_passed_through_to_synthetic() {
         ],
     );
 }
+
+/// A CPU peer removed from the registry: its selector becomes a passthrough
+/// model id on Synthetic, which already failed this walk; it is skipped.
+#[tokio::test]
+async fn a_removed_chain_provider_does_not_send_the_walk_back_to_synthetic() {
+    isolate_user_state();
+    let fleet = MockFleet::start().await;
+    let mut synthetic = record("synthetic", format!("{}/http500/v1", fleet.url));
+    synthetic.kind = ProviderKind::Manifest;
+    synthetic.auto = true;
+    let providers = Arc::new(ProviderStore::in_memory_with(vec![
+        synthetic,
+        record("deepinfra", format!("{}/http402/v1", fleet.url)),
+    ]));
+    set_local_base(Some(format!("{}/local/v1", fleet.url)));
+    let mut router = build_router(&fleet.url, Arc::new(RoleCardStore::memory(Default::default())), Arc::new(HealthTracker::new()), providers);
+    set_local_base(None);
+    router.install_cloud_chat(deployed_cloud_policy());
+    let error = proxy_chat(&router, "cloud").await.err().expect("no hop is left");
+    assert!(error.downcast_ref::<brainrouter::router::CloudChatExhausted>().is_some(), "{error:#}");
+    let paths: Vec<String> = fleet.calls().into_iter().map(|(path, _)| path).collect();
+    assert_eq!(paths, vec!["/http500/v1/chat/completions".to_string(), "/http402/v1/chat/completions".to_string()]);
+}

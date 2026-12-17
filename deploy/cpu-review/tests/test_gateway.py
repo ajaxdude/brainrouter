@@ -209,6 +209,20 @@ class Gateway(unittest.TestCase):
         status, _, _ = self.request("POST", "/v1/chat/completions", [1, 2])
         self.assertEqual(status, 400); self.assertEqual(self.starts(), [])
 
+    def test_a_caller_gone_during_a_cold_load_is_never_dispatched(self):
+        c = http.client.HTTPConnection("127.0.0.1", self.gw, timeout=30)
+        c.request("POST", "/v1/chat/completions", json.dumps({"model": "x", "messages": [{"role": "user", "content": "stale"}]}),
+                  {"content-type": "application/json"})
+        time.sleep(0.3)
+        c.sock.shutdown(socket.SHUT_RDWR); c.sock.close()
+        deadline = time.time() + 10
+        while time.time() < deadline and not self.starts():
+            time.sleep(0.1)
+        time.sleep(2.5)  # the fake engine loads for 1 s
+        self.assertEqual(self.chat()[0], 200, "the engine still serves the next caller")
+        posts = open(os.path.join(self.tmp, "posts.log")).read()
+        self.assertNotIn("stale", posts)
+
     def test_a_cancelled_caller_releases_the_engine_for_idle_stop(self):
         self.cancel_and_expect_idle_stop("hang")
 

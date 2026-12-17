@@ -15,6 +15,8 @@ class H(http.server.BaseHTTPRequestHandler):
         self.reply(200, {"status": "ok"})
     def do_POST(self):
         req = json.loads(self.rfile.read(int(self.headers["content-length"])))
+        with open(os.path.join(os.environ.get("FAKE_STATE", "/tmp"), "posts.log"), "a") as f:
+            f.write(json.dumps(req["messages"]) + "\n")
         if req["messages"] and req["messages"][0].get("content") == "hang":
             time.sleep(60)  # a long silent prefill
         if req["messages"] and req["messages"][0].get("content") == "midhang":

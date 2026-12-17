@@ -41,6 +41,8 @@ CFG=~/.config/brainrouter
 STATE=~/.local/state/brainrouter
 STAMP=$(date +%Y%m%d-%H%M%S)
 BAK=~/.local/share/brdeploy/cpu-review-$STAMP
+# Refuse before touching anything if either config cannot become the approved chain.
+python3 "$HERE/apply_brainrouter_config.py" --check cpu-review "$CFG/brainrouter.yaml" "$CFG/brainrouter-headless.yaml"
 mkdir -p "$BAK" ~/.config/cpu-review ~/.config/systemd/user ~/.local/bin
 
 # 1. Backups and one-command rollbacks.

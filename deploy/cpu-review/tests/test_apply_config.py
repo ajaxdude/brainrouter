@@ -32,11 +32,30 @@ class Apply(unittest.TestCase):
         self.assertEqual(edit(SAMPLE, "cloud/cpu/cpu-review", "2026-12-14"), open(fixture).read())
 
     def test_refuses_a_chain_with_another_member(self):
-        crucible = SAMPLE.replace("    - cloud/deepinfra/deepseek\n  local_fallback", "    - cloud/deepinfra/deepseek\n    - cloud/crucible/glm\n  local_fallback")
-        self.assertIn("cloud/crucible/glm", crucible)
-        with self.assertRaises(ValueError) as caught:
-            edit(crucible, "cloud/cpu/cpu-review", "2026-12-14")
-        self.assertIn("cloud/crucible/glm", str(caught.exception))
+        for between in ("", "  # a comment inside the list\n", "\n"):
+            crucible = SAMPLE.replace("    - cloud/deepinfra/deepseek\n  local_fallback",
+                                      f"    - cloud/deepinfra/deepseek\n{between}    - cloud/crucible/glm\n  local_fallback")
+            self.assertIn("cloud/crucible/glm", crucible)
+            with self.assertRaises(ValueError) as caught:
+                edit(crucible, "cloud/cpu/cpu-review", "2026-12-14")
+            self.assertIn("cloud/crucible/glm", str(caught.exception), repr(between))
+
+    def test_refuses_a_flag_that_only_looks_false(self):
+        tricky = SAMPLE.replace("  local_fallback: true", "  local_fallback: true # set to false")
+        with self.assertRaises(ValueError):
+            edit(tricky, "cloud/cpu/cpu-review", "2026-12-14")
+
+    def test_a_rejected_second_file_leaves_the_first_unchanged(self):
+        import tempfile
+        from apply_brainrouter_config import main
+        tmp = tempfile.mkdtemp()
+        good, bad = os.path.join(tmp, "a.yaml"), os.path.join(tmp, "b.yaml")
+        open(good, "w").write(SAMPLE)
+        open(bad, "w").write(SAMPLE.replace("    - cloud/deepinfra/deepseek\n  local_fallback", "    - cloud/crucible/glm\n  local_fallback"))
+        for argv in (["--check", "cpu-review", good, bad], ["cpu-review", good, bad]):
+            with self.assertRaises(SystemExit):
+                main(argv)
+            self.assertEqual(open(good).read(), SAMPLE)
 
     def test_idempotent(self):
         once = edit(SAMPLE, "cloud/cpu/cpu-review", "2026-12-14")

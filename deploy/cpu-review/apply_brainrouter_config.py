@@ -7,7 +7,8 @@ Edits brainrouter YAML files in place (comments kept; idempotent):
 - sets `review.allow_local_fallback` and `cloud.local_fallback` to false, so
   neither chain falls through to the resident (Crucible) engine any more.
   Seat traffic on the `local` model still fails over to the cloud chain.
-Usage: apply_brainrouter_config.py <cpu-model-id> <yaml>...
+Usage: apply_brainrouter_config.py [--check] <cpu-model-id> <yaml>...
+Refuses (changing nothing) unless every file ends up as exactly that chain.
 """
 import re, sys
 
@@ -22,11 +23,23 @@ def section(lines, name):
     return start, end
 
 
-APPROVED = re.compile(r"^cloud/(deepinfra|cpu)/")
+def check(text, member):
+    """ValueError unless both chains parse as DeepInfra hop(s) then exactly
+    `member`, with local fallback off (what the daemon will read)."""
+    import yaml
+    doc = yaml.safe_load(text) or {}
+    for name, flag in (("review", "allow_local_fallback"), ("cloud", "local_fallback")):
+        section = doc.get(name) or {}
+        chain = section.get("fallback_chain") or []
+        if not (len(chain) >= 2 and chain[-1] == member
+                and all(isinstance(m, str) and m.startswith("cloud/deepinfra/") for m in chain[:-1])):
+            raise ValueError(f"{name}.fallback_chain is not Synthetic -> DeepInfra -> {member}: {chain}")
+        if section.get(flag) is not False:
+            raise ValueError(f"{name}.{flag} is {section.get(flag)!r}, not false")
 
 
 def edit(text, member, date):
-    """Raises ValueError if a chain holds anything but DeepInfra and the CPU peer."""
+    """The edited text; ValueError (see `check`) if the result is not the approved chain."""
     lines = text.split("\n")
     for name, flag in (("review", "allow_local_fallback"), ("cloud", "local_fallback")):
         start, end = section(lines, name)
@@ -34,9 +47,6 @@ def edit(text, member, date):
         last = chain
         while last + 1 < end and re.match(r"^\s+- ", lines[last + 1]):
             last += 1
-        stray = [lines[i].strip()[2:] for i in range(chain + 1, last + 1) if not APPROVED.match(lines[i].strip()[2:])]
-        if stray:
-            raise ValueError(f"{name}.fallback_chain has members outside Synthetic -> DeepInfra -> CPU: {stray}")
         if not any(lines[i].strip() == f"- {member}" for i in range(chain + 1, last + 1)):
             if not any(re.match(r"^\s+- cloud/cpu/", lines[i]) for i in range(chain + 1, last + 1)):
                 indent = re.match(r"^(\s+)- ", lines[last]).group(1) if last > chain else "    "
@@ -51,20 +61,33 @@ def edit(text, member, date):
         if not lines[idx].strip().endswith("false"):
             lines[idx] = re.sub(r":\s*\S+", ": false", lines[idx], count=1)
             lines.insert(idx, NOTE.format(date=date).rstrip("\n"))
-    return "\n".join(lines)
+    out = "\n".join(lines)
+    check(out, member)
+    return out
 
 
-if __name__ == "__main__":
+def main(argv):
+    """[--check] <cpu-model-id> <yaml>...: every file is validated before any is written."""
     import datetime
-    member = f"cloud/cpu/{sys.argv[1]}"
-    for path in sys.argv[2:]:
+    dry = argv[:1] == ["--check"]
+    argv = argv[1:] if dry else argv
+    member = f"cloud/cpu/{argv[0]}"
+    edits = []
+    for path in argv[1:]:
         text = open(path).read()
         try:
-            new = edit(text, member, datetime.date.today().isoformat())
-        except ValueError as error:
-            sys.exit(f"{path}: {error}; nothing changed")
-        if new != text:
+            edits.append((path, text, edit(text, member, datetime.date.today().isoformat())))
+        except (ValueError, StopIteration) as error:
+            sys.exit(f"{path}: {error or 'missing review/cloud fallback_chain or flag'}; nothing changed")
+    for path, text, new in edits:
+        if dry:
+            print(f"ok {path}")
+        elif new != text:
             open(path, "w").write(new)
             print(f"updated {path}")
         else:
             print(f"unchanged {path}")
+
+
+if __name__ == "__main__":
+    main(sys.argv[1:])

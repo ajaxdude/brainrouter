@@ -2819,7 +2819,15 @@ async fn await_cloud_walk<T>(
                     return Some(Ok((&mut *rx).await));
                 }
             }
-            _ = &mut window => return None,
+            _ = &mut window => {
+                // A walk that began as the window closed still holds headers.
+                let current = *signal.borrow();
+                if let crate::router::RouteSignal::CloudWalk(deadline) = current {
+                    let until = (deadline + CLOUD_WALK_GRACE).max(window_end);
+                    return Some(tokio::time::timeout_at(until, &mut *rx).await);
+                }
+                return None;
+            }
         }
     }
 }
@@ -6450,6 +6458,26 @@ mod tests {
         });
         let outcome = await_cloud_walk(&mut rx, &mut walk_rx).await.expect("waited");
         assert_eq!(outcome.unwrap().unwrap(), 3);
+
+        // The window closing and a walk starting are ready together: whichever
+        // branch select! picks, the walk is waited out (16 tries cover both).
+        for _ in 0..16 {
+            let (tx, mut rx) = tokio::sync::oneshot::channel::<u8>();
+            let (walk_tx, mut walk_rx) = tokio::sync::watch::channel(RouteSignal::Pending);
+            let wait = await_cloud_walk(&mut rx, &mut walk_rx);
+            tokio::pin!(wait);
+            assert!(futures_util::poll!(&mut wait).is_pending());
+            tokio::time::advance(L3_FAST_FAIL_WINDOW).await;
+            walk_tx.send_replace(RouteSignal::CloudWalk(tokio::time::Instant::now() + crate::router::CLOUD_CHAT_NO_LOCAL_BUDGET));
+            tokio::spawn(async move {
+                tokio::time::sleep(std::time::Duration::from_secs(5)).await;
+                let _ = tx.send(5);
+                std::future::pending::<()>().await;
+            });
+            let outcome = wait.await.expect("the walk holds headers");
+            assert_eq!(outcome.unwrap().unwrap(), 5);
+            drop(walk_tx);
+        }
     }
 
     #[tokio::test]

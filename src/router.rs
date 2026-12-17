@@ -1968,6 +1968,16 @@ impl Router {
         for member in policy.fallback_chain.iter().filter_map(|sel| cloud_chain_member(sel)) {
             match crate::providers::resolve_cloud_target(&records, member.as_deref(), &query) {
                 Ok(resolved) if is_triage(&resolved) => {}
+                // `p/m` naming no configured provider became a passthrough
+                // model id on a provider this walk already dials: that is the
+                // same upstream again, not the next hop (e.g. a removed CPU peer).
+                Ok(resolved)
+                    if member.as_deref().is_some_and(|m| {
+                        m.contains('/') && m == resolved.model && dialed.iter().any(|(p, _)| *p == resolved.provider_id)
+                    }) =>
+                {
+                    warn!(member = ?member, provider = %resolved.provider_id, "cloud.fallback_chain member names no configured provider; skipped");
+                }
                 Ok(resolved) => {
                     let key = (resolved.provider_id.clone(), resolved.model.clone());
                     if !dialed.contains(&key) {
