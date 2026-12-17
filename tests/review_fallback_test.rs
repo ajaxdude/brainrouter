@@ -3636,13 +3636,20 @@ async fn a_tenant_hop_with_a_missing_key_is_neither_dialed_nor_billed() {
     assert!(run.calls.is_empty(), "{:?}", run.calls);
     assert_eq!(scope.spend.spent("acme", 1), 0.0, "never reserved");
 
-    // Neither a LAN peer (it re-routes untenanted) nor an endpoint no request can reach.
+    // An operator-listed LAN peer (the on-demand CPU gateway) serves a tenant.
     let mut peer = priced("peer", format!("{}/deep/v1", fleet_srv.url));
     peer.lan_peer = true;
+    let scope = tenant("acme", Some(&["cloud/peer/m"]), &[]);
+    let run = tenant_chat(&fleet_srv, Some(scope.clone()), "cloud", false, &[], vec![peer], Arc::new(HealthTracker::new()), Arc::new(brainrouter::provider_budget::ProviderBudget::in_memory())).await;
+    assert!(run.result.is_ok(), "{:?}", run.result.err());
+    assert_eq!(run.calls.len(), 1, "{:?}", run.calls);
+    assert!(scope.spend.spent("acme", 1) > 0.0, "billed");
+
+    // Not an endpoint no request can reach.
     let malformed = priced("malformed", "http://bad host/v1".to_string());
     // A hostless base the endpoint path would complete (`http:/chat/...`).
     let hostless = priced("hostless", "http:".to_string());
-    for (id, record) in [("peer", peer), ("malformed", malformed), ("hostless", hostless)] {
+    for (id, record) in [("malformed", malformed), ("hostless", hostless)] {
         let selector = format!("cloud/{id}/m");
         let scope = tenant("acme", Some(&[selector.as_str()]), &[]);
         let run = tenant_chat(&fleet_srv, Some(scope.clone()), "cloud", false, &[], vec![record], Arc::new(HealthTracker::new()), Arc::new(brainrouter::provider_budget::ProviderBudget::in_memory())).await;

@@ -520,7 +520,7 @@ and with neither it is refused: it never inherits the operator's chain or the ba
 primary. `tenancy.required` without `tenancy.default_chain` is a config error at boot. Anthropic-format providers report usage on tenant requests, so their spend is metered too. The service keeps per-tenant UTC-day spend in
 `tenant_spend.json`. Spend is the provider model's `price` x tokens, and a tenant hop whose
 model has no `price` (a gateway `auto`, an unpriced model) is never dialed for a tenant: price
-every model in tenant chains (`0` is allowed for flat-rate). A gateway `auto` is never dialed for a tenant even if priced (the gateway picks the billed model), and a tenant request that offers or uses tools skips Anthropic-format hops. A `lan_peer` provider (a peer brainrouter, which routes what it receives as untenanted) is never a tenant hop: point the CPU hop at its llama-server directly. A hop that answers and dies before
+every model in tenant chains (`0` is allowed for flat-rate). A gateway `auto` is never dialed for a tenant even if priced (the gateway picks the billed model), and a tenant request that offers or uses tools skips Anthropic-format hops. A `lan_peer` provider (e.g. the on-demand CPU gateway, with its cold-start budget) may be a tenant hop: it is operator-listed, billed at its catalog price, and must not itself route onward on other keys. A hop that answers and dies before
 output keeps its reservation. Before every dial the hard stop is checked and a reservation of
 the prompt at one token per request byte (an upper bound) plus the request's maximum output (`max_tokens` /
 `max_completion_tokens`; a tenant request naming neither gets `max_tokens: 16384`) is synced to

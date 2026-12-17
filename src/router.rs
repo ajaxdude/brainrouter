@@ -2899,11 +2899,6 @@ impl Router {
         // provider ids never contain `/`, so the keys cannot collide.
         let tenant = crate::tenants::current().is_some();
         if tenant {
-            // A peer brainrouter routes what it receives as untenanted (its
-            // own stand-ins, its own keys): never a tenant hop.
-            if record.lan_peer {
-                anyhow::bail!("a LAN peer never serves a tenant");
-            }
             // A key no request can carry, or an endpoint no request can
             // reach, fails here, before a tenant reserves.
             if let Some(secret) = secret.as_deref() {
