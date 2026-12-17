@@ -64,13 +64,18 @@ pub struct BrainrouterConfig {
 pub struct TenancyConfig {
     pub required: bool,
     /// The chain of a tenant registered without `--chain`, as qualified
-    /// `cloud/<provider>/<model>` selectors. Empty = the members of
-    /// `cloud.fallback_chain` (a tenant never takes the bare `auto` primary).
+    /// `cloud/<provider>/<model>` selectors (today's Synthetic → DeepInfra →
+    /// CPU chain). Required with `required`; otherwise empty refuses such a
+    /// tenant (503) rather than borrow the server's chain, whose `auto`
+    /// primary is pool-chosen per request.
     pub default_chain: Vec<String>,
 }
 
 impl TenancyConfig {
     pub fn validate(&self) -> Result<()> {
+        if self.required && self.default_chain.is_empty() {
+            bail!("tenancy.required needs tenancy.default_chain (the chain a tenant added without --chain walks, e.g. cloud/synthetic/<m>, cloud/deepinfra/<m>, cloud/<cpu>/<m>)");
+        }
         for sel in &self.default_chain {
             let qualified = matches!(
                 crate::roles::parse_selector(sel),

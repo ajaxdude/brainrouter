@@ -517,7 +517,7 @@ changes apply on the next request. Chain hops must be exact `cloud/<provider>/<m
 enabled provider. A tenant added without `--chain` walks `tenancy.default_chain` (e.g.
 `tenancy: {default_chain: [cloud/synthetic/<model>, cloud/deepinfra/<model>, cloud/<cpu>/<model>]}`),
 and with neither it is refused: it never inherits the operator's chain or the bare auto
-primary. Anthropic-format providers report usage on tenant requests, so their spend is metered too. The service keeps per-tenant UTC-day spend in
+primary. `tenancy.required` without `tenancy.default_chain` is a config error at boot. Anthropic-format providers report usage on tenant requests, so their spend is metered too. The service keeps per-tenant UTC-day spend in
 `tenant_spend.json`. Spend is the provider model's `price` x tokens, and a tenant hop whose
 model has no `price` (a gateway `auto`, an unpriced model) is never dialed for a tenant: price
 every model in tenant chains (`0` is allowed for flat-rate). A hop that answers and dies before

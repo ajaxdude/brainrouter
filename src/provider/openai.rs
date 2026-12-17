@@ -282,8 +282,12 @@ impl Provider for OpenAiProvider {
 }
 
 /// Ask the upstream for its token usage (`stream_options.include_usage`), so
-/// a tenant is billed for tokens the stream itself does not show.
+/// a tenant is billed for tokens the stream itself does not show. Also sends
+/// one output cap, in the spelling the tenant used (`tenant_request`).
 fn request_usage(request: &mut ChatCompletionRequest) {
+    if request.extra.get("max_completion_tokens").is_some() {
+        request.max_tokens = None;
+    }
     if !request.extra.is_object() {
         request.extra = serde_json::json!({});
     }
@@ -320,5 +324,15 @@ mod usage_tests {
         super::request_usage(&mut request);
         let body = serde_json::to_value(&request).unwrap();
         assert_eq!(body["stream_options"], serde_json::json!({"continuous_usage_stats": true, "include_usage": true}));
+        assert_eq!(body.get("max_tokens"), None);
+        // A reasoning-model caller's cap goes out as `max_completion_tokens` only.
+        let normalized = crate::tenants::tenant_request(serde_json::from_value(serde_json::json!({
+            "model": "m", "messages": [], "max_completion_tokens": 50
+        })).unwrap()).unwrap();
+        let mut request = normalized.clone();
+        super::request_usage(&mut request);
+        let body = serde_json::to_value(&request).unwrap();
+        assert_eq!((body.get("max_tokens"), &body["max_completion_tokens"]), (None, &serde_json::json!(50)));
+        assert_eq!(normalized.max_tokens, Some(50), "the reservation still sees the cap");
     }
 }

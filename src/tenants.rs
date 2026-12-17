@@ -528,10 +528,39 @@ pub fn tenant_request(mut request: crate::types::ChatCompletionRequest) -> Resul
     let completion = extra.get("max_completion_tokens").and_then(|v| v.as_u64()).and_then(|v| u32::try_from(v).ok());
     let cap = request.max_tokens.max(completion).filter(|cap| *cap > 0).unwrap_or(DEFAULT_MAX_OUTPUT_TOKENS);
     request.max_tokens = Some(cap);
-    request.extra = serde_json::Value::Object(
-        extra.into_iter().filter(|(key, _)| TENANT_FIELDS.contains(&key.as_str())).collect(),
-    );
+    let mut kept: serde_json::Map<String, serde_json::Value> =
+        extra.iter().filter(|(key, _)| TENANT_FIELDS.contains(&key.as_str())).map(|(k, v)| (k.clone(), v.clone())).collect();
+    // The caller's spelling goes on the wire (reasoning models refuse
+    // `max_tokens`); the OpenAI adapter then sends only this one.
+    if extra.contains_key("max_completion_tokens") {
+        kept.insert("max_completion_tokens".into(), cap.into());
+    }
+    request.extra = serde_json::Value::Object(kept);
     Ok(request)
+}
+
+/// A tenant's `/v1/messages` body converts without dropping anything:
+/// text, assistant `tool_use` and user `tool_result` (text) blocks only.
+pub fn anthropic_text_only(request: &crate::anthropic::AnthropicMessagesRequest) -> bool {
+    use serde_json::Value;
+    let kind = |block: &Value| block.get("type").and_then(Value::as_str).map(str::to_owned);
+    let has = |block: &Value, key: &str| block.get(key).is_some_and(Value::is_string);
+    let text_blocks = |value: Option<&Value>| match value {
+        None | Some(Value::Null) | Some(Value::String(_)) => true,
+        Some(Value::Array(blocks)) => blocks.iter().all(|b| kind(b).as_deref() == Some("text") && has(b, "text")),
+        Some(_) => false,
+    };
+    text_blocks(request.system.as_ref())
+        && request.messages.iter().all(|message| match (&message.content, message.role.as_str()) {
+            (Value::String(_), "user" | "assistant") => true,
+            (Value::Array(blocks), role @ ("user" | "assistant")) => blocks.iter().all(|b| match (kind(b).as_deref(), role) {
+                (Some("text"), _) => has(b, "text"),
+                (Some("tool_use"), "assistant") => has(b, "id") && has(b, "name"),
+                (Some("tool_result"), "user") => has(b, "tool_use_id") && text_blocks(b.get("content")),
+                _ => false,
+            }),
+            _ => false,
+        })
 }
 
 /// `ok` / `warn` / `stopped` for a tenant at `spent`.
@@ -699,7 +728,9 @@ mod tests {
            "stream_options": {"continuous_usage_stats": true}, "max_completion_tokens": 99, "max_tokens": 10})))
         .unwrap();
         assert_eq!(ok.max_tokens, Some(99));
-        assert_eq!(ok.extra, serde_json::json!({"tools": []}), "routing overrides and unknown options are dropped");
+        assert_eq!(ok.extra, serde_json::json!({"tools": [], "max_completion_tokens": 99}), "routing overrides and unknown options are dropped");
+        let legacy = tenant_request(request(serde_json::json!({"model": "m", "messages": [], "max_tokens": 10}))).unwrap();
+        assert_eq!((legacy.max_tokens, legacy.extra), (Some(10), serde_json::json!({})));
         assert_eq!(tenant_request(request(serde_json::json!({"model": "m", "messages": []}))).unwrap().max_tokens, Some(DEFAULT_MAX_OUTPUT_TOKENS));
         for refused in [
             serde_json::json!({"model": "m", "messages": [{"role": "user", "content": [{"type": "image_url", "image_url": {"url": "x"}}]}]}),
@@ -708,6 +739,37 @@ mod tests {
         ] {
             assert_eq!(tenant_request(request(refused.clone())).err(), Some(Refusal::UnsupportedContent), "{refused}");
         }
+    }
+
+    #[test]
+    fn hosted_mode_needs_a_default_chain() {
+        let config = |required, chain: &[&str]| crate::config::TenancyConfig {
+            required,
+            default_chain: chain.iter().map(|s| s.to_string()).collect(),
+        };
+        assert!(config(true, &[]).validate().is_err());
+        assert!(config(true, &["cloud/synthetic/m"]).validate().is_ok());
+        assert!(config(false, &[]).validate().is_ok());
+    }
+
+    #[test]
+    fn a_tenant_anthropic_body_must_convert_losslessly() {
+        let body = |value: serde_json::Value| -> crate::anthropic::AnthropicMessagesRequest { serde_json::from_value(value).unwrap() };
+        assert!(anthropic_text_only(&body(serde_json::json!({"model": "m", "max_tokens": 9, "system": [{"type": "text", "text": "s"}], "messages": [
+            {"role": "user", "content": "hi"},
+            {"role": "assistant", "content": [{"type": "text", "text": "t"}, {"type": "tool_use", "id": "i", "name": "n", "input": {}}]},
+            {"role": "user", "content": [{"type": "tool_result", "tool_use_id": "i", "content": [{"type": "text", "text": "r"}]}]}
+        ]}))));
+        let image = serde_json::json!({"type": "image", "source": {"type": "base64", "media_type": "image/png", "data": "x"}});
+        for messages in [
+            serde_json::json!([{"role": "user", "content": [{"type": "text", "text": "hi"}, image]}]),
+            serde_json::json!([{"role": "user", "content": [{"type": "tool_result", "tool_use_id": "i", "content": [image]}]}]),
+            serde_json::json!([{"role": "assistant", "content": [{"type": "thinking", "thinking": "x"}]}]),
+            serde_json::json!([{"role": "user", "content": [{"type": "tool_use", "id": "i", "name": "n"}]}]),
+        ] {
+            assert!(!anthropic_text_only(&body(serde_json::json!({"model": "m", "max_tokens": 9, "messages": messages}))), "{messages}");
+        }
+        assert!(!anthropic_text_only(&body(serde_json::json!({"model": "m", "max_tokens": 9, "messages": [], "system": [image]}))));
     }
 
     #[test]

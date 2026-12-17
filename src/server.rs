@@ -2988,6 +2988,9 @@ pub(crate) async fn anthropic_messages_from_bytes(
     role: String,
 ) -> Result<Response<UnsyncBoxBody<Bytes, anyhow::Error>>, anyhow::Error> {
     let anthropic_req: AnthropicMessagesRequest = serde_json::from_slice(&body_bytes)?;
+    if crate::tenants::current().is_some() && !crate::tenants::anthropic_text_only(&anthropic_req) {
+        return Ok(tenant_refusal(crate::tenants::Refusal::UnsupportedContent));
+    }
     let mut oai_request = anthropic_to_openai(anthropic_req);
     // FR-D: inject before the in-flight fingerprint (same rationale as OpenAI).
     maybe_inject_pr_guidelines(

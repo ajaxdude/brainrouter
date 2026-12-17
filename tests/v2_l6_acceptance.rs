@@ -4763,6 +4763,19 @@ async fn tenants_are_authenticated_and_budgeted_before_any_upstream_dial() {
     assert_eq!(badge.as_deref(), Some("ok"));
     assert_eq!((mock.count(), fx.manifest.count(), fx.local.count()), (1, 0, 0), "served on the tenant chain, never locally");
 
+    // A Messages block the conversion would drop is refused, not silently billed.
+    let resp = fx.d.client.post(format!("{}/v1/messages", fx.d.url))
+        .header("X-Brainrouter-Tenant", "rich").header("Authorization", format!("Bearer {rich}"))
+        .json(&json!({"model": "cloud", "max_tokens": 16, "stream": true, "messages": [{"role": "user", "content": [
+            {"type": "text", "text": "what is this?"},
+            {"type": "image", "source": {"type": "base64", "media_type": "image/png", "data": "iVBORw0KGgo="}}
+        ]}]}))
+        .send().await.unwrap();
+    let status = resp.status().as_u16();
+    let body = resp.text().await.unwrap();
+    assert_eq!((status, refusal_type(&body).as_str()), (400, "tenant_unsupported_content"), "{body}");
+    assert_eq!(mock.count(), 1, "never dialed");
+
     // No tenant header: today's single-tenant behavior, no badge.
     let (status, badge, body) = tenant_post(&fx.d, "/v1/chat/completions", None).await;
     assert_eq!(status, 200, "{body}");
@@ -4874,7 +4887,7 @@ async fn tenant_inference_is_never_served_on_the_lan_listener() {
         let lan_addr = reserved_addr();
         let mut cfg = lan_config(&local.url, &manifest.url, true, &lan_addr, "lan-token", vec!["ray-l6-local"], 20, 4);
         if required {
-            cfg.push_str("tenancy:\n  required: true\n");
+            cfg.push_str("tenancy:\n  required: true\n  default_chain: [cloud/priced/priced-model]\n");
         }
         let mut d = Daemon::start(&env, &cfg);
         d.ready_cited("tenant LAN fixture").await;
