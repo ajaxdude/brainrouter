@@ -2395,9 +2395,12 @@ impl Router {
         // Decided before any dial: the primary was skipped because its breaker
         // was already open, not because this request failed and opened it.
         let mut skipped_open_breaker = false;
-        if tenant.is_some() && price.is_none() {
-            // Tenant spend must be metered: a hop with no price for this
-            // model (a gateway `auto`, an unpriced model) is never dialed.
+        if tenant.is_some()
+            && !price.is_some_and(|p| p.input.is_finite() && p.output.is_finite() && p.input >= 0.0 && p.output >= 0.0)
+        {
+            // Tenant spend must be metered: a hop with no valid price for
+            // this model (a gateway `auto`, an unpriced model, a legacy
+            // negative rate loaded from disk) is never dialed.
             warn!(provider = %record.id, model = %resolved.model, "no price for this model; not dialed for a tenant");
             primary_error = Some(format!(
                 "provider `{}` has no price for `{}`; refused before dispatch for a metered tenant",
@@ -2811,9 +2814,13 @@ impl Router {
             None => None,
         };
         let fingerprint = fingerprint_of(record, secret.as_deref());
+        // Tenant traffic gets its own adapter (same-origin redirects only);
+        // provider ids never contain `/`, so the keys cannot collide.
+        let tenant = crate::tenants::current().is_some();
+        let key = if tenant { format!("{}/tenant", record.id) } else { record.id.clone() };
         {
             let cache = self.provider_adapters.lock().await;
-            if let Some(cached) = cache.get(&record.id) {
+            if let Some(cached) = cache.get(&key) {
                 if cached.fingerprint == fingerprint {
                     return Ok(cached.adapter.clone());
                 }
@@ -2822,20 +2829,21 @@ impl Router {
         let adapter = match record.kind {
             crate::providers::ProviderKind::Anthropic => {
                 ProviderAdapter::Anthropic(Arc::new(
-                    crate::provider::anthropic::AnthropicProvider::new(
+                    crate::provider::anthropic::AnthropicProvider::new_for(
                         record.id.clone(),
                         record.base_url.clone(),
                         secret,
+                        tenant,
                     ),
                 ))
             }
             _ => ProviderAdapter::OpenAi(Arc::new(
-                OpenAiProvider::new(record.id.clone(), record.base_url.clone(), secret).with_drills(),
+                OpenAiProvider::new_for(record.id.clone(), record.base_url.clone(), secret, tenant).with_drills(),
             )),
         };
         let mut cache = self.provider_adapters.lock().await;
         cache.insert(
-            record.id.clone(),
+            key,
             CachedAdapter {
                 fingerprint,
                 adapter: adapter.clone(),

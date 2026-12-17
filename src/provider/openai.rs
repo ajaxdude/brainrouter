@@ -51,10 +51,20 @@ impl OpenAiProvider {
     /// * `base_url` - Base URL (e.g. "https://api.openai.com/v1" or "http://localhost:8080")
     /// * `api_key` - Optional API key for authentication
     pub fn new(name: String, base_url: String, api_key: Option<String>) -> Self {
-        let client = reqwest::Client::builder()
+        Self::new_for(name, base_url, api_key, false)
+    }
+
+    /// `tenant`: the adapter dials tenant traffic and follows same-origin
+    /// redirects only, so a prompt never leaves the tenant's chain.
+    pub fn new_for(name: String, base_url: String, api_key: Option<String>, tenant: bool) -> Self {
+        let mut builder = reqwest::Client::builder()
             .pool_max_idle_per_host(10)
             .pool_idle_timeout(Duration::from_secs(90))
-            .connect_timeout(Duration::from_secs(30))
+            .connect_timeout(Duration::from_secs(30));
+        if tenant {
+            builder = builder.redirect(super::same_origin_redirects());
+        }
+        let client = builder
             .build()
             .expect("Failed to build reqwest client");
 
@@ -286,6 +296,21 @@ fn request_usage(request: &mut ChatCompletionRequest) {
 
 #[cfg(test)]
 mod usage_tests {
+    #[tokio::test]
+    async fn a_tenant_prompt_never_follows_a_cross_origin_redirect() {
+        use super::Provider;
+        use std::sync::atomic::Ordering::SeqCst;
+        let request = || -> crate::types::ChatCompletionRequest {
+            serde_json::from_value(serde_json::json!({"model": "m", "messages": [{"role": "user", "content": "hi"}]})).unwrap()
+        };
+        let (url, reached) = crate::provider::redirect_fixture::cross_origin_redirect().await;
+        let _ = super::OpenAiProvider::new_for("p".into(), url, None, true).chat_completion(request()).await;
+        assert!(!reached.load(SeqCst), "a tenant adapter stays on its origin");
+        let (url, reached) = crate::provider::redirect_fixture::cross_origin_redirect().await;
+        let _ = super::OpenAiProvider::new("p".into(), url, None).chat_completion(request()).await;
+        assert!(reached.load(SeqCst), "operator traffic keeps reqwest's default");
+    }
+
     #[test]
     fn tenant_requests_ask_for_usage_and_keep_other_stream_options() {
         let mut request: crate::types::ChatCompletionRequest = serde_json::from_value(serde_json::json!({

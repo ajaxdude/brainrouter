@@ -32,11 +32,20 @@ pub struct AnthropicProvider {
 
 impl AnthropicProvider {
     pub fn new(name: String, base_url: String, api_key: Option<String>) -> Self {
-        let client = reqwest::Client::builder()
+        Self::new_for(name, base_url, api_key, false)
+    }
+
+    /// `tenant`: the adapter dials tenant traffic. Keyed or tenant adapters
+    /// follow same-origin redirects only; a keyless operator one keeps reqwest's default.
+    pub fn new_for(name: String, base_url: String, api_key: Option<String>, tenant: bool) -> Self {
+        let mut builder = reqwest::Client::builder()
             .pool_max_idle_per_host(10)
             .pool_idle_timeout(Duration::from_secs(90))
-            .connect_timeout(Duration::from_secs(30))
-            .redirect(same_origin_redirects())
+            .connect_timeout(Duration::from_secs(30));
+        if api_key.is_some() || tenant {
+            builder = builder.redirect(super::same_origin_redirects());
+        }
+        let client = builder
             .build()
             .expect("Failed to build reqwest client");
         Self {
@@ -148,19 +157,6 @@ impl AnthropicProvider {
         let translated: SseStream = Box::pin(translated);
         Ok(ProviderResponse::Stream(translated))
     }
-}
-
-/// reqwest strips `Authorization` on a cross-origin redirect but not
-/// `x-api-key`: never follow one off the configured origin.
-fn same_origin_redirects() -> reqwest::redirect::Policy {
-    reqwest::redirect::Policy::custom(|attempt| {
-        let same = attempt.previous().first().is_some_and(|first| first.origin() == attempt.url().origin());
-        if same && attempt.previous().len() < 10 {
-            attempt.follow()
-        } else {
-            attempt.stop()
-        }
-    })
 }
 
 /// Translate the canonical OpenAI request to the Anthropic Messages body.
@@ -515,31 +511,17 @@ mod tests {
 
     #[tokio::test]
     async fn the_api_key_never_follows_a_cross_origin_redirect() {
-        use tokio::io::{AsyncReadExt, AsyncWriteExt};
-        let elsewhere = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let elsewhere_url = format!("http://{}", elsewhere.local_addr().unwrap());
-        let reached = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
-        let flag = reached.clone();
-        tokio::spawn(async move {
-            while let Ok((mut socket, _)) = elsewhere.accept().await {
-                flag.store(true, std::sync::atomic::Ordering::SeqCst);
-                let _ = socket.write_all(b"HTTP/1.1 500 Internal Server Error\r\ncontent-length: 0\r\n\r\n").await;
-            }
-        });
-        let origin = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let origin_url = format!("http://{}", origin.local_addr().unwrap());
-        tokio::spawn(async move {
-            while let Ok((mut socket, _)) = origin.accept().await {
-                let mut buf = [0u8; 4096];
-                let _ = socket.read(&mut buf).await;
-                let reply = format!("HTTP/1.1 307 Temporary Redirect\r\nlocation: {elsewhere_url}/v1/messages\r\ncontent-length: 0\r\n\r\n");
-                let _ = socket.write_all(reply.as_bytes()).await;
-            }
-        });
-        let provider = AnthropicProvider::new("p".into(), format!("{origin_url}/v1"), Some("sk-tenant".into()));
-        let request: ChatCompletionRequest = serde_json::from_value(json!({"model": "m", "messages": [{"role": "user", "content": "hi"}]})).unwrap();
-        assert!(provider.chat_completion(request).await.is_err());
-        assert!(!reached.load(std::sync::atomic::Ordering::SeqCst), "the redirect off-origin is not followed");
+        use std::sync::atomic::Ordering::SeqCst;
+        let request = || -> ChatCompletionRequest { serde_json::from_value(json!({"model": "m", "messages": [{"role": "user", "content": "hi"}]})).unwrap() };
+        let (url, reached) = crate::provider::redirect_fixture::cross_origin_redirect().await;
+        assert!(AnthropicProvider::new("p".into(), url, Some("sk-key".into())).chat_completion(request()).await.is_err());
+        assert!(!reached.load(SeqCst), "a keyed adapter never follows it");
+        let (url, reached) = crate::provider::redirect_fixture::cross_origin_redirect().await;
+        let _ = AnthropicProvider::new_for("p".into(), url, None, true).chat_completion(request()).await;
+        assert!(!reached.load(SeqCst), "nor a tenant one");
+        let (url, reached) = crate::provider::redirect_fixture::cross_origin_redirect().await;
+        let _ = AnthropicProvider::new("p".into(), url, None).chat_completion(request()).await;
+        assert!(reached.load(SeqCst), "a keyless operator adapter keeps reqwest's default");
     }
 
     #[tokio::test]

@@ -3655,3 +3655,14 @@ async fn usage_releases_the_reservation_only_with_the_terminal_frame() {
         }
     }
 }
+
+#[tokio::test]
+async fn a_tenant_never_dials_a_negative_price_loaded_from_disk() {
+    let fleet_srv = MockFleet::start().await;
+    let mut legacy = record("legacy", format!("{}/deep/v1", fleet_srv.url));
+    legacy.models = vec![serde_json::from_value(json!({"id": "m", "price": {"in": -1000.0, "out": -1000.0}})).unwrap()];
+    let scope = tenant("acme", Some(&["cloud/legacy/m"]), &[]);
+    let run = tenant_chat(&fleet_srv, Some(scope), "cloud", false, &[], vec![legacy], Arc::new(HealthTracker::new()), Arc::new(brainrouter::provider_budget::ProviderBudget::in_memory())).await;
+    assert!(run.result.is_err());
+    assert!(run.calls.is_empty(), "{:?}", run.calls);
+}
