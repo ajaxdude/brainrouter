@@ -2413,6 +2413,24 @@ impl Router {
                 "provider `{}` has no price for `{}`; refused before dispatch for a metered tenant",
                 record.id, resolved.model
             ));
+        } else if tenant.is_some() && dial_model.eq_ignore_ascii_case("auto") {
+            // A gateway `auto` picks the model upstream: its price is not the bill.
+            warn!(provider = %record.id, "gateway auto model; not dialed for a tenant");
+            primary_error = Some(format!(
+                "provider `{}` would pick the model itself (`auto`); refused before dispatch for a metered tenant",
+                record.id
+            ));
+        } else if tenant.is_some()
+            && record.kind == crate::providers::ProviderKind::Anthropic
+            && request.messages.iter().any(|m| m.role == "tool" || m.tool_calls.as_ref().is_some_and(|c| !c.is_empty()))
+        {
+            // shortcut: the Anthropic adapter drops tool calls from mixed turns and
+            // unlinks tool results; tenant tool exchanges skip such hops until it maps them.
+            warn!(provider = %record.id, "tool exchange on an Anthropic hop; not dialed for a tenant");
+            primary_error = Some(format!(
+                "provider `{}` cannot carry this tool exchange; refused before dispatch for a tenant",
+                record.id
+            ));
         } else if !byo
             && self
                 .budget
