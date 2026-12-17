@@ -2621,8 +2621,11 @@ async fn handle_chat_completion(
     );
     // v2 L4 additive: stamp the swap-catalog id at route time so the LRU
     // never evicts a model with an active (or loading) stream.
-    if let Some(catalog_id) = state.swap.catalog().resolve_alias(&request.model) {
-        handle.set_catalog_id(catalog_id);
+    // A tenant is never served locally: it holds no local model resident.
+    if crate::tenants::current().is_none() {
+        if let Some(catalog_id) = state.swap.catalog().resolve_alias(&request.model) {
+            handle.set_catalog_id(catalog_id);
+        }
     }
     let (tx, rx) = tokio::sync::oneshot::channel();
     let (walk_tx, walk_rx) = tokio::sync::watch::channel(crate::router::RouteSignal::Pending);
@@ -2984,8 +2987,10 @@ pub(crate) async fn anthropic_messages_from_bytes(
         0,
         oai_request.max_tokens,
     );
-    if let Some(catalog_id) = state.swap.catalog().resolve_alias(&oai_request.model) {
-        handle.set_catalog_id(catalog_id);
+    if crate::tenants::current().is_none() {
+        if let Some(catalog_id) = state.swap.catalog().resolve_alias(&oai_request.model) {
+            handle.set_catalog_id(catalog_id);
+        }
     }
     let (tx, rx) = tokio::sync::oneshot::channel();
     let (walk_tx, mut walk_rx) = tokio::sync::watch::channel(crate::router::RouteSignal::Pending);

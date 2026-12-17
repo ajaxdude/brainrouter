@@ -2378,13 +2378,20 @@ impl Router {
         let requested_cloud_model = resolved.model.clone();
         let hop = hop_of(&record.base_url, record.kind);
         let tenant = crate::tenants::current();
-        // Tenant hops also price a model named by its alias (untenanted
-        // accounting is unchanged).
-        let price = record
-            .models
-            .iter()
-            .find(|m| m.id == resolved.model || (tenant.is_some() && m.alias.as_deref() == Some(resolved.model.as_str())))
-            .and_then(|m| m.price);
+        // An exact model id prices (and dials) first. A tenant hop named by
+        // an unambiguous alias dials that model's id at its price; untenanted
+        // accounting is unchanged.
+        let (price, dial_model) = match record.models.iter().find(|m| m.id == resolved.model) {
+            Some(model) => (model.price, resolved.model.clone()),
+            None if tenant.is_some() => {
+                let mut aliased = record.models.iter().filter(|m| m.alias.as_deref() == Some(resolved.model.as_str()));
+                match (aliased.next(), aliased.next()) {
+                    (Some(model), None) => (model.price, model.id.clone()),
+                    _ => (None, resolved.model.clone()),
+                }
+            }
+            None => (None, resolved.model.clone()),
+        };
         // A tenant dialing on its own key pays the provider itself.
         let byo = tenant.as_ref().is_some_and(|t| t.provider_keys.contains_key(&record.id));
         let budget_event = self.budget_event(&record);
@@ -2476,7 +2483,7 @@ impl Router {
                 first_output,
                 ACCOUNT_SCOPE.scope(
                     (Arc::clone(&self.health), record.id.clone()),
-                    self.dispatch_provider(&record, &request, role, &resolved.model),
+                    self.dispatch_provider(&record, &request, role, &dial_model),
                 ),
             )
             .await

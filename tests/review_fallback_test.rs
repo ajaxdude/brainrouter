@@ -3327,8 +3327,20 @@ async fn alias_pricing_is_tenant_only() {
     tenant_chat(&fleet_srv, None, "cloud/aliased/al", false, &[], vec![aliased.clone()], Arc::new(HealthTracker::new()), budget.clone()).await.result.unwrap();
     assert_eq!(budget.spent("aliased"), 0.0, "untenanted accounting is unchanged");
     let scope = tenant("acme", Some(&["cloud/aliased/al"]), &[]);
-    tenant_chat(&fleet_srv, Some(scope.clone()), "cloud", false, &[], vec![aliased], Arc::new(HealthTracker::new()), budget).await.result.unwrap();
+    let run = tenant_chat(&fleet_srv, Some(scope.clone()), "cloud", false, &[], vec![aliased.clone()], Arc::new(HealthTracker::new()), budget).await;
+    run.result.unwrap();
     assert!(scope.spend.spent("acme", 1) > 0.0, "a tenant hop named by alias is priced");
+    assert_eq!(run.calls.last().map(|(_, model)| model.as_str()), Some("canon"), "and dials the model it priced");
+
+    // An exact id beats another model's alias, for price and wire alike.
+    let mut both = aliased;
+    both.models.push(serde_json::from_value(json!({"id": "al", "price": {"in": 1000.0, "out": 1000.0}})).unwrap());
+    let cheap = scope.spend.spent("acme", 1);
+    let exact = tenant("acme", Some(&["cloud/aliased/al"]), &[]);
+    let run = tenant_chat(&fleet_srv, Some(exact.clone()), "cloud", false, &[], vec![both], Arc::new(HealthTracker::new()), Arc::new(brainrouter::provider_budget::ProviderBudget::in_memory())).await;
+    run.result.unwrap();
+    assert_eq!(run.calls.last().map(|(_, model)| model.as_str()), Some("al"));
+    assert!(exact.spend.spent("acme", 1) > cheap * 100.0, "billed at the exact model's price");
 }
 
 fn priced(id: &str, url: String) -> ProviderRecord {
