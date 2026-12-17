@@ -65,18 +65,10 @@ pub struct TenancyConfig {
     pub required: bool,
     /// The chain of a tenant registered without `--chain`, as qualified
     /// `cloud/<provider>/<model>` selectors (today's Synthetic → DeepInfra →
-    /// CPU chain). Unset, `cloud.fallback_chain` when all of it is pinned;
-    /// required with `required`; otherwise empty refuses such a tenant (503)
-    /// rather than borrow a pool-chosen `auto` member.
+    /// CPU chain). Required with `required`; otherwise empty refuses such a
+    /// tenant (503) rather than borrow the server's chain, whose `auto`
+    /// primary is pool-chosen per request.
     pub default_chain: Vec<String>,
-}
-
-/// `cloud/<provider>/<model>` (a pinned model, not a pool or alias).
-fn qualified_cloud(sel: &str) -> bool {
-    matches!(
-        crate::roles::parse_selector(sel),
-        crate::roles::Selector::CloudId(id) if id.split_once('/').is_some_and(|(p, m)| !p.is_empty() && !m.is_empty())
-    )
 }
 
 impl TenancyConfig {
@@ -85,7 +77,11 @@ impl TenancyConfig {
             bail!("tenancy.required needs tenancy.default_chain (the chain a tenant added without --chain walks, e.g. cloud/synthetic/<m>, cloud/deepinfra/<m>, cloud/<cpu>/<m>)");
         }
         for sel in &self.default_chain {
-            if !qualified_cloud(sel) {
+            let qualified = matches!(
+                crate::roles::parse_selector(sel),
+                crate::roles::Selector::CloudId(id) if id.split_once('/').is_some_and(|(p, m)| !p.is_empty() && !m.is_empty())
+            );
+            if !qualified {
                 bail!("tenancy.default_chain members must be cloud/<provider>/<model> selectors, got {sel:?}");
             }
         }
@@ -1033,12 +1029,6 @@ pub fn validate(config: &mut BrainrouterConfig, path: &Path) -> Result<()> {
     }
 
     config.cloud.validate()?;
-    // Unset: tenants walk today's cloud chain when it is all pinned models.
-    if config.tenancy.default_chain.is_empty() && !config.cloud.fallback_chain.is_empty()
-        && config.cloud.fallback_chain.iter().all(|sel| qualified_cloud(sel))
-    {
-        config.tenancy.default_chain = config.cloud.fallback_chain.clone();
-    }
     config.tenancy.validate()?;
     for sel in &config.review.fallback_chain {
         if config.cloud.is_triage(sel) {
@@ -1258,24 +1248,6 @@ mod tests {
     }
 
     use super::*;
-
-    #[test]
-    fn tenants_default_to_a_pinned_cloud_chain() {
-        let dir = std::env::temp_dir().join(format!("br-tenancy-{}", std::process::id()));
-        std::fs::create_dir_all(&dir).unwrap();
-        let load = |yaml: &str| {
-            let path = dir.join("c.yaml");
-            std::fs::write(&path, yaml).unwrap();
-            super::load(&path)
-        };
-        let chain = "swap:\n  fallback_model: m\ncloud:\n  fallback_chain: [cloud/synthetic/a, cloud/deepinfra/b, cloud/cpu/c]\n";
-        let config = load(&format!("{chain}tenancy:\n  required: true\n")).unwrap();
-        assert_eq!(config.tenancy.default_chain, ["cloud/synthetic/a", "cloud/deepinfra/b", "cloud/cpu/c"]);
-        let own = load(&format!("{chain}tenancy:\n  required: true\n  default_chain: [cloud/x/y]\n")).unwrap();
-        assert_eq!(own.tenancy.default_chain, ["cloud/x/y"], "an operator chain wins");
-        assert!(load("swap:\n  fallback_model: m\ncloud:\n  fallback_chain: [cloud, cloud/cpu/c]\ntenancy:\n  required: true\n").is_err(), "a pool member is never borrowed");
-        std::fs::remove_dir_all(&dir).ok();
-    }
 
     fn parse_swap(yaml: &str) -> SwapConfig {
         serde_yaml::from_str(yaml).expect("parse failed")
