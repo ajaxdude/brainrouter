@@ -957,11 +957,17 @@ impl Router {
         user_agent: String,
         role_header: &str,
     ) -> Result<(ProviderResponse, RouteInfo)> {
-        let result = self.route_tagged_role_inner(request, session_id, cwd, user_agent, role_header).await;
-        if let Some(trace) = crate::provider::fault_inject::current_pimp_trace() {
-            log_pimp_route(&trace, &result);
-        }
-        result
+        // Logged inside the request's scope, where the walk stashed its hops.
+        crate::provider::fault_inject::with_request_scope(async {
+            // Boxed: the routing future is too large for a test thread stack.
+            let result = Box::pin(self.route_tagged_role_inner(request, session_id, cwd, user_agent, role_header)).await;
+            match crate::provider::fault_inject::current_pimp_trace() {
+                Some(trace) => log_pimp_route(&trace, &result),
+                None => log_failover(&result),
+            }
+            result
+        })
+        .await
     }
 
     async fn route_tagged_role_inner(
@@ -1217,6 +1223,7 @@ impl Router {
                         resolution.cloud_chat_chain,
                         None,
                         None,
+                        None,
                     )
                     .await,
                 )
@@ -1249,6 +1256,7 @@ impl Router {
                         role_str,
                         Some(model),
                         resolution.cloud_chat_chain,
+                        None,
                         None,
                         None,
                     )
@@ -1537,7 +1545,7 @@ impl Router {
                 // A proxied review walks the cloud chat chain like a `cloud`
                 // card, never the local engine.
                 let result = if resolution.proxy_review_strict {
-                    self.route_cloud_chat(request, false, resolution.role.as_str(), None, resolution.cloud_chat_chain, None, None)
+                    self.route_cloud_chat(request, false, resolution.role.as_str(), None, resolution.cloud_chat_chain, None, None, None)
                         .await
                 } else {
                     self.slot_cloud(started, request, resolution.role, tier.as_str(), allow_local_fallback).await
@@ -2003,6 +2011,9 @@ impl Router {
         // A target that already failed this request (provider, model): never
         // redialed by the walk.
         exclude: Option<(String, String)>,
+        // Whether a primary tried before this walk refused the request
+        // itself (`None`: no primary was tried).
+        primary_refused: Option<bool>,
     ) -> Result<(ProviderResponse, RouteInfo)> {
         let policy = &self.cloud_chat;
         // The v1 shortcut (single hop, then local) only when a local hop is
@@ -2132,6 +2143,22 @@ impl Router {
         let mut overran = false;
         for (index, (target, pinned, provider, model)) in plan.into_iter().enumerate() {
             last_label = model.clone();
+            // Kept as the walk goes, so a caller's deadline dropping it
+            // mid-hop still leaves the hops that already failed.
+            crate::provider::fault_inject::stash_failed_hops(failed.iter().map(trace_hop).collect());
+            if slow[index]
+                && primary_refused != Some(false)
+                && (primary_refused.is_some() || !hops.is_empty())
+                && hops.iter().all(|(_, reason)| request_fault(reason))
+            {
+                // Every target so far refused the request itself: the same
+                // request would fail there too, after minutes of loading.
+                let reason = "not dialed: every earlier target refused the request itself".to_string();
+                warn!(provider = %provider, "skipping the on-demand CPU member: {reason}");
+                failed.push(FailedAttempt { stage: Stage::CloudPrimary, provider: provider.clone(), model_key: model, error: reason.clone(), hop: None });
+                hops.push((provider, reason));
+                continue;
+            }
             let now = tokio::time::Instant::now();
             // The final LAN member waits out its slow start. Without a caller
             // deadline it takes no share of the header budget; under one,
@@ -3508,7 +3535,8 @@ impl Router {
         let requested = failed_model;
         let primary_hop = || (failed_provider.to_string(), Some(requested.clone()), format!("{primary_error:#}"));
         warn!(error = %primary_error, "primary failed before output; walking the cloud chat chain");
-        let walk = self.route_cloud_chat(request, allow_local, role, first, true, Some(until), exclude);
+        let primary_refused = Some(primary_request_fault(&primary_error));
+        let walk = self.route_cloud_chat(request, allow_local, role, first, true, Some(until), exclude, primary_refused);
         match tokio::time::timeout_at(until, walk).await {
             Ok(Ok((response, mut info))) => {
                 info.failed_attempts.insert(
@@ -3980,6 +4008,80 @@ fn log_pimp_route(trace: &crate::provider::fault_inject::PimpTrace, result: &Res
             crate::provider::fault_inject::record("error", Some(trace), serde_json::json!({"reason": reason, "rate_limited": rate_limited}));
         }
     }
+}
+
+/// A request without a Pimp identity: when it failed over or exhausted its
+/// cloud walk, each failed hop and the outcome go to the failover trace,
+/// joined by a fresh id. A request served by its first target records nothing.
+fn log_failover(result: &Result<(ProviderResponse, RouteInfo)>) {
+    use crate::provider::fault_inject::{record_failover, take_failed_hops, trace_id};
+    // Taken on every outcome, so no stash outlives its request.
+    let stashed = take_failed_hops();
+    let (hops, outcome): (Vec<crate::provider::fault_inject::FailedHop>, serde_json::Value) = match result {
+        Ok((_, info)) if !info.failed_attempts.is_empty() => (
+            info.failed_attempts.iter().map(trace_hop).collect(),
+            serde_json::json!({
+                "event": "served",
+                "hop": info.failed_attempts.len(),
+                "provider": trace_id(info.provider.as_deref().unwrap_or("local")),
+                "model": trace_id(&info.model_key),
+            }),
+        ),
+        Ok(_) => return,
+        Err(error) => match (error.downcast_ref::<CloudChatExhausted>(), stashed) {
+            (_, Some(hops)) if !hops.is_empty() => (hops, failover_error(error)),
+            (Some(exhausted), _) => (
+                exhausted.hops.iter().map(|(provider, reason)| (provider.clone(), None, reason.clone())).collect(),
+                failover_error(error),
+            ),
+            _ => return,
+        },
+    };
+    let id = uuid::Uuid::new_v4().to_string();
+    let mut events = Vec::new();
+    for (hop, (provider, model, text)) in hops.into_iter().enumerate() {
+        let (status, reason) = if provider == "local" { (None, "local_failed") } else { hop_failure(&text) };
+        let (provider, model) = (trace_id(&provider), model.as_deref().map(trace_id));
+        warn!(failover = %id, hop, provider = ?provider, model = ?model, status, reason, "failed hop");
+        events.push(("failed", serde_json::json!({"failover": id, "hop": hop, "provider": provider, "model": model, "status": status, "reason": reason})));
+    }
+    if let serde_json::Value::Object(mut outcome) = outcome {
+        let event = match outcome.remove("event").as_ref().and_then(|e| e.as_str()) {
+            Some("served") => "served",
+            _ => "error",
+        };
+        outcome.insert("failover".to_string(), serde_json::Value::String(id));
+        events.push((event, serde_json::Value::Object(outcome)));
+    }
+    record_failover(events);
+}
+
+/// The failover trace's outcome line for a request that failed.
+fn failover_error(error: &anyhow::Error) -> serde_json::Value {
+    match error.downcast_ref::<CloudChatExhausted>() {
+        Some(exhausted) => serde_json::json!({"event": "error", "reason": "exhausted", "rate_limited": exhausted.rate_limited}),
+        None => serde_json::json!({"event": "error", "reason": "failed"}),
+    }
+}
+
+/// A hop the upstream refused because of the request itself (malformed,
+/// too large, unprocessable), not because it was unavailable or its account
+/// was. Another target may still accept it; the slow on-demand CPU engine is
+/// not woken for it.
+fn request_fault(reason: &str) -> bool {
+    // Only a refusal whose error body was read: without it (none sent, or it
+    // never arrived) a 400 may have been an account refusal.
+    let (status, class) = hop_failure(reason);
+    let body = reason.split_once("returned error status ").and_then(|(_, rest)| rest.split_once(": ")).map(|(_, body)| body.trim());
+    class == "upstream_4xx" && matches!(status, Some(400 | 413 | 422)) && body.is_some_and(|body| !body.is_empty())
+}
+
+/// [`request_fault`] for a primary's error: only a cloud primary, one target
+/// judged by its raw reason (its display adds text after the body). A local
+/// primary never is: its chain reports only its last error, which may hide an
+/// availability failure, and a local context shortfall is the local window's.
+fn primary_request_fault(error: &anyhow::Error) -> bool {
+    error.downcast_ref::<CloudReviewerUnavailable>().is_some_and(|unavailable| request_fault(&unavailable.reason))
 }
 
 /// The walk's primary ahead of any hops its stand-ins left, or alone.
@@ -5528,6 +5630,26 @@ mod prompt_charge_tests {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn only_a_refusal_with_its_body_is_a_request_fault() {
+        assert!(super::request_fault("deep returned error status 400 Bad Request: maximum context length"));
+        assert!(!super::request_fault("HTTP 400; its error body did not arrive within 3.0 s"));
+        assert!(!super::request_fault("deep returned error status 400 Bad Request: "));
+        let primary = |reason: &str| {
+            anyhow::Error::new(super::CloudReviewerUnavailable {
+                provider: "deep".into(),
+                reason: reason.into(),
+                circuit_open: false,
+                transient: false,
+                rate_limited: false,
+            })
+        };
+        assert!(super::primary_request_fault(&primary("deep returned error status 400 Bad Request: too long")));
+        assert!(!super::primary_request_fault(&primary("deep returned error status 400 Bad Request: ")), "the display's suffix is no body");
+        assert!(!super::primary_request_fault(&anyhow::anyhow!("local returned error status 400 Bad Request: too long")), "a local chain's last error");
+        assert!(!super::request_fault("deep returned error status 503 Service Unavailable"));
+    }
+
     #[test]
     fn a_failed_hop_is_classified_without_its_text() {
         use super::hop_failure;

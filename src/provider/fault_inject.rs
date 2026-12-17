@@ -114,11 +114,34 @@ pub fn trace_path() -> PathBuf {
     crate::paths::brainrouter_state().join("pimp-trace.jsonl")
 }
 
+/// `$XDG_STATE_HOME/brainrouter/failover-trace.jsonl`: the same hop records
+/// for a request with no Pimp identity that failed over (or exhausted its
+/// walk), so its failed upstreams can be named later. Kept apart from
+/// `pimp-trace.jsonl`, whose readers count Pimp seat requests only. Never
+/// holds prompt or response text.
+pub fn failover_trace_path() -> PathBuf {
+    crate::paths::brainrouter_state().join("failover-trace.jsonl")
+}
+
 static TRACE_LOCK: Mutex<()> = Mutex::new(());
 
 /// Append `event` with the trace's ids and `extra` fields (best effort: a
 /// write failure is logged, never fails the request).
 pub fn record(event: &str, trace: Option<&PimpTrace>, extra: serde_json::Value) {
+    write_lines(&trace_path(), &[trace_line(event, trace, extra)], None)
+}
+
+/// Past this size the failover trace keeps one rotated generation (`.1`).
+pub const FAILOVER_TRACE_MAX_BYTES: u64 = 16 * 1024 * 1024;
+
+/// One failover's `(event, fields)` lines, appended together to the failover
+/// trace after rotating it if it is past [`FAILOVER_TRACE_MAX_BYTES`].
+pub fn record_failover(events: Vec<(&str, serde_json::Value)>) {
+    let lines: Vec<serde_json::Value> = events.into_iter().map(|(event, extra)| trace_line(event, None, extra)).collect();
+    write_lines(&failover_trace_path(), &lines, Some(FAILOVER_TRACE_MAX_BYTES))
+}
+
+fn trace_line(event: &str, trace: Option<&PimpTrace>, extra: serde_json::Value) -> serde_json::Value {
     let mut line = serde_json::json!({
         "ts": chrono::Local::now().to_rfc3339_opts(chrono::SecondsFormat::Millis, false),
         "event": event,
@@ -130,19 +153,29 @@ pub fn record(event: &str, trace: Option<&PimpTrace>, extra: serde_json::Value) 
     if let (Some(line), serde_json::Value::Object(extra)) = (line.as_object_mut(), extra) {
         line.extend(extra);
     }
-    let path = trace_path();
+    line
+}
+
+/// Rotation and the appends share one lock hold, so no writer renames over a
+/// generation another just kept and a batch is never split across files.
+/// shortcut: an in-process lock only, enough while one daemon owns its state dir.
+fn write_lines(path: &std::path::Path, lines: &[serde_json::Value], rotate_past: Option<u64>) {
     let _guard = TRACE_LOCK.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
     let written = (|| {
         use std::io::Write;
         if let Some(dir) = path.parent() {
             std::fs::create_dir_all(dir)?;
         }
+        if rotate_past.is_some_and(|max| std::fs::metadata(path).is_ok_and(|meta| meta.len() > max)) {
+            std::fs::rename(path, path.with_extension("jsonl.1"))?;
+        }
         let mut options = std::fs::OpenOptions::new();
         options.create(true).append(true);
         #[cfg(unix)]
         std::os::unix::fs::OpenOptionsExt::mode(&mut options, 0o600);
-        let mut file = options.open(&path)?;
-        file.write_all(format!("{line}\n").as_bytes())
+        let mut file = options.open(path)?;
+        let text: String = lines.iter().map(|line| format!("{line}\n")).collect();
+        file.write_all(text.as_bytes())
     })();
     if let Err(error) = written {
         tracing::warn!(file = %path.display(), %error, "pimp trace record not written");
@@ -159,6 +192,7 @@ pub struct Scope {
 
 pub type ReviewScope = Option<Scope>;
 
+#[derive(Default)]
 struct ScopeState {
     review: Option<(String, String)>,
     pimp: Option<PimpTrace>,
@@ -169,7 +203,7 @@ struct ScopeState {
     /// attempt's failures are the drill's, not the provider's, and stay out
     /// of shared health. The next dispatch to the provider clears the mark,
     /// so a later real failure there counts again.
-    drilled: Mutex<Vec<String>>,
+    drilled: std::sync::Arc<Mutex<Vec<String>>>,
 }
 
 tokio::task_local! {
@@ -179,7 +213,23 @@ tokio::task_local! {
 /// Run a review loop with its identity in scope, so a scoped drill can match
 /// exactly that review's requests.
 pub async fn with_review_scope<F: std::future::Future>(session_id: String, task_id: String, f: F) -> F::Output {
-    let state = ScopeState { review: Some((session_id, task_id)), pimp: None, failed_hops: Mutex::new(None), drilled: Mutex::new(Vec::new()) };
+    let state = ScopeState { review: Some((session_id, task_id)), pimp: None, failed_hops: Mutex::new(None), drilled: Default::default() };
+    REVIEW_SCOPE.scope(std::sync::Arc::new(state), f).await
+}
+
+/// Run one routed request in a scope of its own: the current identity and
+/// drill marks (shared), or none, with a failed-hop slot only this request
+/// uses, so overlapping requests never take each other's hops. A scope with
+/// no identity is invisible to drills.
+pub async fn with_request_scope<F: std::future::Future>(f: F) -> F::Output {
+    let state = REVIEW_SCOPE
+        .try_with(|scope| ScopeState {
+            review: scope.review.clone(),
+            pimp: scope.pimp.clone(),
+            failed_hops: Mutex::new(None),
+            drilled: std::sync::Arc::clone(&scope.drilled),
+        })
+        .unwrap_or_default();
     REVIEW_SCOPE.scope(std::sync::Arc::new(state), f).await
 }
 
@@ -187,7 +237,7 @@ pub async fn with_review_scope<F: std::future::Future>(session_id: String, task_
 pub async fn with_pimp_scope<F: std::future::Future>(trace: Option<PimpTrace>, f: F) -> F::Output {
     match trace {
         Some(trace) => {
-            let state = ScopeState { review: None, pimp: Some(trace), failed_hops: Mutex::new(None), drilled: Mutex::new(Vec::new()) };
+            let state = ScopeState { review: None, pimp: Some(trace), failed_hops: Mutex::new(None), drilled: Default::default() };
             REVIEW_SCOPE.scope(std::sync::Arc::new(state), f).await
         }
         None => f.await,
@@ -230,19 +280,20 @@ impl futures_util::Stream for Scoped {
 }
 
 pub fn current_review_scope() -> ReviewScope {
-    REVIEW_SCOPE.try_with(|scope| Scope { review: scope.review.clone(), pimp: scope.pimp.clone() }).ok()
+    REVIEW_SCOPE
+        .try_with(|scope| Scope { review: scope.review.clone(), pimp: scope.pimp.clone() })
+        .ok()
+        .filter(|scope| scope.review.is_some() || scope.pimp.is_some())
 }
 
 /// A failed hop for the trace: (provider, model if known, error text).
 pub type FailedHop = (String, Option<String>, String);
 
-/// Keep a failed walk's hops for the outcome record (Pimp requests only).
+/// Keep a failed walk's hops for the outcome record.
 pub fn stash_failed_hops(hops: Vec<FailedHop>) {
     let _ = REVIEW_SCOPE.try_with(|scope| {
-        if scope.pimp.is_some() {
-            if let Ok(mut slot) = scope.failed_hops.lock() {
-                *slot = Some(hops);
-            }
+        if let Ok(mut slot) = scope.failed_hops.lock() {
+            *slot = Some(hops);
         }
     });
 }

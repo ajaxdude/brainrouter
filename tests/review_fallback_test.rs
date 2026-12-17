@@ -184,6 +184,9 @@ impl MockFleet {
                                         (403, error_body("API key expired or revoked", "permission_error"))
                                     } else if path.contains("/http402") {
                                         (402, error_body("Insufficient credit balance for this request", "billing_error"))
+                                    } else if path.contains("/http400") {
+                                        // The request itself is refused: too long for the model.
+                                        (400, error_body("This model's maximum context length is 32768 tokens", "invalid_request_error"))
                                     } else if path.contains("/http500") {
                                         (500, error_body("internal server error", "server_error"))
                                     } else if path.contains("/loading") {
@@ -3865,4 +3868,142 @@ async fn a_tenant_never_dials_a_negative_price_loaded_from_disk() {
     let run = tenant_chat(&fleet_srv, Some(scope), "cloud", false, &[], vec![legacy], Arc::new(HealthTracker::new()), Arc::new(brainrouter::provider_budget::ProviderBudget::in_memory())).await;
     assert!(run.result.is_err());
     assert!(run.calls.is_empty(), "{:?}", run.calls);
+}
+
+/// The deployed chain for a request with no Pimp identity, with a Synthetic
+/// gateway of its own id so its failover records can be told apart.
+fn b30_chain(fleet: &MockFleet, local_path: &str, synthetic_path: &str, deepinfra_path: &str) -> Router {
+    let mut synthetic = record("synthetic-b30", format!("{}/{synthetic_path}/v1", fleet.url));
+    synthetic.kind = ProviderKind::Manifest;
+    synthetic.auto = true;
+    let providers = Arc::new(ProviderStore::in_memory_with(vec![
+        synthetic,
+        record("deepinfra", format!("{}/{deepinfra_path}/v1", fleet.url)),
+        record_with("cpu", format!("{}/cpuslow/v1", fleet.url), true),
+    ]));
+    set_local_base(Some(format!("{}/{local_path}/v1", fleet.url)));
+    let mut router = build_router(&fleet.url, Arc::new(RoleCardStore::memory(Default::default())), Arc::new(HealthTracker::new()), providers);
+    set_local_base(None);
+    router.install_cloud_chat(deployed_cloud_policy());
+    router
+}
+
+/// Every failover in the failover trace (shared by this process's tests), as
+/// `[event, hop, provider, model, status, reason]` lines grouped by its id.
+fn failovers() -> Vec<Vec<Value>> {
+    let path = brainrouter::provider::fault_inject::trace_path().with_file_name("failover-trace.jsonl");
+    let mut groups: Vec<(Value, Vec<Value>)> = Vec::new();
+    for line in std::fs::read_to_string(path).unwrap_or_default().lines() {
+        let line: Value = serde_json::from_str(line).unwrap();
+        let row = json!([line["event"], line["hop"], line["provider"], line["model"], line["status"], line["reason"]]);
+        match groups.iter_mut().find(|(id, _)| *id == line["failover"]) {
+            Some((_, rows)) => rows.push(row),
+            None => groups.push((line["failover"].clone(), vec![row])),
+        }
+    }
+    groups.into_iter().map(|(_, rows)| rows).collect()
+}
+
+/// B30: when every cloud target refused the request itself (a 400 for a
+/// prompt too long), the walk ends without waking the on-demand CPU engine,
+/// which would refuse it too after minutes of loading. The failed hops are
+/// traced with their models.
+#[tokio::test]
+async fn a_request_every_cloud_refused_never_wakes_the_cpu_engine() {
+    isolate_user_state();
+    let fleet = MockFleet::start().await;
+    let router = b30_chain(&fleet, "local", "http400", "http400di");
+    let started = std::time::Instant::now();
+    let error = proxy_chat(&router, "cloud").await.err().expect("no target accepts the request");
+    assert!(started.elapsed() < std::time::Duration::from_secs(10), "{:?}", started.elapsed());
+    let paths: Vec<String> = fleet.calls().into_iter().map(|(path, _)| path).collect();
+    assert_eq!(paths, vec!["/http400/v1/chat/completions".to_string(), "/http400di/v1/chat/completions".to_string()], "the CPU engine is never dialed");
+    let exhausted = error.downcast_ref::<brainrouter::router::CloudChatExhausted>().expect("typed exhaustion");
+    assert_eq!(exhausted.hops.len(), 3, "{error:#}");
+    assert!(exhausted.hops[2].1.contains("refused the request itself"), "{error:#}");
+    let expected = vec![
+        json!(["failed", 0, "synthetic-b30", "auto", 400, "upstream_4xx"]),
+        json!(["failed", 1, "deepinfra", "deepseek", 400, "upstream_4xx"]),
+        json!(["failed", 2, "cpu", "cpu-review", null, "other"]),
+        json!(["error", null, null, null, null, "exhausted"]),
+    ];
+    let traced = failovers();
+    assert!(traced.contains(&expected), "{traced:#?}");
+}
+
+/// B30: a primary that failed for availability (a local 503) still reaches
+/// the CPU engine even when the cloud stand-ins all refused the request.
+#[tokio::test]
+async fn an_unavailable_primary_still_reaches_cpu_after_refusing_stand_ins() {
+    isolate_user_state();
+    let fleet = MockFleet::start().await;
+    let router = b30_chain(&fleet, "down", "http400", "http400di");
+    let (_, info) = proxy_chat(&router, "local").await.expect("the CPU engine serves");
+    assert_eq!(served_provider(&info).as_deref(), Some("cpu"), "{:?}", fleet.calls());
+}
+
+/// B30: a cloud primary that refused the request itself, with the CPU engine
+/// as its only stand-in, does not wake it either.
+#[tokio::test]
+async fn a_refusing_cloud_primary_never_wakes_a_cpu_only_stand_in() {
+    isolate_user_state();
+    let fleet = MockFleet::start().await;
+    let mut synthetic = record("synthetic", format!("{}/http400/v1", fleet.url));
+    synthetic.kind = ProviderKind::Manifest;
+    synthetic.auto = true;
+    let providers = Arc::new(ProviderStore::in_memory_with(vec![synthetic, record_with("cpu", format!("{}/cpuslow/v1", fleet.url), true)]));
+    let cards = Arc::new(RoleCardStore::memory(Default::default()));
+    cards.set_assignment(GLOBAL_SCOPE, Role::Review, "auto").unwrap();
+    set_local_base(Some(format!("{}/local/v1", fleet.url)));
+    CLOUD_SLOT.with(|cell| cell.set(true));
+    let mut router = build_router(&fleet.url, cards, Arc::new(HealthTracker::new()), providers);
+    CLOUD_SLOT.with(|cell| cell.set(false));
+    set_local_base(None);
+    router.install_cloud_chat(deployed_cloud_policy());
+    let request: brainrouter::types::ChatCompletionRequest = serde_json::from_value(json!({
+        "model": "auto", "stream": true, "messages": [{"role": "user", "content": "hi"}]
+    }))
+    .unwrap();
+    assert!(router.route_tagged_role(request, None, String::new(), "test".into(), "review").await.is_err());
+    let paths: Vec<String> = fleet.calls().into_iter().map(|(path, _)| path).collect();
+    assert_eq!(paths, vec!["/http400/v1/chat/completions".to_string()], "the CPU engine is never dialed");
+}
+
+/// B30: a local primary's error is only its chain's last one, which may hide
+/// an availability failure, so even a local 400 still reaches the CPU engine.
+#[tokio::test]
+async fn a_refusing_local_primary_still_reaches_the_cpu_engine() {
+    isolate_user_state();
+    let fleet = MockFleet::start().await;
+    let providers = Arc::new(ProviderStore::in_memory_with(vec![record_with("cpu", format!("{}/cpuslow/v1", fleet.url), true)]));
+    set_local_base(Some(format!("{}/http400/v1", fleet.url)));
+    let mut router = build_router(&fleet.url, Arc::new(RoleCardStore::memory(Default::default())), Arc::new(HealthTracker::new()), providers);
+    set_local_base(None);
+    router.install_cloud_chat(deployed_cloud_policy());
+    let (_, info) = proxy_chat(&router, "local").await.expect("the CPU engine serves");
+    assert_eq!(served_provider(&info).as_deref(), Some("cpu"));
+}
+
+/// B30: an availability failure anywhere before it still reaches the CPU
+/// engine, and a request with no Pimp identity that failed over leaves its
+/// hops in the failover trace (statuses and classes, no text), never in the
+/// Pimp trace.
+#[tokio::test]
+async fn an_unavailable_cloud_still_reaches_cpu_and_every_failover_is_traced() {
+    isolate_user_state();
+    let fleet = MockFleet::start().await;
+    let router = b30_chain(&fleet, "local", "http400", "down");
+    let (_, info) = proxy_chat(&router, "cloud").await.expect("the CPU engine serves");
+    assert_eq!(served_provider(&info).as_deref(), Some("cpu"));
+    let paths: Vec<String> = fleet.calls().into_iter().map(|(path, _)| path).collect();
+    assert_eq!(paths, vec!["/http400/v1/chat/completions", "/down/v1/chat/completions", "/cpuslow/v1/chat/completions"]);
+    let expected = vec![
+        json!(["failed", 0, "synthetic-b30", "auto", 400, "upstream_4xx"]),
+        json!(["failed", 1, "deepinfra", "deepseek", 503, "upstream_5xx"]),
+        json!(["served", 2, "cpu", "cpu-served-model", null, null]),
+    ];
+    let traced = failovers();
+    assert!(traced.contains(&expected), "{traced:#?}");
+    let pimp = std::fs::read_to_string(brainrouter::provider::fault_inject::trace_path()).unwrap_or_default();
+    assert!(!pimp.contains("synthetic-b30"), "the Pimp trace holds Pimp requests only");
 }
