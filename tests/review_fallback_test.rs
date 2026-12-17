@@ -3730,6 +3730,16 @@ async fn an_empty_finish_bills_its_reported_usage_not_the_reservation() {
 }
 
 #[tokio::test]
+async fn a_tenant_error_text_never_cools_down_a_shared_provider() {
+    let fleet_srv = MockFleet::start().await;
+    let scope = tenant("acme", Some(&["cloud/p403/m"]), &[]);
+    let health = Arc::new(HealthTracker::new());
+    let run = tenant_chat(&fleet_srv, Some(scope), "cloud", false, &[], vec![priced("p403", format!("{}/http403/v1", fleet_srv.url))], Arc::clone(&health), Arc::new(brainrouter::provider_budget::ProviderBudget::in_memory())).await;
+    assert!(run.result.is_err());
+    assert_eq!(health.state("p403"), "healthy", "only a 401/402 status cools the operator's key for a tenant");
+}
+
+#[tokio::test]
 async fn a_tenant_never_dials_a_gateway_auto_even_priced() {
     let fleet_srv = MockFleet::start().await;
     for model in ["auto", "openrouter/auto"] {

@@ -2576,7 +2576,7 @@ impl Router {
                             );
                             primary_rate_limited = is_rate_limit_text(&message);
                             primary_transient = true;
-                            if crate::health::is_account_fault(None, &message) {
+                            if account_fault(None, &message) {
                                 warn!(provider = %record.id, "account fault (credit/quota/credential) — cooling the provider down");
                                 self.health.trip(&record.id, crate::health::ACCOUNT_FAULT_COOLDOWN);
                             }
@@ -2618,7 +2618,7 @@ impl Router {
                         charge.refund();
                     }
                     warn!(provider = %record.id, error = %e, "Provider failed, falling back");
-                    if crate::health::is_account_fault(e.status, &e.message) {
+                    if account_fault(e.status, &e.message) {
                         warn!(provider = %record.id, status = ?e.status, "account fault (credit/quota/credential) — cooling the provider down");
                         self.health.trip(&record.id, crate::health::ACCOUNT_FAULT_COOLDOWN);
                     } else if e.is_backend_fault {
@@ -4783,6 +4783,17 @@ fn wrap_with_timeout(
     ProviderResponse::Stream(Box::pin(timeout_stream))
 }
 
+/// Whether an upstream failure is the account's (cools the provider down).
+/// Tenant traffic trusts only the account statuses: a tenant's request can
+/// make an upstream echo quota or credential words in an ordinary error.
+fn account_fault(status: Option<u16>, text: &str) -> bool {
+    if crate::tenants::current().is_some() {
+        matches!(status, Some(401 | 402))
+    } else {
+        crate::health::is_account_fault(status, text)
+    }
+}
+
 /// A tenant hop's reservation (prompt + output cap), already on the ledger:
 /// refunded on a 4xx refusal, handed to the stream meter on success, kept on
 /// any other path (a failed peek, a hop timeout, a cancelled walk).
@@ -4911,7 +4922,8 @@ impl BudgetCaptureStream {
             if let Some(error) = event.error() {
                 // Spent credit or a refused key mid-answer: the chat is not
                 // replayed, but later requests skip this account.
-                if crate::health::is_account_fault(None, &error) {
+                // (A tenant's stream: no status, so never; see `account_fault`.)
+                if self.plan.tenant.is_none() && crate::health::is_account_fault(None, &error) {
                     self.health.trip(&self.plan.health_id, crate::health::ACCOUNT_FAULT_COOLDOWN);
                 }
                 self.settle(false);

@@ -435,11 +435,10 @@ impl TenantSpend {
         let held = reservation.filter(|r| r.usd > 0.0);
         let mut ledger = self.ledger.lock().unwrap_or_else(|e| e.into_inner());
         match held {
-            Some(held) if reported => {
-                bump(&mut ledger, tenant, &day(0), usd);
-                bump(&mut ledger, tenant, &held.day, -held.usd);
-            }
-            Some(held) if usd > held.usd => bump(&mut ledger, tenant, &day(0), usd - held.usd),
+            // Into the reservation's own day: one bucket changes, so a write
+            // that never lands leaves the (larger) reservation where it was.
+            Some(held) if reported => bump(&mut ledger, tenant, &held.day, usd - held.usd),
+            Some(held) if usd > held.usd => bump(&mut ledger, tenant, &held.day, usd - held.usd),
             Some(_) => {}
             None => bump(&mut ledger, tenant, &day(0), usd),
         }
@@ -720,6 +719,15 @@ mod tests {
         std::fs::set_permissions(dir.path(), std::fs::Permissions::from_mode(0o700)).unwrap();
         assert_eq!(free, Some(Refusal::Unavailable), "not even a free hop dials on a dirty ledger");
         assert!(spend.reserve("acme", 0.0, &roomy).is_ok(), "the retry flushes it");
+    }
+
+    #[test]
+    fn a_bill_lands_in_its_reservation_day() {
+        let spend = TenantSpend::in_memory();
+        // Reserved yesterday, settled today (across UTC midnight).
+        bump(&mut spend.ledger.lock().unwrap(), "acme", &day(1), 10.0);
+        spend.settle("acme", 4.0, Some(Reservation { day: day(1), usd: 10.0 }), true).unwrap();
+        assert_eq!((spend.spent("acme", 1), spend.spent("acme", 2)), (0.0, 4.0));
     }
 
     #[test]
