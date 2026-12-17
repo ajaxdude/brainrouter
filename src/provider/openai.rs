@@ -26,6 +26,11 @@ impl OpenAiProvider {
         self
     }
 
+    #[cfg(test)]
+    pub(crate) fn drills_on(&self) -> bool {
+        self.drills
+    }
+
     pub async fn list_models(&self) -> anyhow::Result<Vec<String>> {
         #[derive(serde::Deserialize)]
         struct Model { id: String }

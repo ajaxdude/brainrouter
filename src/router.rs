@@ -2920,7 +2920,12 @@ impl Router {
                 ))
             }
             _ => ProviderAdapter::OpenAi(Arc::new(
-                OpenAiProvider::new_for(record.id.clone(), record.base_url.clone(), secret, tenant).with_drills(),
+                // Operator drills match caller-supplied Pimp identities: never on tenant traffic.
+                if tenant {
+                    OpenAiProvider::new_for(record.id.clone(), record.base_url.clone(), secret, tenant)
+                } else {
+                    OpenAiProvider::new_for(record.id.clone(), record.base_url.clone(), secret, tenant).with_drills()
+                },
             )),
         };
         let mut cache = self.provider_adapters.lock().await;
@@ -6770,6 +6775,33 @@ mod tests {
             llama_swap_config_path: swap_ctx_file.map(std::path::PathBuf::from),
             serving_identities: None,
         })
+    }
+
+    #[tokio::test]
+    async fn tenant_adapters_never_take_operator_drills() {
+        let router = chain_router(None);
+        let mut record = placeholder_cloud_record();
+        record.id = "p".into();
+        record.kind = crate::providers::ProviderKind::OpenaiCompatible;
+        record.base_url = "http://127.0.0.1:1/v1".into();
+        record.enabled = true;
+        let ProviderAdapter::OpenAi(operator) = router.adapter_for(&record).await.unwrap() else { panic!("openai") };
+        assert!(operator.drills_on());
+        let tenant = std::sync::Arc::new(crate::tenants::Scope {
+            id: "acme".into(),
+            chain: None,
+            provider_keys: Default::default(),
+            budget: crate::tenants::Budget { window_days: 1, warn_usd: 1e9, limit_usd: 1e9 },
+            spend: std::sync::Arc::new(crate::tenants::TenantSpend::in_memory()),
+            refused: Default::default(),
+            dialed: Default::default(),
+        });
+        let drilled = crate::tenants::scope(Some(tenant), async {
+            let ProviderAdapter::OpenAi(adapter) = router.adapter_for(&record).await.unwrap() else { panic!("openai") };
+            adapter.drills_on()
+        })
+        .await;
+        assert!(!drilled);
     }
 
     #[tokio::test]

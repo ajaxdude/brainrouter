@@ -190,6 +190,13 @@ fn default_kind() -> ProviderKind {
 impl ProviderRecord {
     /// The model entry matching an id OR alias, when the provider serves it.
     pub fn model_match(&self, model: &str) -> Option<&ProviderModel> {
+        // A tenant's hop resolves exactly as it dials (and is priced): the
+        // exact id before any alias, in every guard.
+        if crate::tenants::current().is_some() {
+            if let Some(exact) = self.models.iter().find(|m| m.id == model) {
+                return Some(exact);
+            }
+        }
         self.models
             .iter()
             .find(|m| m.id == model || m.alias.as_deref() == Some(model))
@@ -713,6 +720,25 @@ mod tests {
             tier: ModelTier::Balanced,
             price: None,
         }
+    }
+
+    #[tokio::test]
+    async fn a_tenant_resolves_the_exact_id_before_an_alias() {
+        let mut aliased = model("a");
+        aliased.alias = Some("b".into());
+        let record = provider("p", ProviderKind::OpenaiCompatible, vec![aliased, model("b")]);
+        assert_eq!(record.model_match("b").map(|m| m.id.as_str()), Some("a"), "untenanted: first match, unchanged");
+        let tenant = std::sync::Arc::new(crate::tenants::Scope {
+            id: "acme".into(),
+            chain: None,
+            provider_keys: Default::default(),
+            budget: crate::tenants::Budget { window_days: 1, warn_usd: 1e9, limit_usd: 1e9 },
+            spend: std::sync::Arc::new(crate::tenants::TenantSpend::in_memory()),
+            refused: Default::default(),
+            dialed: Default::default(),
+        });
+        let id = crate::tenants::scope(Some(tenant), async { record.model_match("b").map(|m| m.id.clone()) }).await;
+        assert_eq!(id.as_deref(), Some("b"), "a tenant resolves what it dials");
     }
 
     #[test]
