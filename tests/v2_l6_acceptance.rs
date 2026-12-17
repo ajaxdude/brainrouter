@@ -4846,20 +4846,31 @@ async fn tenant_inference_is_never_served_on_the_lan_listener() {
         d.ready_cited("tenant LAN fixture").await;
         let lan_url = format!("http://{lan_addr}");
         wait_lan_ready(&d.client, &lan_url, L6_LAN_TOKEN).await;
+        // (tenant-tagged, bearer, expected refusal)
+        let mut cases = vec![
+            (true, L6_LAN_TOKEN.to_string(), (403, "tenant_lan_unsupported")),
+            // A tenant client presenting its own key gets the tenant answer,
+            // not the LAN bearer's.
+            (true, "brt_tenant-key".to_string(), (403, "tenant_lan_unsupported")),
+        ];
+        if required {
+            cases.push((false, L6_LAN_TOKEN.to_string(), (401, "tenant_required")));
+        }
         for path in ["/v1/chat/completions", "/v1/messages"] {
-            let mut req = d
-                .client
-                .post(format!("{lan_url}{path}"))
-                .header("Authorization", format!("Bearer {L6_LAN_TOKEN}"))
-                .json(&json!({"model": "ray-l6-local", "max_tokens": 8, "messages": [{"role": "user", "content": "hi"}], "stream": true}));
-            if !required {
-                req = req.header("X-Brainrouter-Tenant", "acme");
+            for (tagged, bearer, want) in &cases {
+                let mut req = d
+                    .client
+                    .post(format!("{lan_url}{path}"))
+                    .header("Authorization", format!("Bearer {bearer}"))
+                    .json(&json!({"model": "ray-l6-local", "max_tokens": 8, "messages": [{"role": "user", "content": "hi"}], "stream": true}));
+                if *tagged {
+                    req = req.header("X-Brainrouter-Tenant", "acme");
+                }
+                let resp = req.send().await.unwrap();
+                let status = resp.status().as_u16();
+                let body = resp.text().await.unwrap();
+                assert_eq!((status, refusal_type(&body).as_str()), *want, "{path} required={required} tagged={tagged}: {body}");
             }
-            let resp = req.send().await.unwrap();
-            let status = resp.status().as_u16();
-            let body = resp.text().await.unwrap();
-            let want = if required { (401, "tenant_required") } else { (403, "tenant_lan_unsupported") };
-            assert_eq!((status, refusal_type(&body).as_str()), want, "{path} required={required}: {body}");
         }
         assert_eq!(local.count() + manifest.count(), 0, "refused before any dial");
         d.stop();

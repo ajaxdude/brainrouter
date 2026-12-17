@@ -274,6 +274,10 @@ pub struct TenantSpend {
     /// The ledger file could not be read at boot: tenant traffic is refused
     /// (and the file never overwritten) rather than metered from zero.
     unavailable: bool,
+    /// The last snapshot write failed: tenant admission retries it and is
+    /// refused while it still fails, so a restart cannot reopen a tenant on
+    /// an older balance.
+    dirty: std::sync::atomic::AtomicBool,
 }
 
 fn day(offset_days: i64) -> String {
@@ -287,7 +291,7 @@ impl TenantSpend {
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => SpendLedger::default(),
             Err(error) => return Err(error).with_context(|| format!("reading {}", path.display())),
         };
-        Ok(Self { path: Some(path), ledger: Mutex::new(ledger), unavailable: false })
+        Ok(Self { path: Some(path), ledger: Mutex::new(ledger), unavailable: false, dirty: Default::default() })
     }
 
     /// [`Self::load`], or a ledger that refuses tenant traffic when the file
@@ -295,16 +299,37 @@ impl TenantSpend {
     pub fn load_or_unavailable(path: PathBuf) -> Self {
         Self::load(path).unwrap_or_else(|error| {
             tracing::error!(error = %format!("{error:#}"), "tenant spend ledger unreadable; tenant requests will be refused");
-            Self { path: None, ledger: Mutex::new(SpendLedger::default()), unavailable: true }
+            Self { path: None, ledger: Mutex::new(SpendLedger::default()), unavailable: true, dirty: Default::default() }
         })
     }
 
     pub fn in_memory() -> Self {
-        Self { path: None, ledger: Mutex::new(SpendLedger::default()), unavailable: false }
+        Self { path: None, ledger: Mutex::new(SpendLedger::default()), unavailable: false, dirty: Default::default() }
     }
 
+    /// Tenant traffic may be admitted: the ledger loaded and its latest
+    /// spend is on disk (a pending snapshot is retried here).
     pub fn available(&self) -> bool {
-        !self.unavailable
+        if self.unavailable {
+            return false;
+        }
+        if !self.dirty.load(std::sync::atomic::Ordering::SeqCst) {
+            return true;
+        }
+        let ledger = self.ledger.lock().unwrap_or_else(|e| e.into_inner());
+        self.persist(&ledger).is_ok()
+    }
+
+    /// Write the snapshot (callers hold the ledger lock, so snapshots land in
+    /// order) and track whether disk is behind memory.
+    fn persist(&self, ledger: &SpendLedger) -> Result<()> {
+        let Some(path) = &self.path else { return Ok(()) };
+        let written = serde_json::to_vec_pretty(ledger)
+            .map_err(anyhow::Error::from)
+            .and_then(|bytes| crate::plugins::store::atomic_write_0600(path, &bytes))
+            .with_context(|| format!("writing {}", path.display()));
+        self.dirty.store(written.is_err(), std::sync::atomic::Ordering::SeqCst);
+        written
     }
 
     /// Spend over the last `window_days` UTC days, today included.
@@ -318,18 +343,12 @@ impl TenantSpend {
         if !(usd.is_finite() && usd > 0.0) {
             return Ok(());
         }
-        // The write happens under the lock, so snapshots land in order and an
-        // older one never renames over a newer one.
         let mut ledger = self.ledger.lock().unwrap_or_else(|e| e.into_inner());
         let days = ledger.tenants.entry(tenant.to_string()).or_default();
         *days.entry(day(0)).or_insert(0.0) += usd;
         let oldest = day(i64::from(MAX_WINDOW_DAYS));
         days.retain(|d, _| *d >= oldest);
-        if let Some(path) = &self.path {
-            crate::plugins::store::atomic_write_0600(path, &serde_json::to_vec_pretty(&*ledger)?)
-                .with_context(|| format!("writing {}", path.display()))?;
-        }
-        Ok(())
+        self.persist(&ledger)
     }
 }
 
@@ -523,6 +542,21 @@ mod tests {
         spend.record("a", 1.0).unwrap();
         assert_eq!(std::fs::read_to_string(&path).unwrap(), "{not json");
         assert!(TenantSpend::load_or_unavailable(dir.path().join("absent.json")).available());
+    }
+
+    #[test]
+    fn a_failed_write_refuses_tenants_until_the_ledger_is_on_disk() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join(SPEND_FILE);
+        let spend = TenantSpend::load(path.clone()).unwrap();
+        spend.record("a", 1.0).unwrap();
+        std::fs::set_permissions(dir.path(), std::fs::Permissions::from_mode(0o500)).unwrap();
+        assert!(spend.record("a", 2.0).is_err());
+        assert!(!spend.available(), "disk is behind memory: refuse");
+        std::fs::set_permissions(dir.path(), std::fs::Permissions::from_mode(0o700)).unwrap();
+        assert!(spend.available(), "the pending snapshot is flushed on the next admission");
+        assert_eq!(TenantSpend::load(path).unwrap().spent("a", 1), 3.0);
     }
 
     #[tokio::test]

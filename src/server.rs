@@ -172,8 +172,8 @@ pub struct AppState {
     pub budget: Arc<crate::provider_budget::ProviderBudget>,
     /// Tenant spend ledger (`crate::tenants`).
     pub tenant_spend: Arc<crate::tenants::TenantSpend>,
-    /// `tenancy.required`: refuse `/v1` inference that names no tenant.
-    pub tenancy_required: bool,
+    /// `tenancy:` (required mode, default tenant chain).
+    pub tenancy: crate::config::TenancyConfig,
     /// v2 L2 plugin subsystem: registry, supervisor, RPC UDS servers.
     pub plugins: Arc<crate::plugins::PluginManager>,
     /// Path to brainrouter's own config file (used by the config UI and
@@ -2519,7 +2519,7 @@ type TenantGate = (Option<Arc<crate::tenants::Scope>>, Option<&'static str>);
 fn tenant_gate(state: &AppState, headers: &hyper::HeaderMap) -> std::result::Result<TenantGate, crate::tenants::Refusal> {
     use crate::tenants::Refusal;
     let Some(id) = headers.get(crate::tenants::TENANT_HEADER) else {
-        return if state.tenancy_required { Err(Refusal::Required) } else { Ok((None, None)) };
+        return if state.tenancy.required { Err(Refusal::Required) } else { Ok((None, None)) };
     };
     let id = id.to_str().map_err(|_| Refusal::Unauthorized)?.trim();
     if !state.tenant_spend.available() {
@@ -2544,7 +2544,10 @@ fn tenant_gate(state: &AppState, headers: &hyper::HeaderMap) -> std::result::Res
     }
     let scope = crate::tenants::Scope {
         id: id.to_string(),
-        chain: tenant.chain.clone(),
+        chain: tenant
+            .chain
+            .clone()
+            .or_else(|| (!state.tenancy.default_chain.is_empty()).then(|| state.tenancy.default_chain.clone())),
         provider_keys: tenant.provider_keys.clone(),
         spend: Arc::clone(&state.tenant_spend),
     };

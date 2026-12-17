@@ -214,6 +214,18 @@ async fn handle(
         )));
     }
 
+    // Tenants are served (authenticated, routed, metered) on the main
+    // listener only, and required tenancy closes LAN inference; decided
+    // before the LAN bearer so a tenant client gets the tenant answer.
+    if matches!(path.as_str(), "/v1/chat/completions" | "/v1/messages") {
+        if req.headers().contains_key(crate::tenants::TENANT_HEADER) {
+            return Ok(crate::server::tenant_refusal(crate::tenants::Refusal::LanUnsupported));
+        }
+        if app.tenancy.required {
+            return Ok(crate::server::tenant_refusal(crate::tenants::Refusal::Required));
+        }
+    }
+
     if !authorized(&app, &lane, req.headers()) {
         return Ok(into_unsync(json_response(
             StatusCode::UNAUTHORIZED,
@@ -229,19 +241,6 @@ async fn handle(
             StatusCode::TOO_MANY_REQUESTS,
             &json!({"error": "LAN rate limit exceeded", "code": -32005}),
         )));
-    }
-
-    // Tenants are served (authenticated, routed, metered) on the main
-    // listener only; required tenancy closes LAN inference.
-    if matches!(path.as_str(), "/v1/chat/completions" | "/v1/messages")
-        && (app.tenancy_required || req.headers().contains_key(crate::tenants::TENANT_HEADER))
-    {
-        let refusal = if app.tenancy_required {
-            crate::tenants::Refusal::Required
-        } else {
-            crate::tenants::Refusal::LanUnsupported
-        };
-        return Ok(crate::server::tenant_refusal(refusal));
     }
 
     match (method.as_str(), path.as_str()) {

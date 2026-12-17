@@ -511,7 +511,11 @@ brainrouter tenant spend [acme]       # {"tenants":[{"tenant","disabled","window
 ```
 
 The CLI edits `$XDG_STATE_HOME/brainrouter/tenants.json` (0600, key hashes only) directly;
-changes apply on the next request. The service keeps per-tenant UTC-day spend in
+changes apply on the next request. Chain hops must be exact `cloud/<provider>/<model>` on an
+enabled provider. A tenant added without `--chain` walks `tenancy.default_chain` (e.g.
+`tenancy: {default_chain: [cloud/synthetic/<model>, cloud/deepinfra/<model>, cloud/<cpu>/<model>]}`),
+or failing that only the explicit members of `cloud.fallback_chain`; it never takes the bare
+auto primary. Anthropic-format providers report usage, so their spend is metered too. The service keeps per-tenant UTC-day spend in
 `tenant_spend.json`. Spend is the provider model's `price` x tokens, and a tenant hop whose
 model has no `price` (a gateway `auto`, an unpriced model) is never dialed for a tenant: price
 every model in tenant chains (`0` is allowed for flat-rate). A hop that answers and dies before

@@ -252,6 +252,10 @@ pub struct AnthropicToOpenAiStream {
     pending: std::collections::VecDeque<Bytes>,
     started: bool,
     done: bool,
+    /// Upstream token usage (`message_start` input incl. cache, latest
+    /// `message_delta` output), forwarded so the meter bills actual usage.
+    input_tokens: Option<u64>,
+    output_tokens: Option<u64>,
 }
 
 impl AnthropicToOpenAiStream {
@@ -263,6 +267,8 @@ impl AnthropicToOpenAiStream {
             pending: std::collections::VecDeque::new(),
             started: false,
             done: false,
+            input_tokens: None,
+            output_tokens: None,
         }
     }
 
@@ -310,6 +316,15 @@ impl AnthropicToOpenAiStream {
                 {
                     self.model = model.to_string();
                 }
+                if let Some(usage) = value.get("message").and_then(|m| m.get("usage")) {
+                    let field = |name: &str| usage.get(name).and_then(Value::as_u64);
+                    if let Some(input) = field("input_tokens") {
+                        self.input_tokens = Some(
+                            input + field("cache_creation_input_tokens").unwrap_or(0) + field("cache_read_input_tokens").unwrap_or(0),
+                        );
+                    }
+                    self.output_tokens = field("output_tokens").or(self.output_tokens);
+                }
                 self.start_frame();
             }
             "content_block_start" => self.start_frame(),
@@ -347,6 +362,9 @@ impl AnthropicToOpenAiStream {
                 }
             }
             "message_delta" => {
+                if let Some(output) = value.get("usage").and_then(|u| u.get("output_tokens")).and_then(Value::as_u64) {
+                    self.output_tokens = Some(output);
+                }
                 let finish = match value
                     .get("delta")
                     .and_then(|d| d.get("stop_reason"))
@@ -362,6 +380,19 @@ impl AnthropicToOpenAiStream {
                 }
             }
             "message_stop" => {
+                if let (Some(input), Some(output)) = (self.input_tokens, self.output_tokens) {
+                    self.pending.push_back(Bytes::from(format!(
+                        "data: {}\n\n",
+                        json!({
+                            "id": "chatcmpl-anthropic",
+                            "object": "chat.completion.chunk",
+                            "created": 0,
+                            "model": self.model,
+                            "choices": [],
+                            "usage": {"prompt_tokens": input, "completion_tokens": output, "total_tokens": input + output},
+                        })
+                    )));
+                }
                 self.pending.push_back(Bytes::from_static(b"data: [DONE]\n\n"));
                 self.done = true;
             }
@@ -453,5 +484,31 @@ impl futures_util::Stream for AnthropicToOpenAiStream {
                 Poll::Pending => return Poll::Pending,
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use futures_util::StreamExt;
+
+    #[tokio::test]
+    async fn upstream_usage_reaches_the_meter() {
+        let frames = [
+            "event: message_start\ndata: {\"type\":\"message_start\",\"message\":{\"model\":\"m\",\"usage\":{\"input_tokens\":100,\"cache_read_input_tokens\":20,\"output_tokens\":1}}}\n\n",
+            "event: content_block_delta\ndata: {\"type\":\"content_block_delta\",\"delta\":{\"type\":\"text_delta\",\"text\":\"hi\"}}\n\n",
+            "event: message_delta\ndata: {\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"end_turn\"},\"usage\":{\"output_tokens\":42}}\n\n",
+            "event: message_stop\ndata: {\"type\":\"message_stop\"}\n\n",
+        ];
+        let inner: SseStream = Box::pin(futures_util::stream::iter(frames.map(|f| Ok(Bytes::from(f)))));
+        let out: Vec<String> = AnthropicToOpenAiStream::new(inner, "m".into())
+            .map(|chunk| String::from_utf8(chunk.unwrap().to_vec()).unwrap())
+            .collect()
+            .await;
+        let usage = out.iter().find(|c| c.contains("\"usage\"")).expect("a usage chunk");
+        let value: Value = serde_json::from_str(usage.trim().trim_start_matches("data: ")).unwrap();
+        assert_eq!(value["usage"]["prompt_tokens"], 120);
+        assert_eq!(value["usage"]["completion_tokens"], 42);
+        assert_eq!(out.last().map(String::as_str), Some("data: [DONE]\n\n"));
     }
 }

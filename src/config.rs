@@ -63,6 +63,25 @@ pub struct BrainrouterConfig {
 #[serde(deny_unknown_fields, default)]
 pub struct TenancyConfig {
     pub required: bool,
+    /// The chain of a tenant registered without `--chain`, as qualified
+    /// `cloud/<provider>/<model>` selectors. Empty = the members of
+    /// `cloud.fallback_chain` (a tenant never takes the bare `auto` primary).
+    pub default_chain: Vec<String>,
+}
+
+impl TenancyConfig {
+    pub fn validate(&self) -> Result<()> {
+        for sel in &self.default_chain {
+            let qualified = matches!(
+                crate::roles::parse_selector(sel),
+                crate::roles::Selector::CloudId(id) if id.split_once('/').is_some_and(|(p, m)| !p.is_empty() && !m.is_empty())
+            );
+            if !qualified {
+                bail!("tenancy.default_chain members must be cloud/<provider>/<model> selectors, got {sel:?}");
+            }
+        }
+        Ok(())
+    }
 }
 
 /// `cloud:` section — failover for proxy chat that names a cloud selector
@@ -1005,6 +1024,7 @@ pub fn validate(config: &mut BrainrouterConfig, path: &Path) -> Result<()> {
     }
 
     config.cloud.validate()?;
+    config.tenancy.validate()?;
     for sel in &config.review.fallback_chain {
         if config.cloud.is_triage(sel) {
             bail!("review.fallback_chain must not contain the triage route ({sel:?}): it never serves reviews");

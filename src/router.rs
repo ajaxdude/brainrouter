@@ -2014,7 +2014,11 @@ impl Router {
         };
         // A primary naming a chain member (a stand-in walk's first hop)
         // resolves strictly and dispatches pinned, never as a passthrough.
-        let tenant_chain = crate::tenants::current().and_then(|tenant| tenant.chain.clone());
+        // A tenant never takes the bare `auto`/pool primary: its plan is its
+        // chain (else the server's explicit chain), every hop bound to the
+        // provider it names.
+        let tenant_chain = crate::tenants::current()
+            .map(|tenant| tenant.chain.clone().unwrap_or_else(|| policy.fallback_chain.clone()));
         let chain_primary = cloud_model.is_some()
             && policy.fallback_chain.iter().filter_map(|sel| cloud_chain_member(sel)).any(|member| member == cloud_model);
         let primary = if tenant_chain.is_some() {
@@ -2049,7 +2053,17 @@ impl Router {
         }
         let members = tenant_chain.as_ref().unwrap_or(&policy.fallback_chain);
         for member in members.iter().filter_map(|sel| cloud_chain_member(sel)) {
-            match crate::providers::resolve_chain_hop(&records, member.as_deref(), &query) {
+            let resolved = if tenant_chain.is_some() {
+                match member.as_deref() {
+                    Some(hop) => crate::providers::resolve_bound_hop(&records, hop),
+                    None => Err(crate::providers::CloudSelectorError(
+                        "a bare `cloud` hop is never dialed for a tenant".to_string(),
+                    )),
+                }
+            } else {
+                crate::providers::resolve_chain_hop(&records, member.as_deref(), &query)
+            };
+            match resolved {
                 Ok(resolved) if is_triage(&resolved) => {}
                 Ok(resolved) => {
                     let key = (resolved.provider_id.clone(), resolved.model.clone());
@@ -2356,12 +2370,14 @@ impl Router {
         };
         let requested_cloud_model = resolved.model.clone();
         let hop = hop_of(&record.base_url, record.kind);
+        let tenant = crate::tenants::current();
+        // Tenant hops also price a model named by its alias (untenanted
+        // accounting is unchanged).
         let price = record
             .models
             .iter()
-            .find(|m| m.id == resolved.model || m.alias.as_deref() == Some(resolved.model.as_str()))
+            .find(|m| m.id == resolved.model || (tenant.is_some() && m.alias.as_deref() == Some(resolved.model.as_str())))
             .and_then(|m| m.price);
-        let tenant = crate::tenants::current();
         // A tenant dialing on its own key pays the provider itself.
         let byo = tenant.as_ref().is_some_and(|t| t.provider_keys.contains_key(&record.id));
         let budget_event = self.budget_event(&record);
@@ -2437,8 +2453,15 @@ impl Router {
                     // that dies before output falls back instead of reaching
                     // the caller.
                     note_hop_headers();
+                    // The upstream took the request and may bill its prompt.
+                    let mut charge = PromptCharge(tenant.as_ref().map(|t| {
+                        let bytes = serde_json::to_vec(&request).map(|v| v.len()).unwrap_or(0);
+                        (Arc::clone(t), crate::provider_budget::cost_of(price, crate::provider_budget::estimate_tokens(bytes), 0))
+                    }));
                     match peek_cloud_stream(stream, is_manifest, first_output).await {
                         ManifestPeek::Accepted { stream, model } => {
+                            // The stream meter bills the whole exchange.
+                            charge.disarm();
                             if let Some(model) = model {
                                 model_key = model;
                             }
@@ -2448,6 +2471,7 @@ impl Router {
                             accepted = Some(stream);
                         }
                         ManifestPeek::PseudoError(None) => {
+                            charge.disarm();
                             // Manifest's bare `model: manifest` sentinel:
                             // reachable but cannot fulfill. Fall back WITHOUT
                             // a breaker failure report.
@@ -2466,6 +2490,7 @@ impl Router {
                             );
                         }
                         ManifestPeek::PseudoError(Some(message)) => {
+                            charge.disarm();
                             // An explicit error frame (quota, rate limit) on a
                             // 200: the details travel with the failure so the
                             // caller can classify it. No breaker report.
@@ -2485,15 +2510,6 @@ impl Router {
                         }
                         ManifestPeek::Failed(error) => {
                             warn!(provider = %record.id, error = %error, "Provider stream failed before output, falling back");
-                            // The upstream took the request and may bill its
-                            // prompt: the tenant pays the estimated input.
-                            if let Some(tenant) = &tenant {
-                                let bytes = serde_json::to_vec(&request).map(|v| v.len()).unwrap_or(0);
-                                let cost = crate::provider_budget::cost_of(price, crate::provider_budget::estimate_tokens(bytes), 0);
-                                if let Err(error) = tenant.spend.record(&tenant.id, cost) {
-                                    warn!(tenant = %tenant.id, %error, "tenant spend accrual failed");
-                                }
-                            }
                             self.health.report_failure(&record.id);
                             primary_error = Some(error.to_string());
                             primary_transient = true;
@@ -4587,6 +4603,28 @@ fn wrap_with_timeout(
 ) -> ProviderResponse {
     let timeout_stream = TimeoutStream::new(stream, TTFT_TIMEOUT, STREAM_STALL_TIMEOUT);
     ProviderResponse::Stream(Box::pin(timeout_stream))
+}
+
+/// Bills a tenant the estimated prompt of a hop whose upstream answered,
+/// unless disarmed (the stream meter took over, or the provider refused):
+/// dropped on any other path (a failed peek, a hop timeout, a cancelled
+/// walk), it charges.
+struct PromptCharge(Option<(Arc<crate::tenants::Scope>, f64)>);
+
+impl PromptCharge {
+    fn disarm(&mut self) {
+        self.0 = None;
+    }
+}
+
+impl Drop for PromptCharge {
+    fn drop(&mut self) {
+        if let Some((tenant, cost)) = self.0.take() {
+            if let Err(error) = tenant.spend.record(&tenant.id, cost) {
+                warn!(tenant = %tenant.id, %error, "tenant spend accrual failed");
+            }
+        }
+    }
 }
 
 /// v2 L6 provider meter: accrue the provider's monthly spend and report the

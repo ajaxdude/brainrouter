@@ -1116,7 +1116,7 @@ pub async fn run(args: ServeArgs) -> Result<()> {
         tenant_spend: Arc::new(brainrouter::tenants::TenantSpend::load_or_unavailable(
             brainrouter::tenants::spend_path(),
         )),
-        tenancy_required: config.tenancy.required,
+        tenancy: config.tenancy.clone(),
         routing_mode: std::sync::Arc::new(std::sync::atomic::AtomicU8::new(routing_mode)),
         versions_cache: Arc::new(versions_rx),
         nudge_enabled,

@@ -3262,6 +3262,58 @@ async fn a_hop_that_dies_before_output_still_bills_the_tenant_its_prompt() {
     );
 }
 
+#[tokio::test]
+async fn a_tenant_never_takes_the_auto_primary_or_an_unnamed_provider() {
+    let fleet_srv = MockFleet::start().await;
+    let new = || (Arc::new(HealthTracker::new()), Arc::new(brainrouter::provider_budget::ProviderBudget::in_memory()));
+    // Even a priced `auto` gateway is a pool pick: a tenant inheriting the
+    // server's chain gets only its named members.
+    let (health, budget) = new();
+    let run = tenant_chat_on(&fleet_srv, Some("/syn/v1"), Some(tenant("acme", None, &[])), "cloud", false, &["cloud/deep/m"], vec![], health, budget).await;
+    assert_eq!(run.result.unwrap().1.provider.as_deref(), Some("deep"));
+    assert_eq!(paths(&run.calls), vec!["/deep/v1/chat/completions"]);
+    // A hop naming no configured provider is never reinterpreted as another
+    // provider's model id (`ghost/m` registered on `other`).
+    let mut other = priced("other", format!("{}/syn/v1", fleet_srv.url));
+    other.models = vec![serde_json::from_value(json!({"id": "ghost/m", "price": {"in": 1.0, "out": 1.0}})).unwrap()];
+    let (health, budget) = new();
+    let run = tenant_chat(&fleet_srv, Some(tenant("acme", Some(&["cloud/ghost/m"]), &[])), "cloud", false, &[], vec![other], health, budget).await;
+    assert!(run.result.is_err());
+    assert!(run.calls.is_empty(), "nothing dialed: {:?}", run.calls);
+}
+
+#[tokio::test]
+async fn a_cancelled_walk_still_bills_the_prompt_an_upstream_accepted() {
+    let fleet_srv = MockFleet::start().await;
+    let scope = tenant("acme", Some(&["cloud/pricedstall/m"]), &[]);
+    let walk = tenant_chat(
+        &fleet_srv,
+        Some(scope.clone()),
+        "cloud",
+        false,
+        &[],
+        vec![priced("pricedstall", format!("{}/stall/v1", fleet_srv.url))],
+        Arc::new(HealthTracker::new()),
+        Arc::new(brainrouter::provider_budget::ProviderBudget::in_memory()),
+    );
+    // The upstream answered 200 and the client gives up during the peek.
+    assert!(tokio::time::timeout(std::time::Duration::from_millis(400), walk).await.is_err());
+    assert!(scope.spend.spent("acme", 1) > 0.0, "the accepted prompt is billed");
+}
+
+#[tokio::test]
+async fn alias_pricing_is_tenant_only() {
+    let fleet_srv = MockFleet::start().await;
+    let mut aliased = record("aliased", format!("{}/deep/v1", fleet_srv.url));
+    aliased.models = vec![serde_json::from_value(json!({"id": "canon", "alias": "al", "price": {"in": 1.0, "out": 1.0}})).unwrap()];
+    let budget = Arc::new(brainrouter::provider_budget::ProviderBudget::in_memory());
+    tenant_chat(&fleet_srv, None, "cloud/aliased/al", false, &[], vec![aliased.clone()], Arc::new(HealthTracker::new()), budget.clone()).await.result.unwrap();
+    assert_eq!(budget.spent("aliased"), 0.0, "untenanted accounting is unchanged");
+    let scope = tenant("acme", Some(&["cloud/aliased/al"]), &[]);
+    tenant_chat(&fleet_srv, Some(scope.clone()), "cloud", false, &[], vec![aliased], Arc::new(HealthTracker::new()), budget).await.result.unwrap();
+    assert!(scope.spend.spent("acme", 1) > 0.0, "a tenant hop named by alias is priced");
+}
+
 fn priced(id: &str, url: String) -> ProviderRecord {
     let mut record = record(id, url);
     record.models = vec![serde_json::from_value(json!({"id": "m", "price": {"in": 1000.0, "out": 1000.0}})).unwrap()];
@@ -3286,10 +3338,30 @@ async fn tenant_chat(
     health: Arc<HealthTracker>,
     budget: Arc<brainrouter::provider_budget::ProviderBudget>,
 ) -> TenantRun {
+    tenant_chat_on(fleet_srv, None, tenant_scope, model, local_fallback, chain, extra, health, budget).await
+}
+
+/// [`tenant_chat`] with the `auto` gateway served from `gateway` (priced for
+/// `auto`) instead of the unpriced rate-limited default.
+#[allow(clippy::too_many_arguments)]
+async fn tenant_chat_on(
+    fleet_srv: &MockFleet,
+    gateway_path: Option<&str>,
+    tenant_scope: Option<Arc<brainrouter::tenants::Scope>>,
+    model: &str,
+    local_fallback: bool,
+    chain: &[&str],
+    extra: Vec<ProviderRecord>,
+    health: Arc<HealthTracker>,
+    budget: Arc<brainrouter::provider_budget::ProviderBudget>,
+) -> TenantRun {
     use futures_util::StreamExt;
     isolate_user_state();
     let before = fleet_srv.calls().len();
-    let mut gateway = record("synthetic", format!("{}/limited/v1", fleet_srv.url));
+    let mut gateway = record("synthetic", format!("{}{}", fleet_srv.url, gateway_path.unwrap_or("/limited/v1")));
+    if gateway_path.is_some() {
+        gateway.models = vec![serde_json::from_value(json!({"id": "auto", "price": {"in": 1.0, "out": 1.0}})).unwrap()];
+    }
     gateway.kind = ProviderKind::Manifest;
     gateway.auto = true;
     let mut records = vec![

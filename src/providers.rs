@@ -484,6 +484,20 @@ fn target(record: &ProviderRecord, model: String) -> CloudTarget {
     }
 }
 
+/// A tenant hop: `<provider>/<model>` on that enabled provider only, never a
+/// pool pick, a gateway passthrough, or another provider's model id.
+pub fn resolve_bound_hop(records: &[ProviderRecord], hop: &str) -> Result<CloudTarget, CloudSelectorError> {
+    let (provider, model) = hop
+        .split_once('/')
+        .filter(|(p, m)| !p.is_empty() && !m.is_empty())
+        .ok_or_else(|| CloudSelectorError(format!("tenant hop `{hop}` must name <provider>/<model>")))?;
+    let record = records
+        .iter()
+        .find(|p| p.id == provider && p.enabled)
+        .ok_or_else(|| CloudSelectorError(format!("tenant hop `{hop}`: provider `{provider}` is not enabled")))?;
+    Ok(target(record, model.to_string()))
+}
+
 /// Resolve a `fallback_chain` hop: as [`resolve_cloud_target`], except that a
 /// slash-form hop must name a configured provider or a registered model. It
 /// never becomes another provider's passthrough id (a removed `cpu` peer's
