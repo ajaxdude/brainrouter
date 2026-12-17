@@ -57,12 +57,12 @@ def check(text, member):
             raise ValueError(f"{name}.{flag} is {section.get(flag)!r}, not false")
 
 
-def deepinfra_hop(hop):
-    """`cloud/deepinfra/<model>` with a model id the router binds to DeepInfra
-    (`roles::validate_model_id`): 1-512 printable non-space bytes, not an alias."""
-    if not (isinstance(hop, str) and hop.startswith("cloud/deepinfra/")):
+def deepinfra_hop(hop, provider="deepinfra"):
+    """`cloud/<provider>/<model>` with a model id the router binds to that
+    provider (`roles::validate_model_id`): 1-512 printable non-space bytes, not an alias."""
+    if not (isinstance(hop, str) and hop.startswith(f"cloud/{provider}/")):
         return False
-    model = hop[len("cloud/deepinfra/"):]
+    model = hop[len(f"cloud/{provider}/"):]
     # The router validates the whole `deepinfra/<model>` id.
     return (model and len(hop[len("cloud/"):].encode()) <= 512 and model.isprintable() and not any(c.isspace() for c in model)
             and model not in ("auto", "local", "cloud", "subs")
@@ -103,6 +103,8 @@ def main(argv):
     dry = argv[:1] == ["--check"]
     argv = argv[1:] if dry else argv
     member = f"cloud/cpu/{argv[0]}"
+    if not deepinfra_hop(member, "cpu"):
+        sys.exit(f"{argv[0]!r} is not a model id Brainrouter accepts; nothing changed")
     edits = []
     for path in argv[1:]:
         text = open(path).read()

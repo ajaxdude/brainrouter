@@ -2963,14 +2963,17 @@ impl Router {
                     SlotRoute::Cloud if review_strict => {
                         let query = self.pool_query(request, None);
                         let records = self.providers.snapshot();
-                        if let Ok(resolved) = crate::providers::resolve_cloud_target(&records, None, &query) {
-                            self.push_cloud_candidate(&mut out, &resolved);
-                        }
+                        // Dispatch never dials the triage model for a review.
+                        let triage = self.triage_identity();
+                        let mut targets: Vec<_> = crate::providers::resolve_cloud_target(&records, None, &query).into_iter().collect();
                         if self.cloud_chat.is_active() {
                             for member in self.cloud_chat.fallback_chain.iter().filter_map(|sel| cloud_chain_member(sel)) {
-                                if let Ok(resolved) = crate::providers::resolve_chain_hop(&records, member.as_deref(), &query) {
-                                    self.push_cloud_candidate(&mut out, &resolved);
-                                }
+                                targets.extend(crate::providers::resolve_chain_hop(&records, member.as_deref(), &query));
+                            }
+                        }
+                        for resolved in targets {
+                            if triage.as_ref() != Some(&canonical_target(&records, &resolved)) {
+                                self.push_cloud_candidate(&mut out, &resolved);
                             }
                         }
                     }

@@ -3095,3 +3095,36 @@ async fn the_lan_preview_of_a_cloud_routed_auto_review_is_its_cloud_chain() {
     assert!(seen.iter().any(|model| model.contains("cpu-review")), "{seen:?}");
     assert!(!seen.contains(&"default-local".to_string()), "{seen:?}");
 }
+
+/// ... and, like dispatch, it leaves out a chain hop that is the triage
+/// model under an alias: a review never dials it.
+#[tokio::test]
+async fn the_lan_preview_of_a_cloud_routed_auto_review_skips_the_triage_model() {
+    isolate_user_state();
+    let fleet = MockFleet::start().await;
+    let mut synthetic = record("synthetic", format!("{}/local/v1", fleet.url));
+    synthetic.kind = ProviderKind::Manifest;
+    synthetic.auto = true;
+    let mut deepinfra = record("deepinfra", format!("{}/http402/v1", fleet.url));
+    deepinfra.models = vec![serde_json::from_value(json!({"id": "triage-canonical", "alias": "oss"})).unwrap()];
+    let providers = Arc::new(ProviderStore::in_memory_with(vec![
+        synthetic,
+        deepinfra,
+        record_with("cpu", format!("{}/cpuslow/v1", fleet.url), true),
+    ]));
+    let cards = Arc::new(RoleCardStore::memory(Default::default()));
+    cards.set_assignment(GLOBAL_SCOPE, Role::Review, "auto").unwrap();
+    CLOUD_SLOT.with(|cell| cell.set(true));
+    let mut router = build_router(&fleet.url, cards, Arc::new(HealthTracker::new()), providers);
+    CLOUD_SLOT.with(|cell| cell.set(false));
+    router.install_cloud_chat(brainrouter::config::CloudChatConfig {
+        fallback_chain: vec!["cloud/deepinfra/oss".into(), "cloud/cpu/cpu-review".into()],
+        local_fallback: false,
+        triage_model: Some("cloud/deepinfra/triage-canonical".into()),
+    });
+    let request: brainrouter::types::ChatCompletionRequest =
+        serde_json::from_value(json!({"model": "auto", "messages": [{"role": "user", "content": "hi"}]})).unwrap();
+    let seen = router.expose_candidates(&request, "review", "").await;
+    assert!(seen.iter().any(|model| model.contains("cpu-review")), "{seen:?}");
+    assert!(!seen.iter().any(|model| model == "oss" || model.contains("triage-canonical")), "{seen:?}");
+}

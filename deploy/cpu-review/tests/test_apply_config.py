@@ -70,6 +70,15 @@ class Apply(unittest.TestCase):
             edit(dup, "cloud/cpu/cpu-review", "2026-12-14")
         self.assertIn("duplicate", str(caught.exception))
 
+    def test_refuses_a_cpu_model_id_past_the_routers_limit(self):
+        import tempfile
+        import apply_brainrouter_config as apply
+        path = os.path.join(tempfile.mkdtemp(), "a.yaml")
+        open(path, "w").write(SAMPLE)
+        with self.assertRaises(SystemExit):
+            apply.main(["m" * 509, path])  # `cpu/` + 509 = 513 bytes
+        self.assertEqual(open(path).read(), SAMPLE)
+
     def test_a_rejected_second_file_leaves_the_first_unchanged(self):
         import tempfile
         from apply_brainrouter_config import main
