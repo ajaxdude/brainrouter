@@ -40,12 +40,19 @@ def check(text, member):
 
     Strict.add_constructor(yaml.resolver.BaseResolver.DEFAULT_MAPPING_TAG, mapping)
     doc = yaml.load(text, Loader=Strict) or {}
+    # The daemon refuses a chain that contains the triage route (config.rs).
+    triage = {"cloud/triage"}
+    if isinstance((doc.get("cloud") or {}).get("triage_model"), str):
+        triage.add(doc["cloud"]["triage_model"].strip())
     for name, flag in (("review", "allow_local_fallback"), ("cloud", "local_fallback")):
         section = doc.get(name) or {}
         chain = section.get("fallback_chain") or []
         if not (len(chain) >= 2 and chain[-1] == member
                 and all(deepinfra_hop(m) for m in chain[:-1])):
             raise ValueError(f"{name}.fallback_chain is not Synthetic -> DeepInfra -> {member}: {chain}")
+        overlap = [m for m in chain if isinstance(m, str) and m.strip() in triage]
+        if overlap:
+            raise ValueError(f"{name}.fallback_chain contains the triage route {overlap} (Brainrouter refuses to load it)")
         if section.get(flag) is not False:
             raise ValueError(f"{name}.{flag} is {section.get(flag)!r}, not false")
 
@@ -56,7 +63,8 @@ def deepinfra_hop(hop):
     if not (isinstance(hop, str) and hop.startswith("cloud/deepinfra/")):
         return False
     model = hop[len("cloud/deepinfra/"):]
-    return (0 < len(model.encode()) <= 512 and model.isprintable() and not any(c.isspace() for c in model)
+    # The router validates the whole `deepinfra/<model>` id.
+    return (model and len(hop[len("cloud/"):].encode()) <= 512 and model.isprintable() and not any(c.isspace() for c in model)
             and model not in ("auto", "local", "cloud", "subs")
             and not model.startswith(("cloud/", "brainrouter/")))
 
@@ -149,8 +157,12 @@ def apply_all(changed):
         raise OSError(f"{error}; every file restored") from error
     finally:
         for leftover in staged + kept:
-            if os.path.lexists(leftover):
-                os.unlink(leftover)
+            # Best effort: a cleanup failure must not mask the rollback report.
+            try:
+                if os.path.lexists(leftover):
+                    os.unlink(leftover)
+            except OSError as error:
+                print(f"warning: could not remove {leftover}: {error}", file=sys.stderr)
 
 
 if __name__ == "__main__":

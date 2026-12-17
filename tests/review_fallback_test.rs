@@ -3068,3 +3068,30 @@ async fn a_walk_from_a_removed_chain_member_skips_to_the_next_member() {
     assert_eq!(paths, vec!["/cpuslow/v1/chat/completions".to_string()]);
     assert_eq!(served_provider(&info).as_deref(), Some("cpu"));
 }
+
+/// The LAN exposure preview of an `auto` review the slot sends to cloud
+/// lists the chain it will walk (the CPU peer included) and no local hop.
+#[tokio::test]
+async fn the_lan_preview_of_a_cloud_routed_auto_review_is_its_cloud_chain() {
+    isolate_user_state();
+    let fleet = MockFleet::start().await;
+    let mut synthetic = record("synthetic", format!("{}/local/v1", fleet.url));
+    synthetic.kind = ProviderKind::Manifest;
+    synthetic.auto = true;
+    let providers = Arc::new(ProviderStore::in_memory_with(vec![
+        synthetic,
+        record("deepinfra", format!("{}/http402/v1", fleet.url)),
+        record_with("cpu", format!("{}/cpuslow/v1", fleet.url), true),
+    ]));
+    let cards = Arc::new(RoleCardStore::memory(Default::default()));
+    cards.set_assignment(GLOBAL_SCOPE, Role::Review, "auto").unwrap();
+    CLOUD_SLOT.with(|cell| cell.set(true));
+    let mut router = build_router(&fleet.url, cards, Arc::new(HealthTracker::new()), providers);
+    CLOUD_SLOT.with(|cell| cell.set(false));
+    router.install_cloud_chat(deployed_cloud_policy());
+    let request: brainrouter::types::ChatCompletionRequest =
+        serde_json::from_value(json!({"model": "auto", "messages": [{"role": "user", "content": "hi"}]})).unwrap();
+    let seen = router.expose_candidates(&request, "review", "").await;
+    assert!(seen.iter().any(|model| model.contains("cpu-review")), "{seen:?}");
+    assert!(!seen.contains(&"default-local".to_string()), "{seen:?}");
+}

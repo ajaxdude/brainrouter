@@ -52,6 +52,18 @@ class Apply(unittest.TestCase):
             with self.assertRaises(ValueError, msg=bad):
                 edit(broken, "cloud/cpu/cpu-review", "2026-12-14")
 
+    def test_refuses_a_deepinfra_id_past_the_routers_limit(self):
+        long = "cloud/deepinfra/" + "m" * 503  # `deepinfra/` + 503 = 513 bytes
+        broken = SAMPLE.replace("    - cloud/deepinfra/deepseek\n  local_fallback", f"    - {long}\n  local_fallback")
+        with self.assertRaises(ValueError):
+            edit(broken, "cloud/cpu/cpu-review", "2026-12-14")
+
+    def test_refuses_a_chain_holding_the_triage_route(self):
+        triage = SAMPLE.replace("  local_fallback: true\n", "  local_fallback: true\n  triage_model: cloud/cpu/cpu-review\n")
+        with self.assertRaises(ValueError) as caught:
+            edit(triage, "cloud/cpu/cpu-review", "2026-12-14")
+        self.assertIn("triage", str(caught.exception))
+
     def test_refuses_duplicate_keys(self):
         dup = SAMPLE.replace("  local_fallback: true\n", "  local_fallback: true\n  local_fallback: false\n")
         with self.assertRaises(ValueError) as caught:
@@ -119,6 +131,27 @@ class Writes(unittest.TestCase):
         self.assertIn(a, str(caught.exception.code))
         self.assertEqual(open(a + ".cpu-review.orig").read(), SAMPLE)
         self.assertEqual(open(b).read(), SAMPLE)
+
+    def test_a_cleanup_failure_does_not_hide_the_rollback_report(self):
+        import tempfile
+        from unittest import mock
+        import apply_brainrouter_config as apply
+        tmp = tempfile.mkdtemp()
+        a, b = os.path.join(tmp, "a.yaml"), os.path.join(tmp, "b.yaml")
+        open(a, "w").write(SAMPLE); open(b, "w").write(SAMPLE)
+        real, calls = os.replace, []
+        def flaky(src, dst):
+            calls.append(dst)
+            if len(calls) >= 2:
+                raise OSError("read-only file system")
+            real(src, dst)
+        def no_unlink(path):
+            raise OSError("read-only file system")
+        with mock.patch.object(apply.os, "replace", flaky), mock.patch.object(apply.os, "unlink", no_unlink), \
+                self.assertRaises(SystemExit) as caught:
+            apply.main(["cpu-review", a, b])
+        self.assertIn("NOT restored", str(caught.exception.code))
+        self.assertIn(a, str(caught.exception.code))
 
     def test_a_full_disk_while_staging_replaces_nothing(self):
         import tempfile

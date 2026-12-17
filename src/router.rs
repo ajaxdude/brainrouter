@@ -2958,6 +2958,22 @@ impl Router {
                 let mut outcome = self.slot.decide(&features).await;
                 DecisionSlot::clamp(&mut outcome, policy.privacy, policy.quality);
                 match outcome.decision.route {
+                    // A proxied review walks the cloud chat chain untiered,
+                    // with no local hop (route_slot), like a `cloud` card.
+                    SlotRoute::Cloud if review_strict => {
+                        let query = self.pool_query(request, None);
+                        let records = self.providers.snapshot();
+                        if let Ok(resolved) = crate::providers::resolve_cloud_target(&records, None, &query) {
+                            self.push_cloud_candidate(&mut out, &resolved);
+                        }
+                        if self.cloud_chat.is_active() {
+                            for member in self.cloud_chat.fallback_chain.iter().filter_map(|sel| cloud_chain_member(sel)) {
+                                if let Ok(resolved) = crate::providers::resolve_chain_hop(&records, member.as_deref(), &query) {
+                                    self.push_cloud_candidate(&mut out, &resolved);
+                                }
+                            }
+                        }
+                    }
                     SlotRoute::Cloud => {
                         let tier = outcome.decision.tier.as_str().to_string();
                         let query = self.pool_query(request, Some(tier.as_str()));
