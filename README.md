@@ -523,7 +523,7 @@ model has no `price` (a gateway `auto`, an unpriced model) is never dialed for a
 every model in tenant chains (`0` is allowed for flat-rate). A hop that answers and dies before
 output bills its estimated prompt: before every dial the hard stop is checked and that estimate
 is synced to the ledger under one lock (no dial if either fails); it is refunded only on a 4xx
-refusal (not 408), or after the stream meter has billed the served exchange. A tenant whose walk
+refusal (not 408), and for a served exchange the meter replaces it with the bill in one write. A tenant whose walk
 reaches its hard stop gets 402 `tenant_budget_exhausted`. Spend on a tenant's own key is not counted against the provider's
 `monthly_budget_usd` (nor stopped by it), and a tenant's refused key opens only that tenant's breaker. The hard
 stop is checked when a request arrives, so requests already in flight can overshoot it.

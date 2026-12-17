@@ -3224,6 +3224,7 @@ fn tenant(id: &str, chain: Option<&[&str]>, keys: &[(&str, &str)]) -> Arc<brainr
         chain: chain.map(|chain| chain.iter().map(|sel| sel.to_string()).collect()),
         provider_keys: keys.iter().map(|(p, k)| (p.to_string(), k.to_string())).collect(),
         budget: roomy(),
+        stopped: Default::default(),
         spend: Arc::new(brainrouter::tenants::TenantSpend::in_memory()),
     })
 }
@@ -3496,6 +3497,7 @@ async fn tenant_spend_is_metered_per_tenant_and_byo_spend_stays_off_the_operator
         chain: Some(vec!["cloud/pricedbyo/m".into()]),
         provider_keys: [("pricedbyo".to_string(), "env:BR_TENANT_TEST_BETA_KEY".to_string())].into(),
         budget: roomy(),
+        stopped: Default::default(),
         spend: Arc::clone(&acme.spend),
     });
     tenant_chat(&fleet_srv, Some(beta), "cloud", false, &[], extra(), health, budget.clone()).await.result.unwrap();
@@ -3529,6 +3531,7 @@ async fn a_refused_hop_is_not_billed_and_an_unrecordable_reservation_is_not_dial
         chain: Some(vec!["cloud/deep/m".into()]),
         provider_keys: Default::default(),
         budget: roomy(),
+        stopped: Default::default(),
         spend,
     });
     let (health, budget) = new();
@@ -3568,7 +3571,18 @@ async fn a_tenant_reservation_holds_until_billed_and_stops_at_the_limit() {
     let mut capped = tenant("acme", Some(&["cloud/pricedempty/m", "cloud/deep/m"]), &[]);
     Arc::get_mut(&mut capped).unwrap().budget.limit_usd = 1e-9;
     let (health, budget) = new();
-    let run = tenant_chat(&fleet_srv, Some(capped), "cloud", false, &[], vec![priced("pricedempty", format!("{}/empty/v1", fleet_srv.url))], health, budget).await;
+    let run = tenant_chat(&fleet_srv, Some(capped.clone()), "cloud", false, &[], vec![priced("pricedempty", format!("{}/empty/v1", fleet_srv.url))], health, budget).await;
     assert!(run.result.is_err());
+    assert!(capped.stopped.load(std::sync::atomic::Ordering::SeqCst), "the walk reports the hard stop (402)");
     assert_eq!(paths(&run.calls), vec!["/empty/v1/chat/completions"], "the next hop is not dialed past the stop");
+}
+
+#[tokio::test]
+async fn a_tenant_hop_with_a_missing_key_is_neither_dialed_nor_billed() {
+    let fleet_srv = MockFleet::start().await;
+    let scope = tenant("acme", Some(&["cloud/deep/m"]), &[("deep", "env:BR_TENANT_TEST_NEVER_SET")]);
+    let run = tenant_chat(&fleet_srv, Some(scope.clone()), "cloud", false, &[], vec![], Arc::new(HealthTracker::new()), Arc::new(brainrouter::provider_budget::ProviderBudget::in_memory())).await;
+    assert!(run.result.is_err());
+    assert!(run.calls.is_empty(), "{:?}", run.calls);
+    assert_eq!(scope.spend.spent("acme", 1), 0.0);
 }

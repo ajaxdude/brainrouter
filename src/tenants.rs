@@ -349,14 +349,24 @@ impl TenantSpend {
 
     /// Write the snapshot (callers hold the ledger lock, so snapshots land in
     /// order) and track whether disk is behind memory.
+    /// `Err` only when the snapshot was not published (disk keeps the old
+    /// one). Published but not yet synced is `Ok`, left dirty for a retry.
     fn persist(&self, ledger: &SpendLedger) -> Result<()> {
         let Some(path) = &self.path else { return Ok(()) };
         let written = serde_json::to_vec_pretty(ledger)
             .map_err(anyhow::Error::from)
             .and_then(|bytes| durable_write_0600(path, &bytes))
             .with_context(|| format!("writing {}", path.display()));
-        self.dirty.store(written.is_err(), std::sync::atomic::Ordering::SeqCst);
-        written
+        match written {
+            Ok(synced) => {
+                self.dirty.store(!synced, std::sync::atomic::Ordering::SeqCst);
+                Ok(())
+            }
+            Err(error) => {
+                self.dirty.store(true, std::sync::atomic::Ordering::SeqCst);
+                Err(error)
+            }
+        }
     }
 
     /// Spend over the last `window_days` UTC days, today included.
@@ -369,6 +379,10 @@ impl TenantSpend {
     /// and on disk (or rolled back) before it returns, under one lock.
     pub fn reserve(&self, tenant: &str, usd: f64, budget: &Budget) -> Result<Reservation, Refusal> {
         let mut ledger = self.ledger.lock().unwrap_or_else(|e| e.into_inner());
+        // Nothing dials while disk is behind memory, a free hop included.
+        if self.dirty.load(std::sync::atomic::Ordering::SeqCst) && self.persist(&ledger).is_err() {
+            return Err(Refusal::Unavailable);
+        }
         if window_spend(&ledger, tenant, budget.window_days) >= budget.limit_usd {
             return Err(Refusal::BudgetExhausted);
         }
@@ -391,6 +405,18 @@ impl TenantSpend {
             return Ok(());
         }
         self.add(tenant, usd)
+    }
+
+    /// Bill a served exchange and release its reservation in one snapshot.
+    pub fn settle(&self, tenant: &str, usd: f64, reservation: Option<Reservation>) -> Result<()> {
+        let mut ledger = self.ledger.lock().unwrap_or_else(|e| e.into_inner());
+        if usd.is_finite() && usd > 0.0 {
+            bump(&mut ledger, tenant, &day(0), usd);
+        }
+        if let Some(reservation) = reservation.filter(|r| r.usd > 0.0) {
+            bump(&mut ledger, tenant, &reservation.day, -reservation.usd);
+        }
+        self.persist(&ledger)
     }
 
     /// Return a reservation, to the day it was taken from.
@@ -430,18 +456,19 @@ fn bump(ledger: &mut SpendLedger, tenant: &str, on: &str, usd: f64) {
 }
 
 /// Atomic 0600 write that survives a host crash: the file is synced before
-/// the rename and the directory after it.
-fn durable_write_0600(path: &Path, bytes: &[u8]) -> Result<()> {
+/// the rename and the directory after it. `Err` means nothing was published;
+/// `Ok(false)` means published but the directory sync failed.
+fn durable_write_0600(path: &Path, bytes: &[u8]) -> Result<bool> {
     use std::io::Write;
     use std::os::unix::fs::PermissionsExt;
-    let dir = path.parent().context("path has no parent dir")?;
-    let mut tmp = tempfile::NamedTempFile::new_in(dir)?;
+    let dir_path = path.parent().context("path has no parent dir")?;
+    let dir = std::fs::File::open(dir_path)?;
+    let mut tmp = tempfile::NamedTempFile::new_in(dir_path)?;
     tmp.write_all(bytes)?;
     tmp.as_file().set_permissions(std::fs::Permissions::from_mode(0o600))?;
     tmp.as_file().sync_all()?;
     tmp.persist(path).map_err(|error| error.error)?;
-    std::fs::File::open(dir)?.sync_all()?;
-    Ok(())
+    Ok(dir.sync_all().is_ok())
 }
 
 /// `ok` / `warn` / `stopped` for a tenant at `spent`.
@@ -491,6 +518,8 @@ pub struct Scope {
     pub provider_keys: BTreeMap<String, String>,
     pub budget: Budget,
     pub spend: Arc<TenantSpend>,
+    /// A hop of this request was refused at the hard stop.
+    pub stopped: std::sync::atomic::AtomicBool,
 }
 
 tokio::task_local! {
@@ -556,6 +585,25 @@ mod tests {
         assert_eq!(spend.spent("acme", 1), 0.5, "today's bucket is untouched");
         assert_eq!(spend.spent("acme", 2), 0.5);
         assert_eq!(spend.reserve("acme", 1.0, &Budget { window_days: 1, warn_usd: 0.1, limit_usd: 0.5 }).err(), Some(Refusal::BudgetExhausted));
+    }
+
+    #[test]
+    fn a_bill_replaces_its_reservation_and_a_dirty_ledger_dials_nothing() {
+        use std::os::unix::fs::PermissionsExt;
+        let roomy = Budget { window_days: 30, warn_usd: 1e9, limit_usd: 1e9 };
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("tenant_spend.json");
+        let spend = TenantSpend::load(path.clone()).unwrap();
+        let held = spend.reserve("acme", 1.0, &roomy).unwrap();
+        spend.settle("acme", 3.0, Some(held)).unwrap();
+        assert_eq!(TenantSpend::load(path).unwrap().spent("acme", 1), 3.0, "one snapshot: the bill, not bill + reservation");
+
+        std::fs::set_permissions(dir.path(), std::fs::Permissions::from_mode(0o500)).unwrap();
+        assert!(spend.record("acme", 1.0).is_err());
+        let free = spend.reserve("acme", 0.0, &roomy).err();
+        std::fs::set_permissions(dir.path(), std::fs::Permissions::from_mode(0o700)).unwrap();
+        assert_eq!(free, Some(Refusal::Unavailable), "not even a free hop dials on a dirty ledger");
+        assert!(spend.reserve("acme", 0.0, &roomy).is_ok(), "the retry flushes it");
     }
 
     #[test]
@@ -693,6 +741,7 @@ mod tests {
             provider_keys: BTreeMap::from([("deep".to_string(), "env:ACME_DEEP".to_string())]),
             budget: Budget { window_days: 1, warn_usd: 1.0, limit_usd: 1.0 },
             spend: Arc::new(TenantSpend::in_memory()),
+            stopped: Default::default(),
         });
         assert_eq!(health_key("deep"), "deep");
         scope(Some(tenant), async {

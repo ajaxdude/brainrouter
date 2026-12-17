@@ -171,8 +171,9 @@ pub struct MeterPlan {
     pub provider_id: String,
     /// The breaker this attempt reports to (a tenant's own for its BYO key).
     pub health_id: String,
-    /// The tenant whose spend this attempt accrues.
-    pub tenant: Option<(Arc<crate::tenants::TenantSpend>, String)>,
+    /// The tenant whose spend this attempt accrues, and the prompt
+    /// reservation its bill replaces.
+    pub tenant: Option<(Arc<crate::tenants::TenantSpend>, String, Arc<std::sync::Mutex<Option<crate::tenants::Reservation>>>)>,
     /// Dialed on the tenant's own key: not the operator's provider spend.
     pub byo: bool,
     pub price: Option<crate::providers::Price>,
@@ -2420,6 +2421,16 @@ impl Router {
         // A tenant's estimated prompt is on disk before the dial: a cancel,
         // timeout or crash after dispatch can never leave upstream work unbilled.
         let mut charge = PromptCharge(None);
+        let mut held = None;
+        if primary_error.is_none() {
+            if tenant.is_some() {
+                // A hop that cannot be dialed (e.g. its key is missing) is
+                // never reserved for.
+                if let Err(error) = self.adapter_for(&record).await {
+                    primary_error = Some(format!("provider `{}`: {error}", record.id));
+                }
+            }
+        }
         if primary_error.is_none() {
             if let Some(tenant) = tenant.as_ref() {
                 let bytes = serde_json::to_vec(&request).map(|v| v.len()).unwrap_or(0);
@@ -2427,6 +2438,9 @@ impl Router {
                 match tenant.spend.reserve(&tenant.id, cost, &tenant.budget) {
                     Ok(reservation) => charge = PromptCharge(Some((Arc::clone(tenant), reservation))),
                     Err(refusal) => {
+                        if refusal == crate::tenants::Refusal::BudgetExhausted {
+                            tenant.stopped.store(true, std::sync::atomic::Ordering::SeqCst);
+                        }
                         warn!(tenant = %tenant.id, refusal = refusal.kind(), "tenant hop not dialed");
                         primary_error = Some(format!("{}; refused before dispatch", refusal.message()));
                     }
@@ -2474,11 +2488,8 @@ impl Router {
                                 model_key = model;
                             }
                             // The reservation stands until the stream meter
-                            // (outside this wrapper) has billed the exchange.
-                            let stream: crate::provider::SseStream = match charge.0.take() {
-                                Some(held) => Box::pin(ReservedStream { inner: stream, charge: PromptCharge(Some(held)) }),
-                                None => stream,
-                            };
+                            // replaces it with the bill.
+                            held = charge.0.take().map(|(_, reservation)| reservation);
                             // Breaker success is reported when the stream
                             // completes (BudgetCaptureStream): a 200 that
                             // then stalls or drops is not a success.
@@ -2559,7 +2570,7 @@ impl Router {
                 provider_id: record.id.clone(),
                 health_id: crate::tenants::health_key(&record.id),
                 byo,
-                tenant: tenant.map(|t| (Arc::clone(&t.spend), t.id.clone())),
+                tenant: tenant.map(|t| (Arc::clone(&t.spend), t.id.clone(), Arc::new(std::sync::Mutex::new(held)))),
                 price,
                 request_bytes,
                 budget_mode: record.budget_mode,
@@ -4640,26 +4651,7 @@ impl PromptCharge {
     }
 }
 
-/// An accepted tenant stream that keeps its prompt reservation until it is
-/// dropped: the stream meter wrapping it bills in its own drop first, so a
-/// crash in between leaves the reservation, never nothing.
-struct ReservedStream {
-    inner: crate::provider::SseStream,
-    charge: PromptCharge,
-}
 
-impl futures_util::Stream for ReservedStream {
-    type Item = <crate::provider::SseStream as futures_util::Stream>::Item;
-    fn poll_next(mut self: std::pin::Pin<&mut Self>, cx: &mut std::task::Context<'_>) -> std::task::Poll<Option<Self::Item>> {
-        self.inner.as_mut().poll_next(cx)
-    }
-}
-
-impl Drop for ReservedStream {
-    fn drop(&mut self) {
-        self.charge.refund();
-    }
-}
 
 /// v2 L6 provider meter: accrue the provider's monthly spend and report the
 /// breaker for a mid-stream death. Usage tokens from the SSE `usage` frame
@@ -4803,8 +4795,9 @@ impl BudgetCaptureStream {
             ),
         };
         let cost = crate::provider_budget::cost_of(self.plan.price, input, output);
-        if let Some((spend, tenant)) = &self.plan.tenant {
-            if let Err(error) = spend.record(tenant, cost) {
+        if let Some((spend, tenant, held)) = &self.plan.tenant {
+            let reservation = held.lock().unwrap_or_else(|e| e.into_inner()).take();
+            if let Err(error) = spend.settle(tenant, cost, reservation) {
                 warn!(%tenant, %error, "tenant spend accrual failed");
             }
         }
