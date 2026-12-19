@@ -121,6 +121,9 @@ fn set_local_base(base: Option<String>) {
 /// (path, Authorization) of every fleet dial, for the tenant key tests.
 static AUTHS: Mutex<Vec<(String, String)>> = Mutex::new(Vec::new());
 
+/// Path, forwarded `max_tokens` and prompt length of every `/critic/` dial.
+static CRITIC_DIALS: Mutex<Vec<(String, Option<u64>, usize)>> = Mutex::new(Vec::new());
+
 /// Only `a_spent_primary_then_a_blip_on_the_member_is_retried` dials `/flaky`.
 static FLAKY_FAILED: AtomicBool = AtomicBool::new(false);
 
@@ -163,6 +166,10 @@ impl MockFleet {
                                         path.clone(),
                                         body["model"].as_str().unwrap_or_default().to_string(),
                                     ));
+                                    if path.contains("/critic/") {
+                                        let prompt = body["messages"][0]["content"].as_str().map_or(0, str::len);
+                                        CRITIC_DIALS.lock().unwrap().push((path.clone(), body["max_tokens"].as_u64(), prompt));
+                                    }
                                     let started = |model: &Value| {
                                         let chunk = json!({
                                             "id":"fb","model":model,
@@ -184,6 +191,10 @@ impl MockFleet {
                                         (403, error_body("API key expired or revoked", "permission_error"))
                                     } else if path.contains("/http402") {
                                         (402, error_body("Insufficient credit balance for this request", "billing_error"))
+                                    } else if path.contains("/cpuctx") {
+                                        // The CPU gateway's own refusal of a prompt that overflows its window.
+                                        (400, json!({"error":{"code":400,"type":"exceed_context_size_error","n_ctx":32768,"n_prompt_tokens":105689,
+                                            "message":"the request exceeds the available context size: at least 105689 prompt tokens, window 32768"}}).to_string())
                                     } else if path.contains("/http400") {
                                         // The request itself is refused: too long for the model.
                                         (400, error_body("This model's maximum context length is 32768 tokens", "invalid_request_error"))
@@ -4006,4 +4017,71 @@ async fn an_unavailable_cloud_still_reaches_cpu_and_every_failover_is_traced() {
     assert!(traced.contains(&expected), "{traced:#?}");
     let pimp = std::fs::read_to_string(brainrouter::provider::fault_inject::trace_path()).unwrap_or_default();
     assert!(!pimp.contains("synthetic-b30"), "the Pimp trace holds Pimp requests only");
+}
+
+/// The critic budget (about 100K prompt tokens, 32,768 output): Synthetic and
+/// DeepInfra can take it, the CPU-only peer (a 32,768-token window) cannot.
+/// An overloaded Synthetic fails over to DeepInfra, which gets the request
+/// whole (prompt and `max_tokens` unclamped) and serves, without waking the
+/// CPU engine. A CPU context refusal never ends a walk while a capable hop
+/// remains; as the last hop it ends the walk at once with the typed
+/// exhaustion naming that refusal.
+#[tokio::test]
+async fn a_critic_budget_request_reaches_a_capable_hop_and_the_cpu_refusal_never_blocks_one() {
+    isolate_user_state();
+    let prompt = "word ".repeat(100_000);
+    let critic = |model: &str| -> brainrouter::types::ChatCompletionRequest {
+        serde_json::from_value(json!({
+            "model": model, "stream": true, "max_tokens": 32768,
+            "messages": [{"role": "user", "content": prompt}]
+        }))
+        .unwrap()
+    };
+    let dials = |case: &str| -> Vec<(String, Option<u64>, usize)> {
+        CRITIC_DIALS.lock().unwrap().iter().filter(|(path, _, _)| path.starts_with(&format!("/critic/{case}/"))).cloned().collect()
+    };
+    // (case, Synthetic, DeepInfra, CPU, chain after Synthetic, serving provider)
+    let cases = [
+        ("overloaded", "http500", "deep", "cpuctx", vec!["cloud/deepinfra/deepseek", "cloud/cpu/cpu-review"], Some("deepinfra")),
+        ("cpu-mid", "down", "deep", "cpuctx", vec!["cloud/cpu/cpu-review", "cloud/deepinfra/deepseek"], Some("deepinfra")),
+        ("cpu-last", "down", "limited", "cpuctx", vec!["cloud/deepinfra/deepseek", "cloud/cpu/cpu-review"], None),
+    ];
+    for (case, syn, deep, cpu, chain, served) in cases {
+        let fleet = MockFleet::start().await;
+        let mut synthetic = record("synthetic", format!("{}/critic/{case}/{syn}/v1", fleet.url));
+        synthetic.kind = ProviderKind::Manifest;
+        synthetic.auto = true;
+        let providers = Arc::new(ProviderStore::in_memory_with(vec![
+            synthetic,
+            record("deepinfra", format!("{}/critic/{case}/{deep}/v1", fleet.url)),
+            record_with("cpu", format!("{}/critic/{case}/{cpu}/v1", fleet.url), true),
+        ]));
+        set_local_base(Some(format!("{}/critic/{case}/local/v1", fleet.url)));
+        let mut router = build_router(&fleet.url, Arc::new(RoleCardStore::memory(Default::default())), Arc::new(HealthTracker::new()), providers);
+        set_local_base(None);
+        let mut policy = deployed_cloud_policy();
+        policy.fallback_chain = chain.iter().map(|hop| hop.to_string()).collect();
+        router.install_cloud_chat(policy);
+        let started = std::time::Instant::now();
+        let result = router.route_tagged_role(critic("cloud"), None, String::new(), "test".into(), "main").await;
+        let elapsed = started.elapsed();
+        let seen = dials(case);
+        let paths: Vec<&str> = seen.iter().map(|(path, _, _)| path.rsplit_once("/v1/").map_or("", |(base, _)| base.rsplit('/').next().unwrap())).collect();
+        assert!(seen.iter().all(|(_, max, len)| *max == Some(32768) && *len == prompt.len()), "{case}: every hop gets the request whole: {seen:?}");
+        match served {
+            Some(provider) => {
+                let (_, info) = result.unwrap_or_else(|error| panic!("{case}: {error:#}"));
+                assert_eq!(served_provider(&info).as_deref(), Some(provider), "{case}");
+                let expected: &[&str] = if case == "overloaded" { &[syn, deep] } else { &[syn, cpu, deep] };
+                assert_eq!(paths, expected, "{case}: each hop dialed once, in order, never local");
+            }
+            None => {
+                let error = result.err().expect("no capable hop is left");
+                let exhausted = error.downcast_ref::<brainrouter::router::CloudChatExhausted>().expect("typed exhaustion");
+                assert_eq!(paths, [syn, deep, cpu], "{case}");
+                assert!(exhausted.hops[2].1.contains("exceed_context_size_error"), "{case}: {error:#}");
+                assert!(elapsed < std::time::Duration::from_secs(10), "{case}: the refusal ends the walk at once ({elapsed:?})");
+            }
+        }
+    }
 }
