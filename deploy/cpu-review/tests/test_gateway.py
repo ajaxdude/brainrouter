@@ -1,5 +1,5 @@
 """Tests for cpu-review-gateway.py against a fake engine and fake systemd."""
-import http.client, json, os, socket, subprocess, sys, tempfile, time, unittest
+import http.client, json, os, socket, struct, subprocess, sys, tempfile, time, unittest
 HERE = os.path.dirname(os.path.abspath(__file__))
 FAKE = [sys.executable, os.path.join(HERE, "fake_systemd.py")]
 
@@ -13,6 +13,24 @@ def meminfo(path, avail_gib):
 def sparse(path, gib):
     with open(path, "wb") as f:
         f.truncate(int(gib * 2**30))
+
+TEMPLATE = "{% for m in messages %}<|im_start|>{{ m.role }}\n{{ m.content }}<|im_end|>\n{% endfor %}"
+TEMPLATE_SHA = __import__("hashlib").sha256(TEMPLATE.encode()).hexdigest()
+
+def gguf(path, pre, tokens, template=TEMPLATE, extra=(), arch="qwen3next", tok_model="gpt2"):
+    """A tiny GGUF carrying only tokenizer metadata: tokens as (text, type)."""
+    def string(t):
+        b = t.encode(); return struct.pack("<Q", len(b)) + b
+    kvs = [("general.architecture", 8, string(arch)), ("tokenizer.ggml.model", 8, string(tok_model)), ("tokenizer.ggml.pre", 8, string(pre)),
+           ("tokenizer.ggml.tokens", 9, struct.pack("<IQ", 8, len(tokens)) + b"".join(string(t) for t, _ in tokens)),
+           ("tokenizer.ggml.token_type", 9, struct.pack("<IQ", 5, len(tokens)) + b"".join(struct.pack("<i", k) for _, k in tokens)),
+           ("tokenizer.chat_template", 8, string(template))] + [(k, t, v(string)) for k, t, v in extra]
+    with open(path, "wb") as f:
+        f.write(b"GGUF" + struct.pack("<IQQ", 3, 0, len(kvs)))
+        for key, kind, value in kvs:
+            f.write(string(key) + struct.pack("<I", kind) + value)
+
+QWEN_TOKENS = [("a", 1), ("<|fim_prefix|>", 1), ("<|im_start|>", 3), ("<|im_end|>", 3), ("<tool_call>", 4), ("<|object_ref_start|>", 3)]
 
 class Gateway(unittest.TestCase):
     def setUp(self):
@@ -28,8 +46,9 @@ class Gateway(unittest.TestCase):
                "systemctl": FAKE, "systemd_run": FAKE + ["run"],
                "models": [{"alias": "big-model", "path": os.path.join(self.tmp, "big.gguf"), "kv_gib": 1},
                           {"alias": "small-model", "path": os.path.join(self.tmp, "small.gguf"), "kv_gib": 1}]}
+        self.prepare(cfg)
         cfg_path = os.path.join(self.tmp, "config.json"); json.dump(cfg, open(cfg_path, "w"))
-        self.env = dict(os.environ, CPU_REVIEW_CONFIG=cfg_path, FAKE_STATE=self.tmp)
+        self.env = dict(os.environ, CPU_REVIEW_CONFIG=cfg_path, FAKE_STATE=self.tmp, **getattr(self, "extra_env", {}))
         self.proc = subprocess.Popen([sys.executable, os.path.join(HERE, "..", "cpu-review-gateway.py")], env=self.env,
                                      stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
         for _ in range(100):
@@ -37,6 +56,9 @@ class Gateway(unittest.TestCase):
                 socket.create_connection(("127.0.0.1", self.gw), 0.1).close(); break
             except OSError:
                 time.sleep(0.05)
+
+    def prepare(self, cfg):
+        pass
 
     def tearDown(self):
         subprocess.run(FAKE + ["stop", "x"], env=self.env)
@@ -264,12 +286,425 @@ class Install(unittest.TestCase):
 class Config(unittest.TestCase):
     def test_reserved_engine_flags_are_rejected(self):
         for flag in ["--mlock", "-ngl", "--n-gpu-layers=99", "--device", "--split-mode", "-ot",
-                     "--rpc", "--model-draft", "-ngld", "--gpu-layers-draft=99", "--device-draft"]:
+                     "--rpc", "--model-draft", "-ngld", "--gpu-layers-draft=99", "--device-draft", "--ctx_size=65536"]:
             tmp = tempfile.mkdtemp(); cfg = os.path.join(tmp, "c.json")
             json.dump({"server_bin": "x", "models": [{"alias": "m", "path": "p", "args": [flag]}]}, open(cfg, "w"))
             run = subprocess.run([sys.executable, os.path.join(HERE, "..", "cpu-review-gateway.py")],
                                  env=dict(os.environ, CPU_REVIEW_CONFIG=cfg), capture_output=True, text=True, timeout=10)
             self.assertNotEqual(run.returncode, 0, flag); self.assertIn(flag, run.stderr)
+
+
+
+
+class Window(unittest.TestCase):
+    """Both models pre-tokenize as qwen2: a prompt that surely fills the
+    window gets the engine's context 400 at once, with no engine started."""
+    pre = "qwen2"
+    setUp, tearDown, calls, starts, request = Gateway.setUp, Gateway.tearDown, Gateway.calls, Gateway.starts, Gateway.request
+
+    template, ctx, small_tokens, extra, arch = TEMPLATE, 256, QWEN_TOKENS, (), "qwen3next"
+
+    def prepare(self, cfg):
+        gguf(os.path.join(self.tmp, "big.gguf"), self.pre, QWEN_TOKENS, self.template)
+        gguf(os.path.join(self.tmp, "small.gguf"), self.pre, self.small_tokens, self.template, self.extra, self.arch)
+        cfg["ctx"] = self.ctx
+        cfg["verified_templates"] = [TEMPLATE_SHA]
+
+    def stop_engine(self):
+        subprocess.run(FAKE + ["stop", "x"], env=self.env)
+
+    def send(self, *texts):
+        messages = [{"role": "user", "content": t} for t in texts]
+        return self.request("POST", "/v1/chat/completions", {"model": "x", "stream": True, "messages": messages})
+
+    def test_a_prompt_that_fills_the_window_is_refused_without_a_load(self):
+        status, _, body = self.send(" word" * 400 + " end")
+        self.assertEqual(status, 400, body)
+        err = json.loads(body)["error"]
+        self.assertEqual((err["type"], err["n_ctx"], err["n_prompt_tokens"]), ("exceed_context_size_error", self.ctx, 400))
+        self.assertEqual(self.starts(), [])
+        self.assertEqual(json.loads(self.request("GET", "/status")[2])["window_check"], True)
+
+    def test_a_running_engine_decides_for_itself(self):
+        self.assertEqual(self.send(" word" * 10)[0], 200)  # an engine is now up
+        status, served, _ = self.send(" word" * 400 + " end")
+        self.assertEqual((status, served), (200, "big-model"))
+
+    def test_an_engine_systemd_cannot_vouch_for_is_not_bypassed(self):
+        self.assertEqual(self.send(" word" * 10)[0], 200)  # an engine is now up
+        open(os.path.join(self.tmp, "systemd_broken"), "w").close()
+        try:
+            status, served, _ = self.send(" word" * 400 + " end")
+            self.assertEqual((status, served), (200, "big-model"))
+        finally:
+            os.remove(os.path.join(self.tmp, "systemd_broken"))
+
+    def test_a_model_file_replaced_since_startup_is_not_trusted(self):
+        path = os.path.join(self.tmp, "big.gguf")
+        gguf(path + ".new", self.pre, QWEN_TOKENS, "{{ 'x' }}")
+        os.replace(path + ".new", path)
+        _, _, body = self.send(" word" * 400 + " end")
+        self.assertNotIn("exceed_context_size_error", body)
+
+    def test_a_memory_refusal_comes_first(self):
+        meminfo(self.meminfo, 1)
+        status, _, body = self.send(" word" * 400 + " end")
+        self.assertEqual(status, 503, body); self.assertNotIn("exceed_context_size_error", body)
+
+    def test_a_block_set_during_the_stop_check_still_wins(self):
+        open(os.path.join(self.tmp, "block_on_show"), "w").write("GPU window")
+        status, _, body = self.send(" word" * 400 + " end")
+        self.assertEqual(status, 503, body); self.assertIn("GPU window", body)
+        self.assertEqual(self.starts(), [])
+
+    def test_a_block_set_during_the_stop_check_wins_even_unsure(self):
+        os.remove(os.path.join(self.tmp, "small.gguf"))  # changed since startup: not sure
+        open(os.path.join(self.tmp, "block_on_show"), "w").write("GPU window")
+        status, _, body = self.send(" word" * 400 + " end")
+        self.assertEqual(status, 503, body); self.assertIn("GPU window", body)
+        self.assertEqual(self.starts(), [])
+
+    def test_an_operator_block_comes_first(self):
+        open(self.block, "w").write("GPU window")
+        status, _, body = self.send(" word" * 400 + " end")
+        self.assertEqual(status, 503, body); self.assertIn("GPU window", body)
+
+    def test_an_engine_starting_up_decides_for_itself(self):
+        open(os.path.join(self.tmp, "systemd_activating"), "w").close()
+        try:
+            _, _, body = self.send(" word" * 400 + " end")
+            self.assertNotIn("exceed_context_size_error", body)
+        finally:
+            os.remove(os.path.join(self.tmp, "systemd_activating"))
+
+    def test_a_scalar_messages_value_still_gets_an_answer(self):
+        # The window check lets it through (the block then answers, not a crash).
+        open(self.block, "w").write("test")
+        status, _, body = self.request("POST", "/v1/chat/completions", {"model": "x", "messages": 1})
+        self.assertEqual(status, 503, body)
+
+    def test_a_prompt_that_may_fit_reaches_the_engine(self):
+        # 256 floor tokens may fit: the engine pads its window up to a multiple of 256.
+        status, served, _ = self.send(" word" * 256)
+        self.assertEqual((status, served), (200, "big-model"))
+
+    def test_only_a_plain_chat_request_is_checked(self):
+        msgs = [{"role": "user", "content": " word" * 400 + " end"}]
+        for path, extra in [("/v1/completions", {"prompt": "hi"}),
+                            ("/v1/chat/completions", {"chat_template_kwargs": {"messages": []}})]:
+            status, _, body = self.request("POST", path, dict({"model": "x", "messages": msgs}, **extra))
+            self.assertEqual(status, 200, (path, body))
+            self.stop_engine()
+
+    def test_the_floor_counts_only_what_must_be_a_token(self):
+        cases = [
+            ("<|im_start|>" * 300, 0),                    # special tokens are split out first
+            ("<|object_ref_start|>" * 300, 0),            # none of their inner runs count
+            ("x " + "1" * 300 + " y", 300),                 # every digit is a token
+            ("é" + " ab" * 300 + "é", 299),                # a run touching non-ASCII is not counted
+            ("start" + " ab" * 300, 299),                  # nor one at the text's edge
+            ("I'm" * 300, 299),                            # "'m" is a pre-token of its own
+            (" <|fim_prefix|>" * 300 + " ", 0),          # a normal vocab entry the engine may promote to special
+        ]
+        for text, floor in cases:
+            status, _, body = self.send(text)
+            if floor > 256:
+                self.assertEqual(status, 400, text[:20])
+                self.assertEqual(json.loads(body)["error"]["n_prompt_tokens"], floor, text[:20])
+            else:
+                self.assertEqual(status, 200, text[:20])
+                self.stop_engine()
+        # Floors add up over messages.
+        status, _, body = self.send(" ab" * 150 + " ", " ab" * 150 + " ")
+        self.assertEqual((status, json.loads(body)["error"]["n_prompt_tokens"]), (400, 300))
+
+
+class WindowOtherTokenizer(Window):
+    """A model whose pre-tokenizer is not verified: nothing is refused here."""
+    pre = "llama-bpe"
+
+    def test_a_prompt_that_fills_the_window_is_refused_without_a_load(self):
+        status, served, _ = self.send(" word" * 400 + " end")
+        self.assertEqual((status, served), (200, "big-model"))
+        self.assertEqual(json.loads(self.request("GET", "/status")[2])["window_check"], False)
+
+    def test_the_floor_counts_only_what_must_be_a_token(self):
+        pass
+
+    def test_a_block_set_during_the_stop_check_still_wins(self):
+        pass  # no stop check without the window check
+
+    def test_a_block_set_during_the_stop_check_wins_even_unsure(self):
+        pass
+
+
+class WindowUnverifiedTemplate(WindowOtherTokenizer):
+    """A qwen2 model whose chat template is not verified: nothing refused."""
+    pre, template = "qwen2", "{{ messages[-1].content }}"
+
+
+class WindowNativeContext(WindowOtherTokenizer):
+    """`ctx: 0` (the model's native window, unknown here): nothing refused."""
+    pre, ctx = "qwen2", 0
+
+    def test_a_prompt_that_fills_the_window_is_refused_without_a_load(self):
+        status, served, _ = self.send(" word" * 400 + " end")
+        self.assertEqual((status, served), (200, "big-model"))
+        st = json.loads(self.request("GET", "/status")[2])
+        self.assertEqual((st["window_check"], st["ctx"]), (False, 0))
+
+
+class WindowPerModelSpecials(Window):
+    """Each model's floor uses its own special tokens: text that is a special
+    token only for one model is still counted for the other, and the request
+    is refused only when every model's floor fills the window."""
+    small_tokens = QWEN_TOKENS + [("<SPECIAL>", 4)]
+
+    def test_the_floor_counts_only_what_must_be_a_token(self):
+        # big: 300 runs ("ab", "SPECIAL"); small: 150 ("<SPECIAL>" is one token). The lower decides.
+        status, _, body = self.send(" ab <SPECIAL>" * 150 + " ")
+        self.assertEqual(status, 200, body)
+        self.stop_engine()
+        # big: 450 runs; small: 300. Both fill the window: refused with the lower.
+        status, _, body = self.send(" ab cd <SPECIAL>" * 150 + " ")
+        self.assertEqual((status, json.loads(body)["error"]["n_prompt_tokens"]), (400, 300), body)
+
+
+class WindowUnalignedContext(Window):
+    """`ctx: 200` runs as a 256-token window (padded): same refusals as 256."""
+    ctx = 200
+
+
+class MalformedGguf(unittest.TestCase):
+    """A GGUF with absurd lengths only disables the check; the gateway serves."""
+    setUp, tearDown, calls, starts, request = Gateway.setUp, Gateway.tearDown, Gateway.calls, Gateway.starts, Gateway.request
+
+    def prepare(self, cfg):
+        with open(os.path.join(self.tmp, "big.gguf"), "wb") as f:
+            f.write(b"GGUF" + struct.pack("<IQQ", 3, 0, 1) + struct.pack("<Q", 2**64 - 1))
+        # The other model is eligible on its own: only the malformed one turns the check off.
+        gguf(os.path.join(self.tmp, "small.gguf"), "qwen2", QWEN_TOKENS)
+        cfg["ctx"] = 64
+        cfg["verified_templates"] = [TEMPLATE_SHA]
+
+    def test_serves_with_the_check_off(self):
+        self.assertEqual(self.request("GET", "/health")[0], 200)
+        st = json.loads(self.request("GET", "/status")[2])
+        self.assertFalse(st["window_check"])
+
+
+class MalformedHugeArray(MalformedGguf):
+    """A discarded array claiming 2**40 strings never allocates: the 64 MiB budget stops it."""
+
+    def prepare(self, cfg):
+        with open(os.path.join(self.tmp, "big.gguf"), "wb") as f:
+            key = b"general.junk"
+            f.write(b"GGUF" + struct.pack("<IQQ", 3, 0, 1) + struct.pack("<Q", len(key)) + key
+                    + struct.pack("<I", 9) + struct.pack("<IQ", 8, 2**40) + struct.pack("<Q", 2**30) * 100)
+        gguf(os.path.join(self.tmp, "small.gguf"), "qwen2", QWEN_TOKENS)
+        cfg["ctx"] = 64
+        cfg["verified_templates"] = [TEMPLATE_SHA]
+
+
+class WindowSpecialAcrossEdges(WindowOtherTokenizer):
+    """A special token that is not a plain `<...>` could span a content edge
+    in the rendered prompt: such a model is not checked."""
+    pre, small_tokens = "qwen2", QWEN_TOKENS + [("\n" + "1" * 70, 4)]
+
+
+
+class WindowToolUseTemplate(WindowOtherTokenizer):
+    """A named template (`.tool_use`) the engine may pick per request is not verified: not checked."""
+    pre, extra = "qwen2", [("tokenizer.chat_template.tool_use", 8, lambda string: string("{{ tools }}"))]
+
+
+class WindowContextShiftArchitecture(WindowOtherTokenizer):
+    """A non-recurrent model may shift context instead of refusing: not checked."""
+    pre, arch = "qwen2", "qwen3"
+
+
+class WindowTemplateFlagSpelling(WindowOtherTokenizer):
+    """`--chat_template` is `--chat-template` to the engine: the model is not checked."""
+    pre = "qwen2"
+
+    def prepare(self, cfg):
+        Window.prepare(self, cfg)
+        cfg["models"][0]["args"] = ["--chat_template=chatml"]
+
+
+class WindowOtherTokenizerModel(WindowOtherTokenizer):
+    """`pre: qwen2` only applies to the BPE (`gpt2`) tokenizer: another model type is not checked."""
+    pre = "qwen2"
+
+    def prepare(self, cfg):
+        Window.prepare(self, cfg)
+        gguf(os.path.join(self.tmp, "small.gguf"), "qwen2", QWEN_TOKENS, tok_model="llama")
+
+
+class WindowEngineArgs(WindowOtherTokenizer):
+    """Any extra engine arg (e.g. `-okv`, `--hf-repo`) could change what is checked: not checked."""
+    pre = "qwen2"
+
+    def prepare(self, cfg):
+        Window.prepare(self, cfg)
+        cfg["models"][0]["args"] = ["--no-warmup"]
+
+
+class EngineEnv(Gateway):
+    """LLAMA_ARG_* (from the user manager or a unit drop-in) never reaches the
+    engine: it could set reserved flags or swap the model or template."""
+    extra_env = {"LLAMA_ARG_HF_REPO": "x/y", "LLAMA_ARG_N_GPU_LAYERS": "99"}
+
+    def test_the_engine_gets_no_engine_args_from_its_environment(self):
+        self.assertEqual(self.request("POST", "/v1/chat/completions",
+                                      {"model": "x", "messages": [{"role": "user", "content": "hi"}]})[0], 200)
+        self.assertEqual(open(os.path.join(self.tmp, "engine_env")).read(), "")
+
+
+class WindowSlowProbe(unittest.TestCase):
+    """An inconclusive overflow probe leaves the launch as fresh as today's."""
+    setUp, tearDown, calls, starts, request = Gateway.setUp, Gateway.tearDown, Gateway.calls, Gateway.starts, Gateway.request
+    send = Window.send
+    pre, template, ctx, small_tokens, extra, arch = Window.pre, Window.template, Window.ctx, Window.small_tokens, Window.extra, Window.arch
+
+    def prepare(self, cfg):
+        Window.prepare(self, cfg)
+        cfg["ready_secs"] = 2
+
+    def test_the_launch_gets_its_full_readiness_time(self):
+        os.remove(os.path.join(self.tmp, "small.gguf"))  # changed since startup: unsure
+        open(os.path.join(self.tmp, "show_delay"), "w").write("2.5")
+        status, served, _ = self.send(" word" * 400 + " end")
+        self.assertEqual((status, served), (200, "big-model"))
+
+
+    def test_admission_after_the_probe_is_fresh(self):
+        os.utime(os.path.join(self.tmp, "small.gguf"), (1, 1))  # changed since startup: unsure
+        meminfo(os.path.join(self.tmp, "meminfo_on_show"), 5)  # neither model fits any more
+        status, _, body = self.send(" word" * 400 + " end")
+        self.assertEqual(status, 503, body); self.assertIn("MemAvailable", body)
+        self.assertEqual(self.starts(), [])
+
+
+class WindowRelativePath(WindowOtherTokenizer):
+    """A relative model path could open another file in the engine's unit: not checked."""
+    pre = "qwen2"
+
+    def prepare(self, cfg):
+        Window.prepare(self, cfg)
+        cfg["models"][1]["path"] = os.path.relpath(cfg["models"][1]["path"])
+
+
+class EngineRelativeBin(Gateway):
+    """A relative `server_bin` is the gateway's, not the unit's working directory's."""
+
+    def prepare(self, cfg):
+        cfg["server_bin"] = os.path.join(".", os.path.relpath(os.path.join(HERE, "fake_engine.py")))
+
+    def test_the_engine_launches(self):
+        status, served, _ = self.request("POST", "/v1/chat/completions",
+                                         {"model": "x", "messages": [{"role": "user", "content": "hi"}]})
+        self.assertEqual((status, served), (200, "big-model"))
+
+
+class EngineBinResolution(unittest.TestCase):
+    """server_bin resolves as systemd-run resolves it: `..` kept as written,
+    systemd's default search path when PATH is unset."""
+
+    def test_resolution(self):
+        import importlib.util
+        tmp = tempfile.mkdtemp(); cfg = os.path.join(tmp, "c.json")
+        json.dump({"server_bin": "x", "models": []}, open(cfg, "w"))
+        old = dict(os.environ)
+        try:
+            os.environ["CPU_REVIEW_CONFIG"] = cfg
+            spec = importlib.util.spec_from_file_location("gw", os.path.join(HERE, "..", "cpu-review-gateway.py"))
+            gw = importlib.util.module_from_spec(spec); spec.loader.exec_module(gw)
+            gw.SERVER_BIN = "/var/../bin/sh"
+            self.assertEqual(gw.engine_bin(), "/var/../bin/sh")
+            gw.SERVER_BIN = "a/../b"
+            self.assertEqual(gw.engine_bin(), os.getcwd() + "/a/../b")
+            gw.SERVER_BIN = "env"
+            os.environ.pop("PATH")
+            self.assertTrue(gw.engine_bin().startswith("/usr/"), gw.engine_bin())
+        finally:
+            os.environ.clear(); os.environ.update(old)
+
+
+class OverflowDecision(unittest.TestCase):
+    """The block and the model files are checked again right before the 400:
+    a change while admission ran is not missed."""
+
+    def setUp(self):
+        import importlib.util
+        self.tmp = tempfile.mkdtemp(); cfg = os.path.join(self.tmp, "c.json")
+        self.model = os.path.join(self.tmp, "m.gguf"); gguf(self.model, "qwen2", QWEN_TOKENS)
+        self.block = os.path.join(self.tmp, "block")
+        json.dump({"server_bin": "x", "block_file": self.block, "verified_templates": [TEMPLATE_SHA],
+                   "models": [{"alias": "m", "path": self.model, "kv_gib": 1}]}, open(cfg, "w"))
+        old = os.environ.get("CPU_REVIEW_CONFIG")
+        os.environ["CPU_REVIEW_CONFIG"] = cfg
+        try:
+            spec = importlib.util.spec_from_file_location("gw", os.path.join(HERE, "..", "cpu-review-gateway.py"))
+            self.gw = gw = importlib.util.module_from_spec(spec); spec.loader.exec_module(gw)
+        finally:
+            os.environ.pop("CPU_REVIEW_CONFIG") if old is None else os.environ.update(CPU_REVIEW_CONFIG=old)
+        self.assertTrue(gw.WINDOW_CHECK)
+        gw.engine_alias = lambda: None
+        gw.unit_active = lambda: False
+        gw.engine_stopped = lambda: (True, "")
+        gw.start_engine = lambda model: self.fail("no launch expected")
+
+    def admitting(self, meanwhile):
+        real = self.gw.admission
+        def admission(every=False):
+            meanwhile()
+            return real(every)
+        self.gw.admission = admission
+        self.gw.mem_available_gib = lambda: 64.0
+
+    def test_untouched_it_refuses(self):
+        self.admitting(lambda: None)
+        self.assertIs(self.gw.ensure_engine(True)[1], self.gw.OVERFLOW)
+
+    def test_a_block_set_meanwhile_wins(self):
+        self.admitting(lambda: open(self.block, "w").write("GPU window"))
+        self.assertIn("GPU window", self.gw.ensure_engine(True)[1])
+
+    def test_a_model_replaced_meanwhile_is_not_judged(self):
+        self.gw.start_engine = lambda model: (1, "launched")
+        self.admitting(lambda: os.utime(self.model, (1, 1)))
+        self.assertIn("failed to launch: launched", self.gw.ensure_engine(True)[1])
+
+
+BARE_BIN = tempfile.mkdtemp()
+os.symlink(os.path.join(HERE, "fake_engine.py"), os.path.join(BARE_BIN, "fake-llama-server"))
+
+
+class EngineBareName(Gateway):
+    """A bare `server_bin` is found on PATH, as systemd-run finds it."""
+    extra_env = {"PATH": BARE_BIN + os.pathsep + os.environ.get("PATH", "")}
+
+    def prepare(self, cfg):
+        cfg["server_bin"] = "fake-llama-server"
+
+    def test_the_engine_launches(self):
+        open(os.path.join(self.tmp, "unit_path"), "w").write("/usr/bin:/bin")
+        status, served, _ = self.request("POST", "/v1/chat/completions",
+                                         {"model": "x", "messages": [{"role": "user", "content": "hi"}]})
+        self.assertEqual((status, served), (200, "big-model"))
+
+
+class MalformedTokenEntries(MalformedGguf):
+    """Token entries that are not strings only disable the check."""
+
+    def prepare(self, cfg):
+        nested = lambda string: struct.pack("<IQ", 9, len(QWEN_TOKENS)) + b"".join(
+            struct.pack("<IQ", 8, 1) + string(t) for t, _ in QWEN_TOKENS)
+        gguf(os.path.join(self.tmp, "big.gguf"), "qwen2", QWEN_TOKENS, extra=[("tokenizer.ggml.tokens", 9, nested)])
+        gguf(os.path.join(self.tmp, "small.gguf"), "qwen2", QWEN_TOKENS)
+        cfg["ctx"] = 64
+        cfg["verified_templates"] = [TEMPLATE_SHA]
 
 
 if __name__ == "__main__":

@@ -4,6 +4,8 @@ import http.server, json, os, sys, time
 argv = sys.argv
 PORT = int(argv[argv.index("--port") + 1]); ALIAS = argv[argv.index("--alias") + 1]
 LOAD = float(os.environ.get("FAKE_LOAD_SECS", "1")); born = time.time()
+if "FAKE_STATE" in os.environ:  # what engine args the environment still carries
+    open(os.path.join(os.environ["FAKE_STATE"], "engine_env"), "w").write(" ".join(k for k in os.environ if k.startswith("LLAMA_ARG_")))
 class H(http.server.BaseHTTPRequestHandler):
     protocol_version = "HTTP/1.1"
     def log_message(self, *a): pass

@@ -14,6 +14,21 @@ actually answered, which the gateway sets.
   gets a clear 503 and nothing loads. `GET /status` shows the same decision
   without starting anything: blocked, serving, the model a request would
   start, or the MemAvailable refusal with each model's need.
+  A chat request whose prompt surely cannot fit the engine's window (`ctx`,
+  32768, padded up to a multiple of 256) gets the engine's own context 400
+  (`exceed_context_size_error`) instead of a cold load. "Surely" is a lower
+  bound on its tokens (every `<...>` vocab entry split out, then every ASCII
+  digit and every ASCII letter run between ASCII non-letters), used only when
+  every configured model is a `qwen3next` GGUF (recurrent: no context shift)
+  with the BPE `qwen2` tokenizer, a chat template verified to render each
+  message's content (the live Qwen3-Coder-Next ones; add another's sha256 to
+  `verified_templates` after checking it), no named templates and no extra
+  `args`, and `ctx` is a positive integer. It is skipped for
+  `chat_template_kwargs`, while an operator block is set, while the engine
+  is up or starting, or once a model file has changed since the gateway
+  started. `/status` shows `ctx` and `window_check`. The engine is started
+  without any `LLAMA_ARG_*` environment variables (engine args are the
+  gateway's to set).
 - **Engine**: llama-server, CPU-only, run as the transient unit
   `cpu-review-llm` via `systemd-run --user`. It uses mmap, never `--mlock`, and
   runs with `--parallel 1` and `-ngl 0`; a model's `args` may not set GPU placement

@@ -17,10 +17,12 @@ here. The gateway itself is tiny and always on:
 - An idle reaper stops the engine after `idle_secs` without requests.
 - GET /status shows, without starting anything, what a request would get
   now: blocked, serving, or which model fits MemAvailable (or why none does).
+- A prompt that surely cannot fit the engine's window (`ctx`) gets the
+  engine's own context 400 at once, without a load: see prompt_floor().
 
 Config: JSON at $CPU_REVIEW_CONFIG (default ~/.config/cpu-review/config.json).
 """
-import http.client, http.server, json, os, re, select, socket, socketserver, subprocess, tempfile, threading, time
+import hashlib, shutil, sys, http.client, http.server, json, os, re, select, socket, socketserver, struct, subprocess, tempfile, threading, time
 
 CONFIG_PATH = os.path.expanduser(os.environ.get("CPU_REVIEW_CONFIG", "~/.config/cpu-review/config.json"))
 CFG = json.load(open(CONFIG_PATH))
@@ -30,6 +32,8 @@ UNIT = CFG.get("unit", "cpu-review-llm")
 SERVER_BIN = os.path.expanduser(CFG["server_bin"])
 THREADS = str(CFG.get("threads", 16))
 CTX = str(CFG.get("ctx", 32768))
+# The window prompts are checked against: a positive integer, else unknown (0).
+WINDOW = CFG["ctx"] if type(CFG.get("ctx")) is int and CFG["ctx"] > 0 else (32768 if "ctx" not in CFG else 0)
 FLOOR_GIB = float(CFG.get("floor_gib", 8))
 IDLE_SECS = float(CFG.get("idle_secs", 600))
 READY_SECS = float(CFG.get("ready_secs", 300))
@@ -45,8 +49,16 @@ RESERVED_FLAGS = {"-m", "--model", "-c", "--ctx-size", "--mlock", "--no-mmap", "
                   "-mg", "--main-gpu", "-sm", "--split-mode", "-ot", "--override-tensor", "--rpc",
                   "-md", "--model-draft", "-ngld", "--gpu-layers-draft", "--n-gpu-layers-draft",
                   "-devd", "--device-draft"}
+
+
+def flag(arg):
+    """An engine argument's option name, as the engine reads it (`--a_b` is `--a-b`)."""
+    name = arg.split("=")[0]
+    return name.replace("_", "-") if name.startswith("--") else name
+
+
 for _model in MODELS:
-    _bad = [a for a in _model.get("args", []) if a.split("=")[0] in RESERVED_FLAGS]
+    _bad = [a for a in _model.get("args", []) if flag(a) in RESERVED_FLAGS]
     if _bad:
         raise SystemExit(f"model {_model['alias']}: args may not set {_bad}")
 # Relative paths are under $HOME, as for the installer.
@@ -63,6 +75,179 @@ last_used = time.time()
 
 def log(msg):
     print(time.strftime("%I:%M:%S %p"), msg, flush=True)
+
+
+GGUF_SIZES = {0: 1, 1: 1, 2: 2, 3: 2, 4: 4, 5: 4, 6: 4, 7: 1, 10: 8, 11: 8, 12: 8}
+GGUF_WANTED = ("general.architecture", "tokenizer.ggml.model", "tokenizer.ggml.pre", "tokenizer.ggml.tokens", "tokenizer.ggml.token_type", "tokenizer.chat_template")
+# Chat templates (sha256) checked to render every message's string content
+# verbatim, apart from trimming whitespace: the live Qwen3-Coder-Next GGUFs'.
+# shortcut: an allowlist; a new model's template needs the same check, then its hash in config `verified_templates`.
+VERIFIED_TEMPLATES = set(CFG.get("verified_templates", [])) | {
+    "0b5c439b5b14126c0ae8b14ca93240c3cef1e7e29d684102b07f10727523dbdb",  # Qwen3-Coder-Next-IQ4_KSS
+    "7fe136834ecf141f590ea2cd9f07a030bf92436520f5f031d7f6a97d13d22b05",  # Qwen3-Coder-Next-UD-IQ3_XXS
+}
+
+
+def gguf_tokenizer(path):
+    """{key: value} for GGUF_WANTED from a GGUF's metadata, or None when it
+    is not a well-formed GGUF carrying all of them within a 64 MiB budget."""
+    budget = [64 << 20]  # bytes of metadata read or kept, in all
+
+    try:
+        with open(path, "rb") as f:
+            def read(n):
+                budget[0] -= n
+                if budget[0] < 0:
+                    raise ValueError("GGUF metadata too large")
+                raw = f.read(n)
+                if len(raw) != n:
+                    raise ValueError("GGUF metadata truncated")
+                return raw
+
+            if read(4) != b"GGUF":
+                return None
+            version, = struct.unpack("<I", read(4))
+            _, n_kv = struct.unpack("<QQ", read(16))
+            if version < 2:
+                return None
+
+            def string(keep):
+                n, = struct.unpack("<Q", read(8))
+                if keep:
+                    return read(n).decode("utf-8", "replace")
+                budget[0] -= n
+                if budget[0] < 0:
+                    raise ValueError("GGUF metadata too large")
+                f.seek(n, 1)
+                return None
+
+            def value(t, keep):
+                if t in GGUF_SIZES:
+                    raw = read(GGUF_SIZES[t])
+                    return struct.unpack("<i", raw)[0] if keep and t == 5 else None
+                if t == 8:
+                    return string(keep)
+                if t == 9:
+                    et, n = struct.unpack("<IQ", read(12))
+                    if not keep and et in GGUF_SIZES:
+                        budget[0] -= GGUF_SIZES[et] * n
+                        if budget[0] < 0:
+                            raise ValueError("GGUF metadata too large")
+                        f.seek(GGUF_SIZES[et] * n, 1)
+                        return None
+                    if not keep:
+                        for _ in range(n):
+                            value(et, False)
+                        return None
+                    return [value(et, True) for _ in range(n)]
+                raise ValueError(f"GGUF value type {t}")
+
+            found = {}
+            for _ in range(n_kv):
+                key = string(True)
+                t, = struct.unpack("<I", read(4))
+                found[key] = value(t, key in GGUF_WANTED)
+            if not all(k in found for k in GGUF_WANTED):
+                return None
+            # Named templates (e.g. `.tool_use`) are chosen by the engine per request, unverified here.
+            return dict({k: found[k] for k in GGUF_WANTED},
+                        other_templates=any(k.startswith("tokenizer.chat_template.") for k in found))
+    except Exception:  # any malformed file only disables the check
+        return None
+
+
+SPECIAL_FORM = r"<[^<>\n]*>"
+
+
+def model_splitter(model):
+    """The `<...>` vocab entries text is split on for `model`'s floor,
+    when its prompts can be bounded here: it pre-tokenizes as `qwen2`, keeps
+    its verified chat template, and the gateway passes it a known window.
+    Else None."""
+    if not WINDOW:
+        return None
+    # Extra engine args could swap the model, template or tokenizer metadata checked here;
+    # a relative path, or one systemd may expand ($, %), could open another file in the unit.
+    path = os.path.expanduser(model["path"])
+    if model.get("args") or not os.path.isabs(path) or "$" in path or "%" in path:
+        return None
+    tok = gguf_tokenizer(path)
+    # Hybrid recurrent: the engine refuses an overflowing prompt rather than shifting context.
+    if not tok or tok["other_templates"] or tok["general.architecture"] != "qwen3next" \
+            or tok["tokenizer.ggml.model"] != "gpt2" or tok["tokenizer.ggml.pre"] != "qwen2" \
+            or not isinstance(tok["tokenizer.chat_template"], str):
+        return None
+    if hashlib.sha256(tok["tokenizer.chat_template"].encode()).hexdigest() not in VERIFIED_TEMPLATES:
+        return None
+    texts, kinds = tok["tokenizer.ggml.tokens"], tok["tokenizer.ggml.token_type"]
+    if not isinstance(texts, list) or not isinstance(kinds, list) or len(texts) != len(kinds):
+        return None
+    if not all(isinstance(t, str) for t in texts):
+        return None
+    # Unknown, control and user-defined tokens: the tokenizer matches them in
+    # the rendered prompt before pre-tokenizing the rest. Each must be a
+    # `<...>` with no inner `<`, `>` or newline: the verified templates put
+    # a newline before every content and a `<` or newline after it, so no
+    # special can span a content's edge, and no two matches overlap.
+    if not all(re.fullmatch(SPECIAL_FORM, t) for t, k in zip(texts, kinds) if k in (2, 3, 4)):
+        return None
+    # Every `<...>` in the vocab is split out, special or not: the engine also
+    # promotes known texts (FIM, end-of-turn) to specials, and a split-out
+    # `<...>` is bounded by `<` and `>` either way, so the floor stays sound.
+    return frozenset(t for t in texts if re.fullmatch(SPECIAL_FORM, t))
+
+
+def model_stamp(model):
+    """Identity of a model's GGUF file (it can be replaced while the gateway runs), or None."""
+    try:
+        st = os.stat(os.path.expanduser(model["path"]))
+        return st.st_dev, st.st_ino, st.st_size, st.st_mtime_ns, st.st_ctime_ns
+    except OSError:
+        return None
+
+
+# One splitter per configured model; the check runs only when all have one,
+# and refuses only while every model file is still the one checked here.
+STAMPS = [model_stamp(m) for m in MODELS]
+SPLITTERS = [model_splitter(m) for m in MODELS]
+SPLITTERS = [sp if st is not None and model_stamp(m) == st else None for sp, st, m in zip(SPLITTERS, STAMPS, MODELS)]
+WINDOW_CHECK = bool(SPLITTERS) and all(sp is not None for sp in SPLITTERS)
+OVERFLOW = "the prompt surely overflows the engine window"
+
+
+def text_floor(text, splitter):
+    r"""At least this many tokens of `text` under the qwen2 pre-tokenizer:
+    the special tokens are split out first, and in what is left every ASCII
+    digit is a pre-token of its own (`\p{N}`), as is every ASCII letter run
+    with an ASCII non-letter on both sides. A run that touches the text's
+    start or end, or any non-ASCII character, is not counted."""
+    pieces, at = [], 0
+    for m in re.finditer(SPECIAL_FORM, text):
+        if m.group() in splitter:
+            pieces.append(text[at:m.start()]); at = m.end()
+    pieces.append(text[at:])
+    count = 0
+    for i, piece in enumerate(pieces):
+        count += sum("0" <= c <= "9" for c in piece)
+        for run in re.finditer(r"[A-Za-z]+", piece):
+            start, end = run.span()
+            left = piece[start - 1] if start else ("" if i else None)
+            right = piece[end] if end < len(piece) else ("" if i < len(pieces) - 1 else None)
+            # "" is a split special token: the pre-tokenizer starts afresh there.
+            if all(c is not None and (c == "" or (c < "\x80" and not c.isalpha())) for c in (left, right)):
+                count += 1
+    return count
+
+
+def prompt_floor(payload, splitter):
+    """A lower bound on one model's prompt tokens for a chat request: the
+    floor of each message's string content, which its verified template
+    renders (template text, tools and other parts add more)."""
+    messages = payload.get("messages")
+    if not isinstance(messages, list):
+        return 0
+    return sum(text_floor(m["content"], splitter) for m in messages
+               if isinstance(m, dict) and isinstance(m.get("content"), str))
 
 
 def mem_available_gib():
@@ -84,6 +269,42 @@ def systemctl(*args, timeout=10):
 
 def unit_active():
     return systemctl("is-active", "--quiet", UNIT) == 0
+
+
+def engine_stopped():
+    """(True, _) only when the engine unit is surely down: inactive or failed,
+    no pending job, and nothing listening on its port. Else (False, why)."""
+    try:
+        shown = subprocess.run(SYSTEMCTL + ["show", UNIT, "-p", "ActiveState", "-p", "Job"], check=False,
+                               timeout=10, capture_output=True, text=True)
+        props = dict(l.split("=", 1) for l in shown.stdout.splitlines() if "=" in l) if shown.returncode == 0 else {}
+    except subprocess.TimeoutExpired:
+        props = {}
+    try:
+        socket.create_connection(("127.0.0.1", UPSTREAM), 1).close()
+        port = "open"
+    except ConnectionRefusedError:
+        port = "closed"
+    except OSError as error:
+        port = f"unknown ({error})"
+    stopped = props.get("ActiveState") in ("inactive", "failed") and props.get("Job", "") in ("", "0") and port == "closed"
+    return stopped, f"{props or 'no unit state'}, port {UPSTREAM} {port}"
+
+
+def engine_bin():
+    """SERVER_BIN resolved as systemd-run resolves it (the wrapper runs in the
+    unit's cwd and PATH): a path is joined to the gateway's cwd as written; a
+    bare name is searched on the absolute entries of the gateway's PATH, or
+    systemd's default search path when PATH is unset."""
+    if "/" in SERVER_BIN:
+        return SERVER_BIN if SERVER_BIN.startswith("/") else os.getcwd() + "/" + SERVER_BIN
+    path = os.environ.get("PATH", "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin")
+    found = shutil.which(SERVER_BIN, path=os.pathsep.join(d for d in path.split(os.pathsep) if d.startswith("/")))
+    return found or SERVER_BIN
+
+
+ENGINE_EXEC = ("import os, sys; [os.environ.pop(k) for k in list(os.environ) if k.startswith('LLAMA_ARG_')]; "
+               "os.execv(sys.argv[1], sys.argv[1:])")
 
 
 def engine_alias():
@@ -178,11 +399,14 @@ def status():
     return {"state": state, "blocked": blocked, "block_file": BLOCK_FILE, "serving": serving, "unit_active": active,
             "mem_available_gib": round(avail, 1), "floor_gib": FLOOR_GIB,
             "would_start": choice[0]["alias"] if choice and not (blocked or serving or active) else None,
-            "models": rows}
+            "models": rows, "ctx": WINDOW, "window_check": WINDOW_CHECK}
 
 
 def start_engine(model):
-    argv = [SERVER_BIN, "-m", os.path.expanduser(model["path"]), "--alias", model["alias"],
+    # Through a scrub of LLAMA_ARG_*: the engine reads engine args from its
+    # environment (user manager or unit drop-ins), which could set flags this
+    # gateway reserves or swap the model or template the window check verified.
+    argv = [sys.executable, "-c", ENGINE_EXEC, engine_bin(), "-m", os.path.expanduser(model["path"]), "--alias", model["alias"],
             "--host", "127.0.0.1", "--port", str(UPSTREAM), "-t", THREADS, "-c", CTX,
             "--parallel", "1", "-ngl", "0", "--jinja"] + list(model.get("args", []))
     # Transient unit: no per-model unit files; mmap is llama-server's default
@@ -200,8 +424,10 @@ def start_engine(model):
         return done.returncode, err.read().decode(errors="replace").strip()
 
 
-def ensure_engine():
+def ensure_engine(overflows=False):
     """(alias, None) when an engine is ready, else (None, a clear error).
+    (None, OVERFLOW) instead of a cold start when `overflows`: the prompt
+    surely exceeds the window of the engine that start would load.
 
     Runs under start_lock, which the idle reaper holds through its stop, so a
     request never picks an engine the reaper is about to stop.
@@ -217,9 +443,21 @@ def ensure_engine():
         if alias:
             return alias, None
         if not unit_active():
+            # Probed first, so admission and the readiness budget below are fresh.
+            # Only this launch is replaced: a starting or running engine (whose
+            # window may differ) judges for itself.
+            stopped = overflows and engine_stopped()[0]
+            if overflows:
+                deadline = time.time() + READY_SECS
             avail, admitted, refused, _ = admission()
             if admitted is None:
                 return None, refusal(avail, refused)
+            if overflows:
+                reason = blocked_reason()  # a block set during those checks still wins
+                if reason:
+                    return None, f"CPU review engine unavailable: {reason} ({BLOCK_FILE})"
+                if stopped and [model_stamp(m) for m in MODELS] == STAMPS:
+                    return None, OVERFLOW
             choice, need = admitted
             log(f"starting {choice['alias']} (MemAvailable {avail:.1f} GiB, needs {need:.1f})")
             code, err = start_engine(choice)
@@ -341,7 +579,21 @@ class Handler(http.server.BaseHTTPRequestHandler):
             if not isinstance(payload, dict):
                 self.send_json(400, {"error": {"message": "request body must be a JSON object"}})
                 return
-            alias, error = ensure_engine()
+            # Refused only when every model that could serve it surely overflows.
+            # Only chat requests render `messages`; template kwargs can change what is rendered.
+            chat = self.path.split("?")[0] in ("/v1/chat/completions", "/chat/completions") \
+                and "chat_template_kwargs" not in payload
+            floor = min(prompt_floor(payload, sp) for sp in SPLITTERS) if WINDOW_CHECK and chat else 0
+            # The engine pads its window up (to 256s); so check against the next multiple of 256.
+            alias, error = ensure_engine(WINDOW_CHECK and floor > -(-WINDOW // 256) * 256)
+            if error is OVERFLOW:
+                # The engine's own refusal, without waking it for minutes.
+                log(f"refused: at least {floor} prompt tokens for a {WINDOW}-token window; no engine started")
+                self.send_json(400, {"error": {"code": 400, "type": "exceed_context_size_error", "n_ctx": WINDOW,
+                                               "n_prompt_tokens": floor,
+                                               "message": f"the request exceeds the available context size: "
+                                                          f"at least {floor} prompt tokens, window {WINDOW}"}})
+                return
             if error:
                 log(error)
                 self.send_json(503, {"error": {"message": error, "type": "cpu_engine_unavailable"}})
@@ -416,22 +668,9 @@ if __name__ == "__main__":
     # (unit inactive or unknown, engine port closed), so every engine served
     # is launched as above.
     systemctl("stop", UNIT, timeout=30)
-    try:
-        shown = subprocess.run(SYSTEMCTL + ["show", UNIT, "-p", "ActiveState", "-p", "Job"], check=False,
-                               timeout=10, capture_output=True, text=True)
-        props = dict(l.split("=", 1) for l in shown.stdout.splitlines() if "=" in l) if shown.returncode == 0 else {}
-    except subprocess.TimeoutExpired:
-        props = {}
-    try:
-        socket.create_connection(("127.0.0.1", UPSTREAM), 1).close()
-        port = "open"
-    except ConnectionRefusedError:
-        port = "closed"
-    except OSError as error:
-        port = f"unknown ({error})"
-    if props.get("ActiveState") not in ("inactive", "failed") or props.get("Job", "") not in ("", "0") or port != "closed":
-        raise SystemExit(f"engine unit {UNIT} not confirmed stopped ({props or 'no unit state'}, "
-                         f"port {UPSTREAM} {port}); not serving")
+    stopped, why = engine_stopped()
+    if not stopped:
+        raise SystemExit(f"engine unit {UNIT} not confirmed stopped ({why}); not serving")
     threading.Thread(target=idle_reaper, daemon=True).start()
     log(f"gateway :{LISTEN} -> :{UPSTREAM}; models: " + ", ".join(m["alias"] for m in MODELS))
     Server(("127.0.0.1", LISTEN), Handler).serve_forever()
