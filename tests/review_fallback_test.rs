@@ -192,9 +192,9 @@ impl MockFleet {
                                     } else if path.contains("/http402") {
                                         (402, error_body("Insufficient credit balance for this request", "billing_error"))
                                     } else if path.contains("/cpuctx") {
-                                        // The CPU gateway's own refusal of a prompt that overflows its window.
-                                        (400, json!({"error":{"code":400,"type":"exceed_context_size_error","n_ctx":32768,"n_prompt_tokens":105689,
-                                            "message":"the request exceeds the available context size: at least 105689 prompt tokens, window 32768"}}).to_string())
+                                        // The gateway holds the request instead of clipping the output budget.
+                                        (400, json!({"error":{"code":400,"type":"exceed_context_size_error","n_ctx":32768,"n_prompt_tokens":8927,
+                                            "n_requested_output_tokens":32768,"message":"HOLD: CPU fallback cannot preserve this request: at least 8927 prompt tokens plus 32768 requested output tokens exceed its 32768-token window. Retry on a reviewer with a larger context window."}}).to_string())
                                     } else if path.contains("/http400") {
                                         // The request itself is refused: too long for the model.
                                         (400, error_body("This model's maximum context length is 32768 tokens", "invalid_request_error"))
@@ -4080,6 +4080,7 @@ async fn a_critic_budget_request_reaches_a_capable_hop_and_the_cpu_refusal_never
                 let exhausted = error.downcast_ref::<brainrouter::router::CloudChatExhausted>().expect("typed exhaustion");
                 assert_eq!(paths, [syn, deep, cpu], "{case}");
                 assert!(exhausted.hops[2].1.contains("exceed_context_size_error"), "{case}: {error:#}");
+                assert!(exhausted.to_string().contains("HOLD: CPU fallback"), "{case}: {error:#}");
                 assert!(elapsed < std::time::Duration::from_secs(10), "{case}: the refusal ends the walk at once ({elapsed:?})");
             }
         }

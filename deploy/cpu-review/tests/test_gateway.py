@@ -419,6 +419,30 @@ class Window(unittest.TestCase):
         self.assertEqual((status, json.loads(body)["error"]["n_prompt_tokens"]), (400, 300))
 
 
+class GateBudget(unittest.TestCase):
+    ctx, pre, template, small_tokens, extra, arch = 32768, "qwen2", TEMPLATE, QWEN_TOKENS, (), "qwen3next"
+    setUp, tearDown, calls, starts, request = Gateway.setUp, Gateway.tearDown, Gateway.calls, Gateway.starts, Gateway.request
+    prepare = Window.prepare
+
+    def test_gate_budget_holds_before_cold_start_or_warm_dispatch(self):
+        # Match the frozen critic's character count, proven prompt floor and output cap.
+        words = " word" * 8927 + " "
+        text = words + "\u2500" * (98777 - len(words))
+        payload = {"model": "x", "stream": True, "max_tokens": 32768,
+                   "messages": [{"role": "user", "content": text}]}
+        for starts in (0, 1):
+            status, served, body = self.request("POST", "/v1/chat/completions", payload)
+            self.assertEqual((status, served), (400, None), body)
+            err = json.loads(body)["error"]
+            self.assertEqual((err["n_ctx"], err["n_prompt_tokens"], err["n_requested_output_tokens"]),
+                             (32768, 8927, 32768))
+            self.assertIn("HOLD: CPU fallback", err["message"])
+            self.assertEqual(len(self.starts()), starts)
+            if starts == 0:
+                small = {**payload, "max_tokens": 512, "messages": [{"role": "user", "content": " word " * 10}]}
+                self.assertEqual(self.request("POST", "/v1/chat/completions", small)[0], 200)
+
+
 class WindowOtherTokenizer(Window):
     """A model whose pre-tokenizer is not verified: nothing is refused here."""
     pre = "llama-bpe"

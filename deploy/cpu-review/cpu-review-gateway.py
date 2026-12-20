@@ -19,6 +19,8 @@ here. The gateway itself is tiny and always on:
   now: blocked, serving, or which model fits MemAvailable (or why none does).
 - A prompt that surely cannot fit the engine's window (`ctx`) gets the
   engine's own context 400 at once, without a load: see prompt_floor().
+- A verified prompt floor plus an explicit output budget that cannot fit
+  gets a context HOLD before loading or dispatching work.
 
 Config: JSON at $CPU_REVIEW_CONFIG (default ~/.config/cpu-review/config.json).
 """
@@ -213,6 +215,7 @@ SPLITTERS = [model_splitter(m) for m in MODELS]
 SPLITTERS = [sp if st is not None and model_stamp(m) == st else None for sp, st, m in zip(SPLITTERS, STAMPS, MODELS)]
 WINDOW_CHECK = bool(SPLITTERS) and all(sp is not None for sp in SPLITTERS)
 OVERFLOW = "the prompt surely overflows the engine window"
+BUDGET_OVERFLOW = "the explicit output budget cannot fit the configured gateway window"
 
 
 def text_floor(text, splitter):
@@ -424,7 +427,7 @@ def start_engine(model):
         return done.returncode, err.read().decode(errors="replace").strip()
 
 
-def ensure_engine(overflows=False):
+def ensure_engine(overflows=False, budget_overflow=False):
     """(alias, None) when an engine is ready, else (None, a clear error).
     (None, OVERFLOW) instead of a cold start when `overflows`: the prompt
     surely exceeds the window of the engine that start would load.
@@ -438,6 +441,8 @@ def ensure_engine(overflows=False):
         reason = blocked_reason()
         if reason:
             return None, f"CPU review engine unavailable: {reason} ({BLOCK_FILE})"
+        if budget_overflow and [model_stamp(m) for m in MODELS] == STAMPS:
+            return None, BUDGET_OVERFLOW
         deadline = time.time() + READY_SECS
         alias = engine_alias()
         if alias:
@@ -585,7 +590,19 @@ class Handler(http.server.BaseHTTPRequestHandler):
                 and "chat_template_kwargs" not in payload
             floor = min(prompt_floor(payload, sp) for sp in SPLITTERS) if WINDOW_CHECK and chat else 0
             # The engine pads its window up (to 256s); so check against the next multiple of 256.
-            alias, error = ensure_engine(WINDOW_CHECK and floor > -(-WINDOW // 256) * 256)
+            padded_window = -(-WINDOW // 256) * 256
+            output = payload.get("max_tokens")
+            budget_overflow = floor > 0 and type(output) is int and output > 0 and floor + output > padded_window
+            alias, error = ensure_engine(floor > padded_window, budget_overflow)
+            if error is BUDGET_OVERFLOW:
+                message = (f"HOLD: CPU fallback cannot preserve this request: at least {floor} prompt tokens "
+                           f"plus {output} requested output tokens exceed its {padded_window}-token window. "
+                           "Retry on a reviewer with a larger context window.")
+                log(message)
+                self.send_json(400, {"error": {"code": 400, "type": "exceed_context_size_error",
+                                               "n_ctx": padded_window, "n_prompt_tokens": floor,
+                                               "n_requested_output_tokens": output, "message": message}})
+                return
             if error is OVERFLOW:
                 # The engine's own refusal, without waking it for minutes.
                 log(f"refused: at least {floor} prompt tokens for a {WINDOW}-token window; no engine started")

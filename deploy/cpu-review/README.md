@@ -29,6 +29,13 @@ actually answered, which the gateway sets.
   started. `/status` shows `ctx` and `window_check`. The engine is started
   without any `LLAMA_ARG_*` environment variables (engine args are the
   gateway's to set).
+  When the same verified token floor plus an explicit positive `max_tokens`
+  is above the padded window, the gateway returns a context 400 with a
+  `HOLD: CPU fallback` reason and both token counts, even if an engine is
+  warm. It does not load, dispatch, truncate the prompt, or reduce the output
+  budget. An operator block still takes precedence. A capable hosted hop can
+  still serve the unchanged request; if the CPU hop is last after hosted
+  failures, Brainrouter includes the HOLD reason in its exhaustion error.
 - **Engine**: llama-server, CPU-only, run as the transient unit
   `cpu-review-llm` via `systemd-run --user`. It uses mmap, never `--mlock`, and
   runs with `--parallel 1` and `-ngl 0`; a model's `args` may not set GPU placement
