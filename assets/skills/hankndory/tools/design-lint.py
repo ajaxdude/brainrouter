@@ -2,7 +2,7 @@
 """design-lint: check the Requirements and acceptance criteria section of a
 HankNDory design document.
 
-Part of the HankNDory skill (MIT). Checks the requirement format defined in
+Part of the HankNDory skill (MITNC-1.0). Checks the requirement format defined in
 `reference/design-doc-template.md`: EARS-shaped requirements with one
 `shall`, a `Because` reason, stable IDs, `Verify` blocks with `Expect`
 clauses, numeric `Expect` clauses with a range or bound and a source or an

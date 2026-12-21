@@ -20,7 +20,7 @@ name = "brainrouter-bridge"
 version = "0.1.0"
 edition = "2021"
 description = "Brainrouter bridge plugin: Discord + Signal chat transports (moved from v1 core, behavior-unchanged)"
-license = "MIT"
+license-file = "LICENSE"
 publish = false
 
 [lib]
