@@ -469,6 +469,7 @@ fn fleet_records(url: &str) -> Vec<ProviderRecord> {
         record("injscope", format!("{url}/syn/v1")),
         record("injscope2", format!("{url}/syn/v1")),
         record("injpimp", format!("{url}/syn/v1")),
+        record("injguard", format!("{url}/syn/v1")),
         record("injerr", format!("{url}/frame429/v1")),
         record("injrole", format!("{url}/rolequota/v1")),
         // An on-demand CPU fallback engine (slow first output).
@@ -662,6 +663,23 @@ async fn run_review_admitted(
     brainrouter::review::RequestReviewResult,
     Arc<SessionManager>,
 ) {
+    run_review_as("fb-test", fleet_url, review_selector, config, human_resolves, trip_open, admission).await
+}
+
+/// `run_review_admitted` under its own task id, so a drill armed for it
+/// cannot be spent by a concurrent test reviewing as `fb-test`.
+async fn run_review_as(
+    task_id: &'static str,
+    fleet_url: &str,
+    review_selector: &str,
+    config: ReviewConfig,
+    human_resolves: bool,
+    trip_open: Option<&str>,
+    admission: brainrouter::config::ReviewAdmissionConfig,
+) -> (
+    brainrouter::review::RequestReviewResult,
+    Arc<SessionManager>,
+) {
     isolate_user_state();
     let (_dir, cwd) = Dir::new();
     let cards = Arc::new(RoleCardStore::memory(Default::default()));
@@ -693,7 +711,7 @@ async fn run_review_admitted(
                 let escalated = watchers
                     .list_sessions()
                     .into_iter()
-                    .find(|s| s.task_id == "fb-test" && s.status == ReviewStatus::Escalated);
+                    .find(|s| s.task_id == task_id && s.status == ReviewStatus::Escalated);
                 if let Some(s) = escalated {
                     svc.resolve_session(&s.id, "test human: ok".into()).unwrap();
                     return;
@@ -706,7 +724,7 @@ async fn run_review_admitted(
     let result = tokio::time::timeout(
         std::time::Duration::from_secs(30),
         service.start_review(
-            "fb-test".into(),
+            task_id.into(),
             "fallback selector coverage".into(),
             None,
             vec![],
@@ -4085,4 +4103,86 @@ async fn a_critic_budget_request_reaches_a_capable_hop_and_the_cpu_refusal_never
             }
         }
     }
+}
+
+/// B30 measurement (CPU only, loopback stubs, `--ignored`): observed
+/// end-to-end loopback latency of a chat request when a pre-output failure
+/// moves it to the next hop, kept apart from the backend's cold-prefill
+/// (cache) cost, which stubs cannot show. Deltas include stub behaviour, not
+/// only router work: the reset stub holds the socket 50 ms before its RST. Each sample routes once on a fresh fleet and breaker,
+/// served directly (baseline) or after one failed hop of a fast-fail class.
+/// Wait classes (stall, no headers) are fixed policy timeouts, not measured.
+#[tokio::test]
+#[ignore = "measurement: run with --ignored --nocapture"]
+async fn b30_measure_failover_hop_overhead() {
+    isolate_user_state();
+    let samples: usize = std::env::var("B30_SAMPLES").ok().and_then(|n| n.parse().ok()).unwrap_or(30);
+    let classes: [(&str, &str); 8] = [
+        ("served directly (baseline)", "deep"),
+        ("quota: 429", "limited"),
+        ("auth: 401", "http401"),
+        ("credit: 402", "http402"),
+        ("5xx: 500", "http500"),
+        ("503 after dispatch: zero-byte body", "void503"),
+        ("5xx: 503 loading", "loading"),
+        ("reset before output (incl. 50 ms stub hold)", "reset"),
+    ];
+    let percentile = |sorted: &[f64], p: f64| sorted[((sorted.len() - 1) as f64 * p).round() as usize];
+    let mut rows = Vec::new();
+    for (class, provider) in classes {
+        let mut millis = Vec::with_capacity(samples);
+        for _ in 0..samples {
+            let fleet = MockFleet::start().await;
+            let router = proxy_router(&fleet, format!("{}/local/v1", fleet.url), &["cloud/deep/model-b"], false, Arc::new(HealthTracker::new()));
+            let started = std::time::Instant::now();
+            let (_, info) = proxy_chat(&router, &format!("cloud/{provider}/model-a")).await.unwrap_or_else(|e| panic!("{class}: {e:#}"));
+            millis.push(started.elapsed().as_secs_f64() * 1000.0);
+            assert_eq!(served_provider(&info).as_deref(), Some("deep"), "{class}");
+            assert_eq!(info.failed_attempts.len(), usize::from(provider != "deep"), "{class}");
+        }
+        millis.sort_by(|a, b| a.partial_cmp(b).unwrap());
+        rows.push((class, percentile(&millis, 0.5), percentile(&millis, 0.95), millis[millis.len() - 1]));
+    }
+    let base = rows[0].1;
+    println!("B30 observed chat failover latency, end-to-end on loopback stubs, n={samples} per class (ms to first routed frame; observed, not bounds)");
+    println!("| class | p50 | p95 | max | p50 over baseline |");
+    println!("|---|---|---|---|---|");
+    for (class, p50, p95, max) in &rows {
+        println!("| {class} | {p50:.2} | {p95:.2} | {max:.2} | {:+.2} |", p50 - base);
+    }
+    // Loose sanity bound: a fast-fail hop should cost a few ms on loopback,
+    // never anything near a policy wait (30 s and up).
+    for (class, p50, _, _) in &rows {
+        assert!(*p50 < 5_000.0, "{class}: {p50} ms");
+    }
+}
+
+/// B30-A live plan's CPU guard: a review whose drilled primary fails over and
+/// whose next hop also fails never dials the CPU peer while a dispatch drill
+/// scoped to that review is armed on it; without the guard it does.
+#[tokio::test]
+async fn a_scoped_dispatch_drill_keeps_a_review_off_the_cpu_peer() {
+    isolate_user_state();
+    let chain = config_with_chain(&["cloud/down/model-b", "cloud/cpu/cpu-review"]);
+    let cpu_chat = |calls: &[(String, String)]| calls.iter().any(|(path, _)| path.starts_with("/cpuslow/") && path.ends_with("/chat/completions"));
+
+    let (primary, guard) = (drill_file("injguard"), drill_file("cpu"));
+    std::fs::write(&primary, "1 mid task=b30a-guard-proof\n").unwrap();
+    std::fs::write(&guard, "1 task=b30a-guard-proof\n").unwrap();
+    let fleet = MockFleet::start().await;
+    let (result, _) = run_review_as("b30a-guard-proof", &fleet.url, "cloud/injguard/reviewer", chain.clone(), true, None, Default::default()).await;
+    let calls = fleet.calls();
+    assert!(!cpu_chat(&calls), "guarded review dialed the CPU peer: {calls:?}");
+    assert_ne!(result.status, ReviewStatus::Approved, "{:?}", result.feedback);
+    assert_eq!(calls.first().map(|c| c.0.as_str()), Some("/syn/v1/chat/completions"), "{calls:?}");
+    let hop2 = calls.iter().filter(|(path, _)| path == "/down/v1/chat/completions").count();
+    assert_eq!(hop2, 1, "the guarded review escalates without retrying hop 2: {calls:?}");
+    let chats = calls.iter().filter(|(path, _)| path.ends_with("/chat/completions")).count();
+    assert_eq!(chats, 2, "one primary attempt and one hop-2 attempt, no retry: {calls:?}");
+    assert!(!primary.exists() && !guard.exists(), "both drills spent");
+
+    std::fs::write(&primary, "1 mid task=b30a-guard-proof\n").unwrap();
+    let fleet = MockFleet::start().await;
+    let (_, _) = run_review_as("b30a-guard-proof", &fleet.url, "cloud/injguard/reviewer", chain, true, None, Default::default()).await;
+    assert!(cpu_chat(&fleet.calls()), "without the guard the walk reaches the CPU peer: {:?}", fleet.calls());
 }
