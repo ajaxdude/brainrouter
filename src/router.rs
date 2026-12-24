@@ -386,8 +386,20 @@ struct HopState {
     /// A non-success status arrived (its error body may still be in flight).
     status: std::sync::atomic::AtomicU16,
     retry_at: std::sync::Mutex<Option<Instant>>,
+    /// The hop was ready to dial or was skipped only by its breaker.
+    retry_eligible: std::sync::atomic::AtomicBool,
     /// The connection was never established: nothing was transmitted.
     unsent: std::sync::atomic::AtomicBool,
+}
+
+impl HopState {
+    fn is_retry_eligible(&self) -> bool {
+        self.retry_eligible.load(std::sync::atomic::Ordering::SeqCst)
+    }
+
+    fn retry_hint(&self) -> Option<Option<Instant>> {
+        self.is_retry_eligible().then(|| *self.retry_at.lock().unwrap())
+    }
 }
 
 tokio::task_local! {
@@ -414,14 +426,10 @@ pub(crate) fn note_hop_status(status: u16, retry_at: Option<Instant>) {
         hop.status.store(status, std::sync::atomic::Ordering::SeqCst);
         *hop.retry_at.lock().unwrap() = retry_at;
     });
-    if let Some(at) = retry_at.filter(|_| matches!(status, 401 | 402 | 429 | 503)) {
-        let _ = ACCOUNT_SCOPE.try_with(|(health, provider)| {
-            let delay = at.saturating_duration_since(Instant::now());
-            if !delay.is_zero() {
-                health.trip(provider, delay);
-            }
-        });
-    }
+}
+
+fn note_retry_eligible() {
+    let _ = HOP_STATE.try_with(|hop| hop.retry_eligible.store(true, std::sync::atomic::Ordering::SeqCst));
 }
 
 /// Provider label for events: the residency source, not a generic "native".
@@ -1236,6 +1244,7 @@ impl Router {
                         None,
                         None,
                         None,
+                        None,
                     )
                     .await,
                 )
@@ -1268,6 +1277,7 @@ impl Router {
                         role_str,
                         Some(model),
                         resolution.cloud_chat_chain,
+                        None,
                         None,
                         None,
                         None,
@@ -1557,7 +1567,7 @@ impl Router {
                 // A proxied review walks the cloud chat chain like a `cloud`
                 // card, never the local engine.
                 let result = if resolution.proxy_review_strict {
-                    self.route_cloud_chat(request, false, resolution.role.as_str(), None, resolution.cloud_chat_chain, None, None, None)
+                    self.route_cloud_chat(request, false, resolution.role.as_str(), None, resolution.cloud_chat_chain, None, None, None, None)
                         .await
                 } else {
                     self.slot_cloud(started, request, resolution.role, tier.as_str(), allow_local_fallback).await
@@ -2026,6 +2036,7 @@ impl Router {
         // Whether a primary tried before this walk refused the request
         // itself (`None`: no primary was tried).
         primary_refused: Option<bool>,
+        primary_retry: Option<(String, Option<Instant>)>,
     ) -> Result<(ProviderResponse, RouteInfo)> {
         let policy = &self.cloud_chat;
         // The v1 shortcut (single hop, then local) only when a local hop is
@@ -2131,7 +2142,7 @@ impl Router {
         let mut hops: Vec<(String, String)> = Vec::new();
         let (mut rate_limited, mut circuit_open, mut transient) = (false, false, false);
         let mut last_label = String::new();
-        let mut retry_times = Vec::new();
+        let mut retry_times: Vec<_> = primary_retry.into_iter().collect();
         let last = plan.len() - 1;
         // A LAN-peer member (an on-demand local engine: a CPU fallback) loads
         // and prefills for minutes: as the final target it gets the walk's
@@ -2258,10 +2269,11 @@ impl Router {
                         if matches!(status, 401 | 402) {
                             // The refusal arrived; only its body is slow.
                             self.health.trip(&provider, crate::health::ACCOUNT_FAULT_COOLDOWN);
-                        } else if hop_budget == CLOUD_CHAT_HOP_TIMEOUT
-                            || (slow_here && walk_until.is_none())
-                            || status == 429
-                            || status >= 500
+                        } else if hop.is_retry_eligible()
+                            && (hop_budget == CLOUD_CHAT_HOP_TIMEOUT
+                                || (slow_here && walk_until.is_none())
+                                || status == 429
+                                || status >= 500)
                         {
                             self.health.report_failure(&provider);
                         }
@@ -2292,8 +2304,7 @@ impl Router {
                     }
                 },
             };
-            if self.providers.get(&hop_provider).is_some_and(|record| record.enabled) {
-                let hint = *hop.retry_at.lock().unwrap();
+            if let Some(hint) = hop.retry_hint() {
                 retry_times.push((hop_provider.clone(), hint));
             }
             if index < last {
@@ -2509,6 +2520,7 @@ impl Router {
                 record.budget_mode.as_str()
             ));
         } else if !self.health.is_healthy(&record.id) {
+            note_retry_eligible();
             warn!(provider = %record.id, "Provider circuit open, skipping");
             primary_error = Some(format!("provider `{}` circuit open", record.id));
             skipped_open_breaker = true;
@@ -3040,6 +3052,7 @@ impl Router {
         // A review stays a review on the peer (its own triage guard runs),
         // even when `subs` set the local role.
         let forwarded = record.lan_peer.then_some(if review { "review" } else { role });
+        note_retry_eligible();
         adapter.chat(request, forwarded).await
     }
 
@@ -3463,6 +3476,7 @@ impl Router {
         failed_stage: Stage,
         failed_provider: &str,
         exclude: Option<(String, String)>,
+        primary_retry: Option<Option<Instant>>,
     ) -> Result<(ProviderResponse, RouteInfo)> {
         // The failed hop as dialed: a pinned pool pick names its provider and
         // model, not the generic label and the request's selector.
@@ -3554,7 +3568,8 @@ impl Router {
         let primary_hop = || (failed_provider.to_string(), Some(requested.clone()), format!("{primary_error:#}"));
         warn!(error = %primary_error, "primary failed before output; walking the cloud chat chain");
         let primary_refused = Some(primary_request_fault(&primary_error));
-        let walk = self.route_cloud_chat(request, allow_local, role, first, true, Some(until), exclude, primary_refused);
+        let primary_retry = primary_retry.map(|hint| (failed_provider.to_owned(), hint));
+        let walk = self.route_cloud_chat(request, allow_local, role, first, true, Some(until), exclude, primary_refused, primary_retry);
         match tokio::time::timeout_at(until, walk).await {
             Ok(Ok((response, mut info))) => {
                 info.failed_attempts.insert(
@@ -3587,10 +3602,6 @@ impl Router {
                 // exhausted error the caller sees).
                 if let Some(exhausted) = cloud_error.downcast_mut::<CloudChatExhausted>() {
                     exhausted.hops.insert(0, (failed_provider.to_string(), format!("{primary_error:#}")));
-                    if primary_error.downcast_ref::<CloudReviewerUnavailable>().is_some() {
-                        let wait = retry_seconds(self.health.retry_at(failed_provider)).unwrap_or(30);
-                        exhausted.retry_after_secs = exhausted.retry_after_secs.min(wait);
-                    }
                     // A rate-limited primary makes the whole walk rate-limited.
                     exhausted.rate_limited |= match primary_error.downcast_ref::<CloudReviewerUnavailable>() {
                         Some(unavailable) => unavailable.rate_limited,
@@ -3678,14 +3689,17 @@ impl Router {
         )
         .ok();
         let tried = target.as_ref().map(|target| (target.provider_id.clone(), target.model.clone()));
-        let primary =
-            self.route_cloud_target(request.clone(), false, role.as_str(), None, Some(tier), target);
+        let hop = Arc::new(HopState::default());
+        let primary = HOP_STATE.scope(
+            Arc::clone(&hop),
+            self.route_cloud_target(request.clone(), false, role.as_str(), None, Some(tier), target),
+        );
         let error = match tokio::time::timeout_at(until, primary).await {
             Ok(Ok(routed)) => return Ok(routed),
             Ok(Err(error)) => error,
             Err(_) => anyhow!("the selected cloud target sent no output within its share of the deadline"),
         };
-        self.walk_stand_ins(started, request, role.as_str(), error, true, Stage::CloudPrimary, "cloud", tried)
+        self.walk_stand_ins(started, request, role.as_str(), error, true, Stage::CloudPrimary, "cloud", tried, hop.retry_hint())
             .await
     }
 
@@ -3780,7 +3794,7 @@ impl Router {
         if !allowed {
             return Err(error);
         }
-        self.walk_stand_ins(started, request, role, error, false, Stage::LocalPrimary, LLAMA_SWAP_KEY, None)
+        self.walk_stand_ins(started, request, role, error, false, Stage::LocalPrimary, LLAMA_SWAP_KEY, None, None)
             .await
     }
 

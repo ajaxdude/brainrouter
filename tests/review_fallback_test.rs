@@ -193,6 +193,8 @@ impl MockFleet {
                                         (402, error_body("Insufficient credit balance; private synthetic canary br-test-secret-123", "billing_error"))
                                     } else if path.contains("/retry90") || path.contains("/retry120") {
                                         (429, error_body("Too many requests", "rate_limit_error"))
+                                    } else if path.contains("/modelthrottle") && body["model"] == "throttled" {
+                                        (429, error_body("Too many requests for this model", "rate_limit_error"))
                                     } else if path.contains("/cpuctx") {
                                         // The gateway holds the request instead of clipping the output budget.
                                         (400, json!({"error":{"code":400,"type":"exceed_context_size_error","n_ctx":32768,"n_prompt_tokens":8927,
@@ -361,7 +363,7 @@ impl MockFleet {
                                         Full::new(Bytes::from(text)).boxed()
                                     };
                                     let mut response = Response::builder().status(status);
-                                    if path.contains("/retry90") {
+                                    if path.contains("/retry90") || (path.contains("/modelthrottle") && status == 429) {
                                         response = response.header("retry-after", "90");
                                     } else if path.contains("/retry120") {
                                         response = response.header("retry-after", "120");
@@ -4009,6 +4011,63 @@ async fn exhaustion_uses_earliest_known_retry_and_does_not_expose_upstream_secre
     let exhausted = error.downcast_ref::<brainrouter::router::CloudChatExhausted>().unwrap();
     assert_eq!(exhausted.retry_after_secs, 90);
     assert!(exhausted.rate_limited);
+}
+
+#[tokio::test]
+async fn retry_after_excludes_budget_ineligible_routes() {
+    isolate_user_state();
+    let fleet = MockFleet::start().await;
+    let budget = Arc::new(brainrouter::provider_budget::ProviderBudget::in_memory());
+    let mut capped = record("capped", format!("{}/deep/v1", fleet.url));
+    capped.monthly_budget_usd = Some(0.5);
+    capped.budget_mode = BudgetMode::Stop;
+    budget.record("capped", 1.0, false, 1, 1).unwrap();
+    let providers = Arc::new(ProviderStore::in_memory_with(vec![
+        capped,
+        record("retry90", format!("{}/retry90/v1", fleet.url)),
+    ]));
+    set_local_base(Some(format!("{}/down/v1", fleet.url)));
+    let mut router = build_router_with_budget(
+        &fleet.url, Arc::new(RoleCardStore::memory(Default::default())),
+        Arc::new(HealthTracker::new()), providers, budget,
+    );
+    set_local_base(None);
+    router.install_cloud_chat(brainrouter::config::CloudChatConfig {
+        fallback_chain: vec!["cloud/capped/model-b".into()],
+        local_fallback: false,
+        ..Default::default()
+    });
+    let error = proxy_chat(&router, "cloud/retry90/model-a").await.err().expect("no eligible route served");
+    let exhausted = error.downcast_ref::<brainrouter::router::CloudChatExhausted>().unwrap();
+    assert_eq!(exhausted.retry_after_secs, 90, "{exhausted}");
+    assert!(exhausted.hops[1].1.contains("monthly budget"), "{exhausted}");
+    assert_eq!(fleet.calls().len(), 1, "the capped route is not dialed");
+}
+
+#[tokio::test]
+async fn retry_after_does_not_block_a_healthy_sibling_model() {
+    isolate_user_state();
+    let fleet = MockFleet::start().await;
+    let health = Arc::new(HealthTracker::new());
+    let providers = Arc::new(ProviderStore::in_memory_with(vec![
+        record("shared", format!("{}/modelthrottle/v1", fleet.url)),
+    ]));
+    set_local_base(Some(format!("{}/down/v1", fleet.url)));
+    let mut router = build_router(
+        &fleet.url, Arc::new(RoleCardStore::memory(Default::default())),
+        Arc::clone(&health), providers,
+    );
+    set_local_base(None);
+    router.install_cloud_chat(brainrouter::config::CloudChatConfig {
+        fallback_chain: vec!["cloud/shared/healthy".into()],
+        local_fallback: false,
+        ..Default::default()
+    });
+    let (_, info) = proxy_chat(&router, "cloud/shared/throttled").await.expect("the sibling serves");
+    assert_eq!(info.model_key, "healthy");
+    assert!(health.is_healthy("shared"));
+    let models: Vec<_> = fleet.calls().into_iter().map(|(_, model)| model).collect();
+    assert_eq!(models, ["throttled", "healthy"]);
 }
 
 /// B30: a primary that failed for availability (a local 503) still reaches

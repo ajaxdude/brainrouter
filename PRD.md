@@ -1329,7 +1329,7 @@ Resolve a review session with feedback.
 | Cloud provider stream stalls after output begins | `TimeoutStream` (180s per chunk) | Error surfaces in SSE; no output replay or successful completed measurement |
 | Cloud provider ends an SSE answer without a finish reason or `[DONE]` | Provider stream meter | Report a truncated stream and count it as a breaker failure; do not replay partial output |
 | Cloud provider stalls reading a 400/413/422 response body | Bounded error-body read | Treat the refusal as unconfirmed, so it does not by itself rule out CPU fallback |
-| All cloud routes are exhausted | Failed route walk | Advertise the earliest retry based on breaker deadlines or upstream `Retry-After`; return a request ID and omit upstream error bodies |
+| All cloud routes are exhausted | Failed route walk | Advertise the earliest eligible retry based on breaker deadlines or `Retry-After` hints from this walk; return a request ID and omit upstream error bodies |
 | Cloud provider circuit open | Health tracker (3 failures) | Skip that provider (`auto`-path pool rotation); with nothing healthy left, route to llama-swap |
 | llama-swap returns error / 404 | HTTP status code | Error returned to caller; next request may load a different model |
 | llama-swap circuit open | Health tracker (3 failures) | Error: no backend available. 60s cooldown before retry |
