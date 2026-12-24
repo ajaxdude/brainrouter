@@ -2645,19 +2645,17 @@ impl Router {
                             // An explicit error frame (quota, rate limit) on a
                             // 200: the details travel with the failure so the
                             // caller can classify it. No breaker report.
-                            warn!(
-                                provider = %record.id,
-                                error = %message,
-                                "Provider answered with an error frame before output — falling back"
-                            );
                             primary_rate_limited = is_rate_limit_text(&message);
                             primary_transient = true;
                             if account_fault(None, &message) {
                                 warn!(provider = %record.id, "account fault (credit/quota/credential) — cooling the provider down");
                                 self.health.trip(&record.id, crate::health::ACCOUNT_FAULT_COOLDOWN);
                             }
-                            primary_error =
-                                Some(format!("provider sent an error frame before output: {message}"));
+                            let reason = crate::health::account_fault_marker(&message)
+                                .or_else(|| primary_rate_limited.then_some("upstream rate limit"))
+                                .unwrap_or("upstream stream error");
+                            warn!(provider = %record.id, reason, "Provider answered with an error frame before output — falling back");
+                            primary_error = Some(format!("provider sent an error frame before output: {reason}"));
                         }
                         ManifestPeek::Failed(error) => {
                             let empty_finish = error.downcast_ref::<EmptyFinish>();

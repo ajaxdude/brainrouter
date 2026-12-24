@@ -334,8 +334,8 @@ fn exhausted_response(exhausted: &crate::router::CloudChatExhausted, anthropic: 
     } else {
         StatusCode::SERVICE_UNAVAILABLE
     };
-    let request_id = uuid::Uuid::new_v4().to_string();
-    let message = "All eligible cloud routes are unavailable";
+    let request_id = log_exhaustion(exhausted);
+    let message = CLOUD_EXHAUSTED_MESSAGE;
     let body = if anthropic {
         serde_json::json!({
             "type": "error",
@@ -352,7 +352,6 @@ fn exhausted_response(exhausted: &crate::router::CloudChatExhausted, anthropic: 
             }
         })
     };
-    warn!(%request_id, status = %status, retry_after = exhausted.retry_after_secs, "cloud chain exhausted");
     let mut response = json_response(status, &body);
     response.headers_mut().insert(
         "x-request-id",
@@ -363,6 +362,22 @@ fn exhausted_response(exhausted: &crate::router::CloudChatExhausted, anthropic: 
         hyper::header::HeaderValue::from(exhausted.retry_after_secs),
     );
     response
+}
+
+const CLOUD_EXHAUSTED_MESSAGE: &str = "All eligible cloud routes are unavailable";
+
+fn log_exhaustion(exhausted: &crate::router::CloudChatExhausted) -> String {
+    let request_id = uuid::Uuid::new_v4().to_string();
+    warn!(%request_id, rate_limited = exhausted.rate_limited, retry_after = exhausted.retry_after_secs, "cloud chain exhausted");
+    request_id
+}
+
+fn deferred_routing_error(error: anyhow::Error) -> anyhow::Error {
+    if let Some(exhausted) = error.downcast_ref::<crate::router::CloudChatExhausted>() {
+        let request_id = log_exhaustion(exhausted);
+        return anyhow::anyhow!("{CLOUD_EXHAUSTED_MESSAGE} (request ID: {request_id})");
+    }
+    error
 }
 
 /// [`cloud_exhausted_response`] in the Anthropic Messages error shape.
@@ -2889,7 +2904,7 @@ where
 {
     async move {
         rx.await.map(|result| {
-            result.map(|stream| match provenance.get().map(Provenance::comment).filter(|c| !c.is_empty()) {
+            result.map_err(deferred_routing_error).map(|stream| match provenance.get().map(Provenance::comment).filter(|c| !c.is_empty()) {
                 Some(comment) => Box::pin(futures_util::stream::once(async move { Ok(comment) }).chain(stream))
                     as crate::provider::SseStream,
                 None => stream,
@@ -6780,12 +6795,17 @@ mod tests {
             retry_after_secs: 300,
         };
         for response in [cloud_exhausted_response(&exhausted), anthropic_cloud_exhausted_response(&exhausted)] {
+            let request_header = response.headers()["x-request-id"].clone();
             let body = response.into_body().collect().await.unwrap().to_bytes();
             let value: serde_json::Value = serde_json::from_slice(&body).unwrap();
             assert!(!String::from_utf8_lossy(&body).contains("br-test-secret-123"));
             let request_id = value.get("request_id").or_else(|| value["error"].get("request_id")).unwrap();
             assert!(uuid::Uuid::parse_str(request_id.as_str().unwrap()).is_ok());
+            assert_eq!(request_header, request_id.as_str().unwrap());
         }
+        let deferred = deferred_routing_error(exhausted.into()).to_string();
+        assert!(deferred.starts_with(CLOUD_EXHAUSTED_MESSAGE), "{deferred}");
+        assert!(!deferred.contains("br-test-secret-123"));
     }
 
     use super::*;
