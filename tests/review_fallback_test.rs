@@ -190,11 +190,16 @@ impl MockFleet {
                                     } else if path.contains("/http403") {
                                         (403, error_body("API key expired or revoked", "permission_error"))
                                     } else if path.contains("/http402") {
-                                        (402, error_body("Insufficient credit balance for this request", "billing_error"))
+                                        (402, error_body("Insufficient credit balance; private synthetic canary br-test-secret-123", "billing_error"))
+                                    } else if path.contains("/retry90") || path.contains("/retry120") {
+                                        (429, error_body("Too many requests", "rate_limit_error"))
                                     } else if path.contains("/cpuctx") {
                                         // The gateway holds the request instead of clipping the output budget.
                                         (400, json!({"error":{"code":400,"type":"exceed_context_size_error","n_ctx":32768,"n_prompt_tokens":8927,
                                             "n_requested_output_tokens":32768,"message":"HOLD: CPU fallback cannot preserve this request: at least 8927 prompt tokens plus 32768 requested output tokens exceed its 32768-token window. Retry on a reviewer with a larger context window."}}).to_string())
+                                    } else if path.contains("/stalled400") {
+                                        hold_open = true;
+                                        (400, String::new())
                                     } else if path.contains("/http400") {
                                         // The request itself is refused: too long for the model.
                                         (400, error_body("This model's maximum context length is 32768 tokens", "invalid_request_error"))
@@ -355,9 +360,13 @@ impl MockFleet {
                                     } else {
                                         Full::new(Bytes::from(text)).boxed()
                                     };
-                                    Ok::<_, Infallible>(
-                                        Response::builder().status(status).body(body).unwrap(),
-                                    )
+                                    let mut response = Response::builder().status(status);
+                                    if path.contains("/retry90") {
+                                        response = response.header("retry-after", "90");
+                                    } else if path.contains("/retry120") {
+                                        response = response.header("retry-after", "120");
+                                    }
+                                    Ok::<_, Infallible>(response.body(body).unwrap())
                                 }
                             });
                             // The router drops a connection it abandons (a
@@ -425,6 +434,8 @@ fn fleet_records(url: &str) -> Vec<ProviderRecord> {
         record("heartbeats", format!("{url}/heartbeats/v1")),
         record("empty", format!("{url}/empty/v1")),
         record("cutmid", format!("{url}/cutmid/v1")),
+        record("retry90", format!("{url}/retry90/v1")),
+        record("retry120", format!("{url}/retry120/v1")),
         record("eventerr", format!("{url}/eventerr/v1")),
         record("http401", format!("{url}/http401/v1")),
         record("http403", format!("{url}/http403/v1")),
@@ -3960,6 +3971,46 @@ async fn a_request_every_cloud_refused_never_wakes_the_cpu_engine() {
     assert!(traced.contains(&expected), "{traced:#?}");
 }
 
+#[tokio::test]
+async fn a_stalled_http_400_body_does_not_skip_the_cpu_engine() {
+    isolate_user_state();
+    let fleet = MockFleet::start().await;
+    let router = b30_chain(&fleet, "local", "stalled400", "http400di");
+    let (_, info) = proxy_chat(&router, "cloud").await.expect("the CPU engine serves");
+    assert_eq!(served_provider(&info).as_deref(), Some("cpu"));
+    let reason = &info.failed_attempts[0].error;
+    assert!(reason.contains("error body stalled"), "{reason}");
+    let paths: Vec<String> = fleet.calls().into_iter().map(|(path, _)| path).collect();
+    assert_eq!(paths, ["/stalled400/v1/chat/completions", "/http400di/v1/chat/completions", "/cpuslow/v1/chat/completions"]);
+}
+
+#[tokio::test]
+async fn exhaustion_uses_earliest_known_retry_and_does_not_expose_upstream_secrets() {
+    isolate_user_state();
+    let fleet = MockFleet::start().await;
+    let health = Arc::new(HealthTracker::new());
+    let logs = LogBuf::default();
+    let subscriber = tracing_subscriber::fmt().with_writer(logs.clone()).with_ansi(false).finish();
+    let _guard = tracing::subscriber::set_default(subscriber);
+    let router = proxy_router(&fleet, format!("{}/down/v1", fleet.url), &[], false, Arc::clone(&health));
+    for _ in 0..2 {
+        let error = proxy_chat(&router, "cloud/http402/model-a").await.err().expect("account unavailable");
+        let exhausted = error.downcast_ref::<brainrouter::router::CloudChatExhausted>().unwrap();
+        assert!((295..=300).contains(&exhausted.retry_after_secs), "{exhausted}");
+        assert!(!format!("{error:?}").contains("br-test-secret-123"));
+    }
+    assert_eq!(fleet.calls().iter().filter(|(path, _)| path.contains("/http402")).count(), 1);
+    let text = String::from_utf8(logs.0.lock().unwrap().clone()).unwrap();
+    assert!(text.contains("Provider failed, falling back"), "{text}");
+    assert!(!text.contains("br-test-secret-123"), "{text}");
+
+    let router = proxy_router(&fleet, format!("{}/down/v1", fleet.url), &["cloud/retry90/model-b"], false, health);
+    let error = proxy_chat(&router, "cloud/retry120/model-a").await.err().expect("both routes throttled");
+    let exhausted = error.downcast_ref::<brainrouter::router::CloudChatExhausted>().unwrap();
+    assert_eq!(exhausted.retry_after_secs, 90);
+    assert!(exhausted.rate_limited);
+}
+
 /// B30: a primary that failed for availability (a local 503) still reaches
 /// the CPU engine even when the cloud stand-ins all refused the request.
 #[tokio::test]
@@ -4098,7 +4149,7 @@ async fn a_critic_budget_request_reaches_a_capable_hop_and_the_cpu_refusal_never
                 let exhausted = error.downcast_ref::<brainrouter::router::CloudChatExhausted>().expect("typed exhaustion");
                 assert_eq!(paths, [syn, deep, cpu], "{case}");
                 assert!(exhausted.hops[2].1.contains("exceed_context_size_error"), "{case}: {error:#}");
-                assert!(exhausted.to_string().contains("HOLD: CPU fallback"), "{case}: {error:#}");
+                assert!(exhausted.to_string().contains("request exceeds the model context window"), "{case}: {error:#}");
                 assert!(elapsed < std::time::Duration::from_secs(10), "{case}: the refusal ends the walk at once ({elapsed:?})");
             }
         }

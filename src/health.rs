@@ -137,6 +137,7 @@ impl HealthTracker {
                 } else {
                     "open"
                 }
+
             }
             HealthState::CoolingDown(until) => {
                 if Instant::now() >= *until {
@@ -147,6 +148,16 @@ impl HealthTracker {
                 }
             }
         }
+    }
+
+    pub(crate) fn retry_at(&self, provider_id: &str) -> Option<Instant> {
+        let key = crate::tenants::health_key(provider_id);
+        let states = self.states.lock().unwrap();
+        match states.get(&key) {
+            Some(HealthState::Broken(at)) => Some(*at + COOLDOWN_PERIOD),
+            Some(HealthState::CoolingDown(until)) => Some(*until),
+            _ => None,
+        }.filter(|at| *at > Instant::now())
     }
 
     pub fn report_success(&self, provider_id: &str) {
@@ -201,8 +212,12 @@ pub fn is_account_fault(status: Option<u16>, text: &str) -> bool {
     if matches!(status, Some(401 | 402)) {
         return true;
     }
+    account_fault_marker(text).is_some()
+}
+
+pub(crate) fn account_fault_marker(text: &str) -> Option<&'static str> {
     let text = text.to_ascii_lowercase();
-    ACCOUNT_FAULT_MARKERS.iter().any(|needle| text.contains(needle))
+    ACCOUNT_FAULT_MARKERS.into_iter().find(|needle| text.contains(needle))
 }
 
 #[cfg(test)]

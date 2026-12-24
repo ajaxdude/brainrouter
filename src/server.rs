@@ -101,7 +101,7 @@ use crate::routing_events::RoutingEvents;
 use crate::session::SessionManager;
 use crate::types::ChatCompletionRequest;
 use crate::provider::ProviderResponse;
-use crate::stream::{DeferredStream, SafeStream, StreamFormat, KEEPALIVE_INTERVAL};
+use crate::stream::{DeferredStream, KeepaliveStream, SafeStream, StreamFormat, KEEPALIVE_INTERVAL};
 use crate::inflight::SniffStream;
 use crate::managed_toolboxes::OwnershipEntry;
 use crate::toolbox_catalog::{
@@ -325,20 +325,38 @@ fn swap_busy_response(error: &anyhow::Error) -> Option<Response<Full<Bytes>>> {
 /// Every cloud hop failed and cloud chat may not run locally: 429 when a hop
 /// was rate limited, else 503, with `Retry-After` either way.
 pub(crate) fn cloud_exhausted_response(exhausted: &crate::router::CloudChatExhausted) -> Response<Full<Bytes>> {
+    exhausted_response(exhausted, false)
+}
+
+fn exhausted_response(exhausted: &crate::router::CloudChatExhausted, anthropic: bool) -> Response<Full<Bytes>> {
     let status = if exhausted.rate_limited {
         StatusCode::TOO_MANY_REQUESTS
     } else {
         StatusCode::SERVICE_UNAVAILABLE
     };
-    let mut response = json_response(
-        status,
-        &serde_json::json!({
+    let request_id = uuid::Uuid::new_v4().to_string();
+    let message = "All eligible cloud routes are unavailable";
+    let body = if anthropic {
+        serde_json::json!({
+            "type": "error",
+            "error": { "type": if exhausted.rate_limited { "rate_limit_error" } else { "overloaded_error" }, "message": message },
+            "request_id": request_id,
+        })
+    } else {
+        serde_json::json!({
             "error": {
-                "message": exhausted.to_string(),
+                "message": message,
                 "type": if exhausted.rate_limited { "rate_limit_error" } else { "service_unavailable" },
                 "code": "cloud_chain_exhausted",
+                "request_id": request_id,
             }
-        }),
+        })
+    };
+    warn!(%request_id, status = %status, retry_after = exhausted.retry_after_secs, "cloud chain exhausted");
+    let mut response = json_response(status, &body);
+    response.headers_mut().insert(
+        "x-request-id",
+        hyper::header::HeaderValue::from_str(&request_id).expect("UUID is a valid header value"),
     );
     response.headers_mut().insert(
         hyper::header::RETRY_AFTER,
@@ -351,14 +369,7 @@ pub(crate) fn cloud_exhausted_response(exhausted: &crate::router::CloudChatExhau
 pub(crate) fn anthropic_cloud_exhausted_response(
     exhausted: &crate::router::CloudChatExhausted,
 ) -> Response<Full<Bytes>> {
-    let mut response = cloud_exhausted_response(exhausted);
-    let kind = if exhausted.rate_limited { "rate_limit_error" } else { "overloaded_error" };
-    let body = serde_json::json!({
-        "type": "error",
-        "error": { "type": kind, "message": exhausted.to_string() },
-    });
-    *response.body_mut() = Full::new(Bytes::from(body.to_string()));
-    response
+    exhausted_response(exhausted, true)
 }
 
 /// v2 L4 import source path: the daemon's configured llama-swap config, or an
@@ -2694,20 +2705,7 @@ async fn handle_chat_completion(
     let mut rx = rx;
     match await_routing(&mut rx, &walk_rx).await {
         Ok(Ok(Ok(stream))) => {
-            let stream_body = StreamBody::new(
-                stream
-                    .map(|chunk| chunk.map(Frame::data).map_err(|e| e)),
-            );
-            let mut builder = Response::builder()
-                .status(StatusCode::OK)
-                .header("content-type", "text/event-stream")
-                .header("cache-control", "no-cache")
-                .header("connection", "keep-alive");
-            if let Some(provenance) = provenance.get() {
-                builder = provenance.apply(builder);
-            }
-            let response = builder.body(stream_body.boxed_unsync())?;
-            return Ok(response);
+            return ready_openai_response(stream, provenance.get());
         }
         Ok(Ok(Err(error))) => {
             routing_task.abort();
@@ -2777,6 +2775,24 @@ async fn handle_chat_completion(
         .header("connection", "keep-alive")
         .body(stream_body.boxed_unsync())?;
     Ok(response)
+}
+
+fn ready_openai_response(
+    stream: crate::provider::SseStream,
+    provenance: Option<&Provenance>,
+) -> Result<Response<UnsyncBoxBody<Bytes, anyhow::Error>>> {
+    let mut builder = Response::builder()
+        .status(StatusCode::OK)
+        .header("content-type", "text/event-stream")
+        .header("cache-control", "no-cache")
+        .header("connection", "keep-alive");
+    if let Some(provenance) = provenance {
+        builder = provenance.apply(builder);
+    }
+    let format = StreamFormat::OpenAi;
+    let stream = SafeStream::new(KeepaliveStream::new(stream, KEEPALIVE_INTERVAL, format), format);
+    let body = StreamBody::new(stream.map(|chunk| chunk.map(Frame::data)));
+    Ok(builder.body(body.boxed_unsync())?)
 }
 
 /// Which backend actually served a routed request, surfaced to callers as
@@ -6486,6 +6502,68 @@ async fn handle_providers_api(
 
 #[cfg(test)]
 mod tests {
+    #[tokio::test(start_paused = true)]
+    async fn ready_openai_response_reports_late_failure_as_sse() {
+        for (failure, message) in [
+            ("transport", "upstream reset"),
+            ("stall", "Stream stalled"),
+            ("cancel", "Request cancelled"),
+            ("eof", "closed the stream inside an SSE event"),
+        ] {
+            let registry = Arc::new(crate::inflight::InflightRegistry::new());
+            let handle = registry.register(
+                "POST /v1/chat/completions".into(), "m".into(), "test".into(),
+                "127.0.0.1:1".into(), "s".into(), "c".into(), 0, None,
+            );
+            let first = Bytes::from_static(b"data: {\"choices\":[{\"delta\":{\"content\":\"hi\"}}]}\n\n");
+            let late = futures_util::stream::once(async move {
+                tokio::time::sleep(KEEPALIVE_INTERVAL + std::time::Duration::from_secs(1)).await;
+                Ok(Bytes::from_static(b"data: {\"choices\":["))
+            }).chain(futures_util::stream::once(async move {
+                if failure == "transport" {
+                    Err(anyhow::anyhow!("upstream reset"))
+                } else {
+                    std::future::pending().await
+                }
+            }).take(usize::from(failure != "eof")));
+            let upstream = futures_util::stream::iter([Ok(first.clone())]).chain(late);
+            let upstream = crate::stream::TimeoutStream::new(upstream, KEEPALIVE_INTERVAL, KEEPALIVE_INTERVAL * 3);
+            let stream = Box::pin(SniffStream::new(Box::pin(upstream), Arc::clone(&handle)));
+            let provenance = Provenance { provider: Some("primary".into()), model: "m".into(), route: "cloud -> primary".into() };
+            let response = ready_openai_response(stream, Some(&provenance)).unwrap();
+            assert_eq!(response.status(), StatusCode::OK);
+            assert_eq!(response.headers()["x-brainrouter-provider"], "primary");
+            assert_eq!(response.headers()["x-brainrouter-model"], "m");
+            assert_eq!(response.headers()["x-brainrouter-route"], "cloud -> primary");
+            let mut body = response.into_body();
+            assert_eq!(body.frame().await.unwrap().unwrap().into_data().unwrap(), first);
+            let ping = tokio::time::timeout(KEEPALIVE_INTERVAL + std::time::Duration::from_secs(1), body.frame())
+                .await.expect("keepalive before the failure").unwrap().unwrap().into_data().unwrap();
+            assert!(String::from_utf8_lossy(&ping).contains("\"role\":\"assistant\""));
+            if failure == "cancel" {
+                assert!(tokio::time::timeout(KEEPALIVE_INTERVAL, body.frame()).await.is_err());
+                assert!(registry.cancel(handle.id()));
+            }
+            loop {
+                let frame = body.frame().await.unwrap().unwrap().into_data().unwrap();
+                let text = String::from_utf8_lossy(&frame);
+                if text.contains("\"role\":\"assistant\"") {
+                    continue;
+                }
+                let mut events = text.split("\n\n").filter(|event| !event.is_empty());
+                let error: serde_json::Value = serde_json::from_str(
+                    events.next().unwrap().strip_prefix("data: ").unwrap(),
+                ).unwrap();
+                assert_eq!(error["error"]["type"], "brainrouter_error");
+                assert!(error["error"]["message"].as_str().unwrap().contains(message), "{text}");
+                assert_eq!(events.next(), Some("data: [DONE]"));
+                assert!(events.next().is_none());
+                break;
+            }
+            assert!(body.frame().await.is_none());
+        }
+    }
+
     #[test]
     fn exhausted_cloud_chat_answers_429_or_503_with_retry_after() {
         for (rate_limited, status) in [(true, 429), (false, 503)] {
@@ -6692,6 +6770,22 @@ mod tests {
         let body: serde_json::Value = serde_json::from_slice(&body).unwrap();
         assert_eq!(body["type"], "error");
         assert_eq!(body["error"]["type"], "rate_limit_error");
+    }
+
+    #[tokio::test]
+    async fn exhaustion_responses_do_not_expose_raw_hop_reasons() {
+        let exhausted = crate::router::CloudChatExhausted {
+            hops: vec![("synthetic".into(), "402: private synthetic canary br-test-secret-123".into())],
+            rate_limited: false,
+            retry_after_secs: 300,
+        };
+        for response in [cloud_exhausted_response(&exhausted), anthropic_cloud_exhausted_response(&exhausted)] {
+            let body = response.into_body().collect().await.unwrap().to_bytes();
+            let value: serde_json::Value = serde_json::from_slice(&body).unwrap();
+            assert!(!String::from_utf8_lossy(&body).contains("br-test-secret-123"));
+            let request_id = value.get("request_id").or_else(|| value["error"].get("request_id")).unwrap();
+            assert!(uuid::Uuid::parse_str(request_id.as_str().unwrap()).is_ok());
+        }
     }
 
     use super::*;

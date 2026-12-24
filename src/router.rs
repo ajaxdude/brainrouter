@@ -385,6 +385,7 @@ struct HopState {
     headers: std::sync::atomic::AtomicBool,
     /// A non-success status arrived (its error body may still be in flight).
     status: std::sync::atomic::AtomicU16,
+    retry_at: std::sync::Mutex<Option<Instant>>,
     /// The connection was never established: nothing was transmitted.
     unsent: std::sync::atomic::AtomicBool,
 }
@@ -408,8 +409,19 @@ pub(crate) fn note_send_error(error: reqwest::Error) -> reqwest::Error {
     error
 }
 
-pub(crate) fn note_hop_status(status: u16) {
-    let _ = HOP_STATE.try_with(|hop| hop.status.store(status, std::sync::atomic::Ordering::SeqCst));
+pub(crate) fn note_hop_status(status: u16, retry_at: Option<Instant>) {
+    let _ = HOP_STATE.try_with(|hop| {
+        hop.status.store(status, std::sync::atomic::Ordering::SeqCst);
+        *hop.retry_at.lock().unwrap() = retry_at;
+    });
+    if let Some(at) = retry_at.filter(|_| matches!(status, 401 | 402 | 429 | 503)) {
+        let _ = ACCOUNT_SCOPE.try_with(|(health, provider)| {
+            let delay = at.saturating_duration_since(Instant::now());
+            if !delay.is_zero() {
+                health.trip(provider, delay);
+            }
+        });
+    }
 }
 
 /// Provider label for events: the residency source, not a generic "native".
@@ -2119,6 +2131,7 @@ impl Router {
         let mut hops: Vec<(String, String)> = Vec::new();
         let (mut rate_limited, mut circuit_open, mut transient) = (false, false, false);
         let mut last_label = String::new();
+        let mut retry_times = Vec::new();
         let last = plan.len() - 1;
         // A LAN-peer member (an on-demand local engine: a CPU fallback) loads
         // and prefills for minutes: as the final target it gets the walk's
@@ -2279,6 +2292,10 @@ impl Router {
                     }
                 },
             };
+            if self.providers.get(&hop_provider).is_some_and(|record| record.enabled) {
+                let hint = *hop.retry_at.lock().unwrap();
+                retry_times.push((hop_provider.clone(), hint));
+            }
             if index < last {
                 warn!(provider = %hop_provider, reason = %reason, "cloud chat hop failed; trying the next cloud.fallback_chain member");
             }
@@ -2328,7 +2345,10 @@ impl Router {
             hops,
             rate_limited,
             // An open breaker stays open for its 60 s cooldown.
-            retry_after_secs: if circuit_open { 60 } else { 30 },
+            retry_after_secs: retry_times.into_iter()
+                .map(|(provider, hint)| retry_seconds(self.health.retry_at(&provider).max(hint)).unwrap_or(30))
+                .min()
+                .unwrap_or(30),
         }))
     }
 
@@ -3569,6 +3589,10 @@ impl Router {
                 // exhausted error the caller sees).
                 if let Some(exhausted) = cloud_error.downcast_mut::<CloudChatExhausted>() {
                     exhausted.hops.insert(0, (failed_provider.to_string(), format!("{primary_error:#}")));
+                    if primary_error.downcast_ref::<CloudReviewerUnavailable>().is_some() {
+                        let wait = retry_seconds(self.health.retry_at(failed_provider)).unwrap_or(30);
+                        exhausted.retry_after_secs = exhausted.retry_after_secs.min(wait);
+                    }
                     // A rate-limited primary makes the whole walk rate-limited.
                     exhausted.rate_limited |= match primary_error.downcast_ref::<CloudReviewerUnavailable>() {
                         Some(unavailable) => unavailable.rate_limited,
@@ -3923,6 +3947,11 @@ const CLOUD_CHAT_HOP_TIMEOUT: std::time::Duration = std::time::Duration::from_se
 /// (DeepInfra, 30K-word prompt).
 pub const CLOUD_CHAT_NO_LOCAL_BUDGET: std::time::Duration = std::time::Duration::from_secs(12);
 
+fn retry_seconds(at: Option<Instant>) -> Option<u64> {
+    let delay = at?.saturating_duration_since(Instant::now());
+    Some(delay.as_secs() + u64::from(delay.subsec_nanos() != 0))
+}
+
 /// The cloud target a `cloud.fallback_chain` selector names (`None` = the
 /// bare `cloud` gateway); `None` overall for a non-cloud selector.
 fn cloud_chain_member(selector: &str) -> Option<Option<String>> {
@@ -4072,8 +4101,13 @@ fn request_fault(reason: &str) -> bool {
     // Only a refusal whose error body was read: without it (none sent, or it
     // never arrived) a 400 may have been an account refusal.
     let (status, class) = hop_failure(reason);
-    let body = reason.split_once("returned error status ").and_then(|(_, rest)| rest.split_once(": ")).map(|(_, body)| body.trim());
-    class == "upstream_4xx" && matches!(status, Some(400 | 413 | 422)) && body.is_some_and(|body| !body.is_empty())
+    let Some(code @ (400 | 413 | 422)) = status else { return false };
+    let Some((status_text, body)) = reason.split_once("returned error status ")
+        .and_then(|(_, rest)| rest.split_once(": ")) else { return false };
+    // An incomplete read annotates the status, not the upstream body.
+    class == "upstream_4xx"
+        && reqwest::StatusCode::from_u16(code).is_ok_and(|status| status_text == status.to_string())
+        && !body.trim().is_empty()
 }
 
 /// [`request_fault`] for a primary's error: only a cloud primary, one target
@@ -4665,7 +4699,7 @@ impl futures_util::Stream for RequireOutput {
 }
 
 /// Bytes of normalized SSE up to the end of its last complete event.
-fn complete_frames_len(buffered: &[u8]) -> usize {
+pub(crate) fn complete_frames_len(buffered: &[u8]) -> usize {
     buffered.windows(2).rposition(|w| w == b"\n\n").map(|at| at + 2).unwrap_or(0)
 }
 
@@ -4986,6 +5020,8 @@ fn wrap_with_budget_capture(
                 recorded: false,
                 settled: false,
                 done_seen: false,
+                finish_seen: false,
+                eof: false,
             }))
         }
     }
@@ -5004,7 +5040,7 @@ struct BudgetCaptureStream {
     buffer: Vec<u8>,
     normalizer: SseNormalizer,
     recorded: bool,
-    /// The breaker verdict for this stream is in: success at a clean EOF, or
+    /// The breaker verdict for this stream is in: success at a complete EOF, or
     /// on drop after the terminal `[DONE]` frame (callers such as the reviewer
     /// stop reading there, so EOF is never polled); failure on a stream error
     /// or an in-band SSE `error` frame. A stream dropped before either is neutral.
@@ -5013,6 +5049,8 @@ struct BudgetCaptureStream {
     /// a transport error after it still counts, a drop after it (the
     /// reviewer stops reading there) is a success.
     done_seen: bool,
+    finish_seen: bool,
+    eof: bool,
 }
 
 impl BudgetCaptureStream {
@@ -5077,6 +5115,17 @@ impl BudgetCaptureStream {
                 let Ok(value) = serde_json::from_str::<serde_json::Value>(&payload) else {
                     continue;
                 };
+                if let Some(choices) = value.get("choices").and_then(serde_json::Value::as_array) {
+                    for choice in choices {
+                        match choice.get("finish_reason").and_then(serde_json::Value::as_str) {
+                            Some("stop" | "length" | "tool_calls" | "function_call" | "content_filter") => {
+                                self.finish_seen = true;
+                            }
+                            Some("cancelled" | "canceled") => self.settle(false),
+                            _ => {}
+                        }
+                    }
+                }
                 if let Some(usage) = value.get("usage") {
                     if let Some(tokens) = usage.get("prompt_tokens").and_then(serde_json::Value::as_u64) {
                         self.prompt_tokens = Some(tokens);
@@ -5148,6 +5197,9 @@ impl futures_util::Stream for BudgetCaptureStream {
         cx: &mut std::task::Context<'_>,
     ) -> std::task::Poll<Option<Self::Item>> {
         let this = self.get_mut();
+        if this.eof {
+            return std::task::Poll::Ready(None);
+        }
         match this.inner.as_mut().poll_next(cx) {
             std::task::Poll::Ready(Some(Ok(chunk))) => {
                 this.observe(&chunk);
@@ -5161,10 +5213,16 @@ impl futures_util::Stream for BudgetCaptureStream {
                 std::task::Poll::Ready(Some(Err(error)))
             }
             std::task::Poll::Ready(None) => {
+                this.eof = true;
                 this.observe_tail();
-                this.settle(true);
+                let truncated = !this.settled && !this.done_seen && !this.finish_seen;
+                this.settle(!truncated);
                 this.record();
-                std::task::Poll::Ready(None)
+                if truncated {
+                    std::task::Poll::Ready(Some(Err(anyhow!("Provider closed the stream without a finish reason or [DONE]"))))
+                } else {
+                    std::task::Poll::Ready(None)
+                }
             }
             std::task::Poll::Pending => std::task::Poll::Pending,
         }
@@ -5635,6 +5693,8 @@ mod tests {
         assert!(super::request_fault("deep returned error status 400 Bad Request: maximum context length"));
         assert!(!super::request_fault("HTTP 400; its error body did not arrive within 3.0 s"));
         assert!(!super::request_fault("deep returned error status 400 Bad Request: "));
+        assert!(!super::request_fault("deep returned error status 400 Bad Request (error body stalled): maximum context"));
+        assert!(super::request_fault("deep returned error status 400 Bad Request: maximum context [error body stalled]"));
         let primary = |reason: &str| {
             anyhow::Error::new(super::CloudReviewerUnavailable {
                 provider: "deep".into(),
@@ -5707,6 +5767,42 @@ mod tests {
         let wire = serde_json::to_value(&request).unwrap();
         assert!(wire["messages"][0].get("reasoning_content").is_none());
         assert_eq!(wire["messages"][2]["reasoning_content"], "checked a.rs");
+    }
+
+    #[tokio::test]
+    async fn clean_eof_after_a_partial_sse_answer_counts_as_a_failure() {
+        let health = Arc::new(HealthTracker::new());
+        for finish_reason in ["null", "\"\"", "\"unknown\""] {
+            let first = Bytes::from(format!(
+                "data: {{\"choices\":[{{\"delta\":{{\"content\":\"partial\"}},\"finish_reason\":{finish_reason}}}]}}\n\n"
+            ));
+            let mut stream = metered(&health, vec![Ok(first.clone())]);
+            assert_eq!(stream.next().await.unwrap().unwrap(), first);
+            assert!(stream.next().await.unwrap().unwrap_err().to_string().contains("without a finish reason or [DONE]"));
+            assert!(stream.next().await.is_none());
+        }
+        assert!(!health.is_healthy("p"), "three truncated answers open the breaker");
+    }
+
+    #[tokio::test]
+    async fn breaker_accepts_a_finish_reason_at_eof_and_ignores_client_drop_before_it() {
+        let health = Arc::new(HealthTracker::new());
+        for _ in 0..3 {
+            let mut stream = metered(&health, vec![Ok(Bytes::from_static(b"data: {}\n\n"))]);
+            assert!(stream.next().await.unwrap().is_ok());
+        }
+        assert!(health.is_healthy("p"), "the client dropping the stream is neutral");
+        health.report_failure("p");
+        health.report_failure("p");
+        let mut finished = metered(&health, vec![
+            Ok(Bytes::from_static(b"data: {\"choices\":[{\"finish_rea")),
+            Ok(Bytes::from_static(b"son\":\"stop\"}]}")),
+        ]);
+        assert!(finished.next().await.unwrap().is_ok());
+        assert!(finished.next().await.unwrap().is_ok());
+        assert!(finished.next().await.is_none());
+        health.report_failure("p");
+        assert!(health.is_healthy("p"), "the valid unterminated event resets failures at EOF");
     }
 
     #[tokio::test]

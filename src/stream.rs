@@ -20,16 +20,16 @@ pub enum StreamFormat {
 /// A stream wrapper that catches errors and yields a final SSE error chunk
 /// before ending gracefully, avoiding "unexpected socket closure" errors.
 ///
-/// Actual layering in server.rs:
-/// `SafeStream::new(DeferredStream::new(rx, ...), format)` where DeferredStream
-/// keepalives while waiting for the provider stream AND wraps the resolved
-/// stream in `KeepaliveStream` so keepalives continue during generation.
+/// OpenAI output is framed before forwarding so a late error cannot join an
+/// unfinished event. Keepalives are supplied by the inner stream.
 #[pin_project]
 pub struct SafeStream<S: Stream> {
     #[pin]
     inner: S,
     format: StreamFormat,
-    error_sent: bool,
+    finished: bool,
+    tail: Vec<u8>,
+    normalizer: crate::router::SseNormalizer,
 }
 
 impl<S: Stream> SafeStream<S> {
@@ -37,7 +37,9 @@ impl<S: Stream> SafeStream<S> {
         Self {
             inner,
             format,
-            error_sent: false,
+            finished: false,
+            tail: Vec::new(),
+            normalizer: crate::router::SseNormalizer::default(),
         }
     }
 }
@@ -49,44 +51,82 @@ where
     type Item = Result<Bytes>;
 
     fn poll_next(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Option<Self::Item>> {
-        let this = self.project();
+        let mut this = self.project();
 
-        if *this.error_sent {
+        if *this.finished {
             return Poll::Ready(None);
         }
 
-        match this.inner.poll_next(cx) {
-            Poll::Ready(Some(Ok(bytes))) => Poll::Ready(Some(Ok(bytes))),
-            Poll::Ready(Some(Err(e))) => {
-                *this.error_sent = true;
-                let message = e.to_string();
-                let chunk = match this.format {
-                    StreamFormat::OpenAi => {
-                        let payload = serde_json::json!({
-                            "error": {
-                                "message": message,
-                                "type": "brainrouter_error"
-                            }
-                        });
-                        format!("data: {}\n\ndata: [DONE]\n\n", payload)
-                    }
-                    StreamFormat::Anthropic => {
-                        let payload = serde_json::json!({
-                            "type": "error",
-                            "error": {
-                                "type": "overloaded_error",
-                                "message": message
-                            }
-                        });
-                        format!("data: {}\n\n", payload)
-                    }
-                };
-                Poll::Ready(Some(Ok(Bytes::from(chunk))))
+        // A partial event must not reach the client before a terminal error.
+        // Otherwise the error would be concatenated with the partial JSON.
+        const MAX_PENDING_EVENT: usize = 1024 * 1024;
+        let message = loop {
+            if this.tail.len() > MAX_PENDING_EVENT {
+                break "Provider sent more than 1 MiB without an SSE event boundary".to_string();
             }
-            Poll::Ready(None) => Poll::Ready(None),
-            Poll::Pending => Poll::Pending,
-        }
+            match this.inner.as_mut().poll_next(cx) {
+                Poll::Ready(Some(Ok(bytes))) if matches!(this.format, StreamFormat::OpenAi) => {
+                    let old_len = this.tail.len();
+                    this.normalizer.push(&bytes, this.tail);
+                    let start = old_len.saturating_sub(1);
+                    let len = crate::router::complete_frames_len(&this.tail[start..]);
+                    if len != 0 {
+                        let complete: Vec<_> = this.tail.drain(..start + len).collect();
+                        return Poll::Ready(Some(Ok(Bytes::from(complete))));
+                    }
+                }
+                Poll::Ready(Some(Ok(bytes))) => return Poll::Ready(Some(Ok(bytes))),
+                Poll::Ready(Some(Err(error))) => break error.to_string(),
+                Poll::Ready(None) => {
+                    if this.tail.is_empty() {
+                        *this.finished = true;
+                        return Poll::Ready(None);
+                    }
+                    if !valid_openai_tail(this.tail) {
+                        break "Provider closed the stream inside an SSE event".to_string();
+                    }
+                    *this.finished = true;
+                    this.tail.extend_from_slice(b"\n\n");
+                    return Poll::Ready(Some(Ok(Bytes::from(std::mem::take(this.tail)))));
+                }
+                Poll::Pending => return Poll::Pending,
+            }
+        };
+        *this.finished = true;
+        this.tail.clear();
+        let chunk = match this.format {
+            StreamFormat::OpenAi => {
+                let payload = serde_json::json!({
+                    "error": {
+                        "message": message,
+                        "type": "brainrouter_error"
+                    }
+                });
+                format!("data: {}\n\ndata: [DONE]\n\n", payload)
+            }
+            StreamFormat::Anthropic => {
+                let payload = serde_json::json!({
+                    "type": "error",
+                    "error": {
+                        "type": "overloaded_error",
+                        "message": message
+                    }
+                });
+                format!("data: {}\n\n", payload)
+            }
+        };
+        Poll::Ready(Some(Ok(Bytes::from(chunk))))
     }
+}
+
+fn valid_openai_tail(tail: &[u8]) -> bool {
+    std::str::from_utf8(tail).is_ok_and(|text| {
+        crate::router::parse_sse_events(text).iter().all(|event| {
+            event.payloads().iter().all(|data| {
+                data == "[DONE]" || serde_json::from_str::<serde_json::Value>(data).is_ok()
+            })
+        })
+    })
 }
 
 /// A stream that applies two separate timeouts:

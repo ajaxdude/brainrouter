@@ -3120,13 +3120,10 @@ async fn l3_auto_chain_next_candidate_and_midstream_never_retried() {
     roles_set(&d, "main", "auto", None);
     let (status, body) = chat(&d, "brainrouter/auto", None, "r3-midstream").await;
     assert_eq!(status, 200, "the headline reached the client before the stream died");
-    match &body {
-        Ok(text) => assert!(
-            !text.contains("[DONE]"),
-            "the mock never sends [DONE]; a complete body means the stream was silently re-served: {text}"
-        ),
-        Err(_) => {} // reqwest body error on the truncated stream — the client sees the failure
-    }
+    let text = body.expect("the late upstream error is a structured SSE frame");
+    assert!(text.contains("ray-l3-partial"), "{text}");
+    assert!(text.contains("\"type\":\"brainrouter_error\""), "{text}");
+    assert!(text.ends_with("data: [DONE]\n\n"), "{text}");
     tokio::time::sleep(Duration::from_millis(300)).await;
     assert_eq!(
         local.count_of("die-mid-model"),

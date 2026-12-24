@@ -168,16 +168,13 @@ impl OpenAiProvider {
 
             let status = response.status();
             if !status.is_success() {
-                let error_body = crate::provider::util::read_error_body(response).await;
+                let error_body = crate::provider::util::read_error_body_parts(response).await;
                 // 4xx = bad request (wrong message format, invalid params) — backend is
                 // healthy. 5xx = server error — treat as backend fault to trip circuit.
                 // 429 = Too Many Requests — also treat as backend fault to trip circuit.
                 let is_backend_fault = status.is_server_error() || status == reqwest::StatusCode::TOO_MANY_REQUESTS;
                 return Err(ProviderError {
-                    message: format!(
-                        "{} returned error status {}: {}",
-                        self.name, status, error_body
-                    ),
+                    message: error_body.diagnostic(&self.name, status),
                     is_backend_fault,
                     status: Some(status.as_u16()),
                 });
