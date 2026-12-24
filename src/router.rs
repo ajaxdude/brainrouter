@@ -385,20 +385,20 @@ struct HopState {
     headers: std::sync::atomic::AtomicBool,
     /// A non-success status arrived (its error body may still be in flight).
     status: std::sync::atomic::AtomicU16,
-    retry_at: std::sync::Mutex<Option<Instant>>,
-    /// The hop was ready to dial or was skipped only by its breaker.
-    retry_eligible: std::sync::atomic::AtomicBool,
+    retry: std::sync::Mutex<Option<HopRetry>>,
     /// The connection was never established: nothing was transmitted.
     unsent: std::sync::atomic::AtomicBool,
 }
 
-impl HopState {
-    fn is_retry_eligible(&self) -> bool {
-        self.retry_eligible.load(std::sync::atomic::Ordering::SeqCst)
-    }
+#[derive(Clone, Copy)]
+enum HopRetry {
+    Dispatched(Option<Instant>),
+    BreakerSkipped,
+}
 
-    fn retry_hint(&self) -> Option<Option<Instant>> {
-        self.is_retry_eligible().then(|| *self.retry_at.lock().unwrap())
+impl HopState {
+    fn retry(&self) -> Option<HopRetry> {
+        *self.retry.lock().unwrap()
     }
 }
 
@@ -424,15 +424,14 @@ pub(crate) fn note_send_error(error: reqwest::Error) -> reqwest::Error {
 pub(crate) fn note_hop_status(status: u16, retry_at: Option<Instant>) {
     let _ = HOP_STATE.try_with(|hop| {
         hop.status.store(status, std::sync::atomic::Ordering::SeqCst);
-        *hop.retry_at.lock().unwrap() = retry_at;
+        if let Some(HopRetry::Dispatched(hint)) = hop.retry.lock().unwrap().as_mut() {
+            *hint = retry_at;
+        }
     });
 }
 
-fn note_retry_eligible(blocked_until: Option<Instant>) {
-    let _ = HOP_STATE.try_with(|hop| {
-        *hop.retry_at.lock().unwrap() = blocked_until;
-        hop.retry_eligible.store(true, std::sync::atomic::Ordering::SeqCst);
-    });
+fn note_retry_eligible(retry: HopRetry) {
+    let _ = HOP_STATE.try_with(|hop| *hop.retry.lock().unwrap() = Some(retry));
 }
 
 /// Provider label for events: the residency source, not a generic "native".
@@ -2041,7 +2040,7 @@ impl Router {
         // Whether a primary tried before this walk refused the request
         // itself (`None`: no primary was tried).
         primary_refused: Option<bool>,
-        primary_retry: Option<(String, Option<Instant>)>,
+        primary_retry: Option<(String, HopRetry)>,
     ) -> Result<(ProviderResponse, RouteInfo)> {
         let policy = &self.cloud_chat;
         // The v1 shortcut (single hop, then local) only when a local hop is
@@ -2274,7 +2273,7 @@ impl Router {
                         if matches!(status, 401 | 402) {
                             // The refusal arrived; only its body is slow.
                             self.health.trip(&provider, crate::health::ACCOUNT_FAULT_COOLDOWN);
-                        } else if hop.is_retry_eligible()
+                        } else if matches!(hop.retry(), Some(HopRetry::Dispatched(_)))
                             && (hop_budget == CLOUD_CHAT_HOP_TIMEOUT
                                 || (slow_here && walk_until.is_none())
                                 || status == 429
@@ -2309,8 +2308,8 @@ impl Router {
                     }
                 },
             };
-            if let Some(hint) = hop.retry_hint() {
-                retry_times.push((hop_provider.clone(), hint));
+            if let Some(retry) = hop.retry() {
+                retry_times.push((hop_provider.clone(), retry));
             }
             if index < last {
                 warn!(provider = %hop_provider, reason = %reason, "cloud chat hop failed; trying the next cloud.fallback_chain member");
@@ -2360,9 +2359,14 @@ impl Router {
         Err(anyhow::Error::new(CloudChatExhausted {
             hops,
             rate_limited,
-            // Keep deadlines observed during the walk, even if they elapsed.
             retry_after_secs: retry_times.into_iter()
-                .map(|(provider, hint)| retry_seconds(self.health.retry_at(&provider).max(hint)).unwrap_or(30))
+                .map(|(provider, retry)| {
+                    let breaker = self.health.blocked_until(&provider);
+                    match retry {
+                        HopRetry::Dispatched(hint) => retry_seconds(breaker.max(hint)).unwrap_or(30),
+                        HopRetry::BreakerSkipped => retry_seconds(breaker).unwrap_or(0),
+                    }
+                })
                 .min()
                 .unwrap_or(30),
         }))
@@ -2537,7 +2541,7 @@ impl Router {
                 record.id,
                 record.budget_mode.as_str()
             ));
-        } else if let Some(deadline) = self.health.blocked_until(&record.id) {
+        } else if self.health.blocked_until(&record.id).is_some() {
             if HOP_STATE.try_with(|_| ()).is_ok()
                 && tenant.as_ref().is_none_or(|tenant| {
                     !tenant_already_dialed(tenant)
@@ -2546,7 +2550,7 @@ impl Router {
                 && !(review_traffic() && self.is_triage_dial(&record, &dial_model))
                 && self.adapter_for(&record).await.is_ok()
             {
-                note_retry_eligible(Some(deadline));
+                note_retry_eligible(HopRetry::BreakerSkipped);
             }
             warn!(provider = %record.id, "Provider circuit open, skipping");
             primary_error = Some(format!("provider `{}` circuit open", record.id));
@@ -2970,25 +2974,24 @@ impl Router {
         // Tenant traffic gets its own adapter (no redirects);
         // provider ids never contain `/`, so the keys cannot collide.
         let tenant = crate::tenants::current().is_some();
-        if tenant {
-            // A key no request can carry, or an endpoint no request can
-            // reach, fails here, before a tenant reserves.
-            if let Some(secret) = secret.as_deref() {
+        let anthropic = record.kind == crate::providers::ProviderKind::Anthropic;
+        if let Some(secret) = secret.as_deref() {
+            let header = if anthropic {
+                reqwest::header::HeaderValue::from_str(secret)
+            } else {
                 reqwest::header::HeaderValue::from_str(&format!("Bearer {secret}"))
-                    .map_err(|_| anyhow!("credential is not a valid header value"))?;
-            }
-            // The base alone must name the host; the endpoint suffix must not
-            // change it (`http:` + `/messages` would parse as host `messages`).
-            let base = reqwest::Url::parse(&record.base_url).map_err(|error| anyhow!("base URL is not valid: {error}"))?;
-            if !matches!(base.scheme(), "http" | "https") || base.host_str().is_none_or(str::is_empty) {
-                anyhow::bail!("base URL is not an http(s) endpoint");
-            }
-            for suffix in ["chat/completions", "messages"] {
-                let endpoint = reqwest::Url::parse(&format!("{}/{suffix}", record.base_url)).ok();
-                if endpoint.as_ref().map(|e| (e.host_str(), e.port_or_known_default())) != Some((base.host_str(), base.port_or_known_default())) {
-                    anyhow::bail!("base URL does not keep its host on the {suffix} endpoint");
-                }
-            }
+            };
+            header.map_err(|_| anyhow!("credential is not a valid header value"))?;
+        }
+        let suffix = if anthropic { "messages" } else { "chat/completions" };
+        let base = reqwest::Url::parse(&record.base_url).map_err(|error| anyhow!("base URL is not valid: {error}"))?;
+        if !matches!(base.scheme(), "http" | "https") || base.host_str().is_none_or(str::is_empty) {
+            anyhow::bail!("base URL is not an http(s) endpoint");
+        }
+        // Appending the path must not change where the key is sent.
+        let endpoint = reqwest::Url::parse(&format!("{}/{suffix}", record.base_url.trim_end_matches('/'))).ok();
+        if endpoint.as_ref().map(|e| (e.host_str(), e.port_or_known_default())) != Some((base.host_str(), base.port_or_known_default())) {
+            anyhow::bail!("base URL does not keep its host on the {suffix} endpoint");
         }
         let key = if tenant { format!("{}/tenant", record.id) } else { record.id.clone() };
         {
@@ -3067,7 +3070,7 @@ impl Router {
         // A review stays a review on the peer (its own triage guard runs),
         // even when `subs` set the local role.
         let forwarded = record.lan_peer.then_some(if review { "review" } else { role });
-        note_retry_eligible(None);
+        note_retry_eligible(HopRetry::Dispatched(None));
         adapter.chat(request, forwarded).await
     }
 
@@ -3491,7 +3494,7 @@ impl Router {
         failed_stage: Stage,
         failed_provider: &str,
         exclude: Option<(String, String)>,
-        primary_retry: Option<Option<Instant>>,
+        primary_retry: Option<HopRetry>,
     ) -> Result<(ProviderResponse, RouteInfo)> {
         // The failed hop as dialed: a pinned pool pick names its provider and
         // model, not the generic label and the request's selector.
@@ -3714,7 +3717,7 @@ impl Router {
             Ok(Err(error)) => error,
             Err(_) => anyhow!("the selected cloud target sent no output within its share of the deadline"),
         };
-        self.walk_stand_ins(started, request, role.as_str(), error, true, Stage::CloudPrimary, "cloud", tried, hop.retry_hint())
+        self.walk_stand_ins(started, request, role.as_str(), error, true, Stage::CloudPrimary, "cloud", tried, hop.retry())
             .await
     }
 

@@ -153,16 +153,6 @@ impl HealthTracker {
         }
     }
 
-    pub(crate) fn retry_at(&self, provider_id: &str) -> Option<Instant> {
-        let key = crate::tenants::health_key(provider_id);
-        let states = self.states.lock().unwrap();
-        match states.get(&key) {
-            Some(HealthState::Broken(at)) => Some(*at + COOLDOWN_PERIOD),
-            Some(HealthState::CoolingDown(until)) => Some(*until),
-            _ => None,
-        }.filter(|at| *at > Instant::now())
-    }
-
     pub fn report_success(&self, provider_id: &str) {
         if !crate::tenants::writes_shared_breaker(provider_id) {
             return;

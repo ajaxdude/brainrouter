@@ -63,7 +63,7 @@ fn retry_after_at(headers: &reqwest::header::HeaderMap) -> Option<std::time::Ins
     let delay = if !value.is_empty() && value.bytes().all(|byte| byte.is_ascii_digit()) {
         Duration::from_secs(value.parse().ok()?)
     } else {
-        httpdate::parse_http_date(value).ok()?.duration_since(std::time::SystemTime::now()).ok()?
+        httpdate::parse_http_date(value).ok()?.duration_since(std::time::SystemTime::now()).unwrap_or_default()
     };
     std::time::Instant::now().checked_add(delay)
 }
@@ -119,6 +119,17 @@ async fn read_error_body_with(mut response: reqwest::Response, limit: usize, dea
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn retry_after_distinguishes_elapsed_dates_from_invalid_headers() {
+        let mut headers = reqwest::header::HeaderMap::new();
+        for value in ["Sat, 01 Jan 2000 00:00:00 GMT", "0"] {
+            headers.insert(reqwest::header::RETRY_AFTER, value.parse().unwrap());
+            assert!(retry_after_at(&headers).is_some_and(|at| at <= std::time::Instant::now()));
+        }
+        headers.insert(reqwest::header::RETRY_AFTER, "invalid".parse().unwrap());
+        assert!(retry_after_at(&headers).is_none());
+    }
 
     #[tokio::test]
     async fn a_stalled_error_body_returns_what_arrived_by_the_deadline() {

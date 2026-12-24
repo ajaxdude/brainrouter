@@ -4053,10 +4053,14 @@ async fn retry_after_only_counts_dialable_breaker_skips_even_if_the_deadline_ela
     let fleet = MockFleet::start().await;
     let mut missing = record("missing", format!("{}/deep/v1", fleet.url));
     missing.credential_id = Some("missing-retry-credential".into());
+    std::env::set_var("BR_RETRY_TEST_BAD_KEY", "fake\ninvalid");
+    let mut invalid = record("invalid", format!("{}/deep/v1", fleet.url));
+    invalid.credential_id = Some("env:BR_RETRY_TEST_BAD_KEY".into());
     let available = record("available", format!("{}/deep/v1", fleet.url));
     let health = Arc::new(HealthTracker::new());
     let providers = Arc::new(ProviderStore::in_memory_with(vec![
         missing,
+        invalid,
         available,
         record("retry90", format!("{}/retry90delayed/v1", fleet.url)),
     ]));
@@ -4071,14 +4075,40 @@ async fn retry_after_only_counts_dialable_breaker_skips_even_if_the_deadline_ela
         local_fallback: false,
         ..Default::default()
     });
-    for (provider, expected) in [("missing", 90), ("available", 0)] {
-        health.trip(provider, std::time::Duration::from_secs(1));
+    for (provider, blocked, expected) in [("missing", true, 90), ("invalid", true, 90), ("invalid", false, 90), ("available", true, 0)] {
+        if blocked {
+            health.trip(provider, std::time::Duration::from_secs(1));
+        }
         let error = proxy_chat(&router, &format!("cloud/{provider}/model-a")).await.err().expect("no route served");
         let exhausted = error.downcast_ref::<brainrouter::router::CloudChatExhausted>().unwrap();
         assert_eq!(exhausted.retry_after_secs, expected, "{exhausted}");
-        assert!(exhausted.hops[0].1.contains("circuit open"), "{exhausted}");
+        let reason = if blocked { "circuit open" } else { "not a valid header value" };
+        assert!(exhausted.hops[0].1.contains(reason), "{exhausted}");
+        health.report_success("retry90");
     }
-    assert_eq!(fleet.calls().len(), 2, "breaker-skipped routes were not dialed");
+
+    for _ in 0..3 {
+        health.report_failure("available");
+    }
+    let calls_before = fleet.calls().len();
+    let (result, ()) = tokio::join!(
+        proxy_chat(&router, "cloud/available/model-a"),
+        async {
+            tokio::time::timeout(std::time::Duration::from_secs(2), async {
+                while fleet.calls().len() == calls_before {
+                    tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+                }
+            }).await.expect("the walk reached the stand-in");
+            health.report_success("available");
+        }
+    );
+    let error = result.err().expect("no route served");
+    let exhausted = error.downcast_ref::<brainrouter::router::CloudChatExhausted>().unwrap();
+    assert_eq!(exhausted.retry_after_secs, 0, "{exhausted}");
+    assert!(exhausted.hops[0].1.contains("circuit open"), "{exhausted}");
+    let calls = fleet.calls();
+    assert_eq!(calls.len(), 5);
+    assert!(calls.iter().all(|(path, _)| path.contains("/retry90delayed")));
 }
 
 #[tokio::test]
