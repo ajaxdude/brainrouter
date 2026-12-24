@@ -428,8 +428,11 @@ pub(crate) fn note_hop_status(status: u16, retry_at: Option<Instant>) {
     });
 }
 
-fn note_retry_eligible() {
-    let _ = HOP_STATE.try_with(|hop| hop.retry_eligible.store(true, std::sync::atomic::Ordering::SeqCst));
+fn note_retry_eligible(blocked_until: Option<Instant>) {
+    let _ = HOP_STATE.try_with(|hop| {
+        *hop.retry_at.lock().unwrap() = blocked_until;
+        hop.retry_eligible.store(true, std::sync::atomic::Ordering::SeqCst);
+    });
 }
 
 /// Provider label for events: the residency source, not a generic "native".
@@ -1190,6 +1193,7 @@ impl Router {
 
         let tracker = &self.inference_tracker;
         let max_tokens = request.max_tokens;
+        let expected_choices = request.extra.get("n").and_then(serde_json::Value::as_u64).unwrap_or(1).max(1);
         // (bonsai_decision, routing_class, slot record, result)
         // A review walks its own `review.fallback_chain`; only other traffic
         // gets the cloud chat chain as a local stand-in, and never a
@@ -1454,6 +1458,7 @@ impl Router {
                         Arc::clone(&self.routing_events),
                         event_id,
                         plan,
+                        expected_choices,
                     ),
                     None => resp,
                 };
@@ -2355,7 +2360,7 @@ impl Router {
         Err(anyhow::Error::new(CloudChatExhausted {
             hops,
             rate_limited,
-            // An open breaker stays open for its 60 s cooldown.
+            // Keep deadlines observed during the walk, even if they elapsed.
             retry_after_secs: retry_times.into_iter()
                 .map(|(provider, hint)| retry_seconds(self.health.retry_at(&provider).max(hint)).unwrap_or(30))
                 .min()
@@ -2468,6 +2473,19 @@ impl Router {
         // A tenant dialing on its own key pays the provider itself.
         let byo = tenant.as_ref().is_some_and(|t| t.provider_keys.contains_key(&record.id));
         let budget_event = self.budget_event(&record);
+        let tenant_cost = || {
+            let bytes = serde_json::to_vec(&request).map(|v| v.len()).unwrap_or(0);
+            // At least one byte per token; bound prompt plus maximum output.
+            crate::provider_budget::cost_of(
+                price,
+                bytes as u64,
+                u64::from(request.max_tokens.unwrap_or(crate::tenants::DEFAULT_MAX_OUTPUT_TOKENS)),
+            )
+        };
+        let tenant_already_dialed = |tenant: &crate::tenants::Scope| {
+            let hop = (record.id.clone(), dial_model.clone());
+            tenant.dialed_hops.lock().unwrap_or_else(|e| e.into_inner()).contains(&hop)
+        };
 
         let mut primary_error: Option<String> = None;
         let mut primary_transient = false;
@@ -2519,8 +2537,17 @@ impl Router {
                 record.id,
                 record.budget_mode.as_str()
             ));
-        } else if !self.health.is_healthy(&record.id) {
-            note_retry_eligible();
+        } else if let Some(deadline) = self.health.blocked_until(&record.id) {
+            if HOP_STATE.try_with(|_| ()).is_ok()
+                && tenant.as_ref().is_none_or(|tenant| {
+                    !tenant_already_dialed(tenant)
+                        && tenant.spend.can_reserve(&tenant.id, tenant_cost(), &tenant.budget)
+                })
+                && !(review_traffic() && self.is_triage_dial(&record, &dial_model))
+                && self.adapter_for(&record).await.is_ok()
+            {
+                note_retry_eligible(Some(deadline));
+            }
             warn!(provider = %record.id, "Provider circuit open, skipping");
             primary_error = Some(format!("provider `{}` circuit open", record.id));
             skipped_open_breaker = true;
@@ -2548,25 +2575,13 @@ impl Router {
         // The model this hop would actually dial, once per request: a
         // catalog change mid-walk cannot make two plan hops bill one model.
         if let (None, Some(tenant)) = (&primary_error, tenant.as_ref()) {
-            let hop = (record.id.clone(), dial_model.clone());
-            if tenant.dialed_hops.lock().unwrap_or_else(|e| e.into_inner()).contains(&hop) {
+            if tenant_already_dialed(tenant) {
                 primary_error = Some(format!("provider `{}` model `{}` was already dialed for this request", record.id, dial_model));
             }
         }
         if primary_error.is_none() {
             if let Some(tenant) = tenant.as_ref() {
-                let bytes = serde_json::to_vec(&request).map(|v| v.len()).unwrap_or(0);
-                // Prompt plus the most output it may bill: an upper bound
-                // that only upstream-reported usage brings down. A token is
-                // at least one byte, so the request's bytes bound its prompt
-                // tokens: a reported bill never exceeds what is held, and a
-                // settlement that fails to persist can only over-bill.
-                let cost = crate::provider_budget::cost_of(
-                    price,
-                    bytes as u64,
-                    u64::from(request.max_tokens.unwrap_or(crate::tenants::DEFAULT_MAX_OUTPUT_TOKENS)),
-                );
-                match tenant.spend.reserve(&tenant.id, cost, &tenant.budget) {
+                match tenant.spend.reserve(&tenant.id, tenant_cost(), &tenant.budget) {
                     Ok(reservation) => {
                         tenant.dialed.store(true, std::sync::atomic::Ordering::SeqCst);
                         tenant.dialed_hops.lock().unwrap_or_else(|e| e.into_inner()).push((record.id.clone(), dial_model.clone()));
@@ -3052,7 +3067,7 @@ impl Router {
         // A review stays a review on the peer (its own triage guard runs),
         // even when `subs` set the local role.
         let forwarded = record.lan_peer.then_some(if review { "review" } else { role });
-        note_retry_eligible();
+        note_retry_eligible(None);
         adapter.chat(request, forwarded).await
     }
 
@@ -5014,6 +5029,7 @@ fn wrap_with_budget_capture(
     events: Arc<RoutingEvents>,
     event_id: u64,
     plan: MeterPlan,
+    expected_choices: u64,
 ) -> ProviderResponse {
     match resp {
         ProviderResponse::Stream(stream) => {
@@ -5032,7 +5048,8 @@ fn wrap_with_budget_capture(
                 recorded: false,
                 settled: false,
                 done_seen: false,
-                finish_seen: false,
+                expected_choices,
+                finished_choices: std::collections::HashSet::new(),
                 eof: false,
             }))
         }
@@ -5061,7 +5078,8 @@ struct BudgetCaptureStream {
     /// a transport error after it still counts, a drop after it (the
     /// reviewer stops reading there) is a success.
     done_seen: bool,
-    finish_seen: bool,
+    expected_choices: u64,
+    finished_choices: std::collections::HashSet<u64>,
     eof: bool,
 }
 
@@ -5131,7 +5149,14 @@ impl BudgetCaptureStream {
                     for choice in choices {
                         match choice.get("finish_reason").and_then(serde_json::Value::as_str) {
                             Some("stop" | "length" | "tool_calls" | "function_call" | "content_filter") => {
-                                self.finish_seen = true;
+                                let index = match choice.get("index") {
+                                    None if self.expected_choices == 1 => Some(0),
+                                    Some(index) => index.as_u64(),
+                                    None => None,
+                                };
+                                if let Some(index) = index.filter(|&index| index < self.expected_choices) {
+                                    self.finished_choices.insert(index);
+                                }
                             }
                             Some("cancelled" | "canceled") => self.settle(false),
                             _ => {}
@@ -5227,7 +5252,8 @@ impl futures_util::Stream for BudgetCaptureStream {
             std::task::Poll::Ready(None) => {
                 this.eof = true;
                 this.observe_tail();
-                let truncated = !this.settled && !this.done_seen && !this.finish_seen;
+                let truncated = !this.settled && !this.done_seen
+                    && (this.finished_choices.len() as u64) < this.expected_choices;
                 this.settle(!truncated);
                 this.record();
                 if truncated {
@@ -5741,6 +5767,10 @@ mod tests {
     use super::*;
 
     fn metered(health: &Arc<HealthTracker>, items: Vec<anyhow::Result<bytes::Bytes>>) -> crate::provider::SseStream {
+        metered_choices(health, items, 1)
+    }
+
+    fn metered_choices(health: &Arc<HealthTracker>, items: Vec<anyhow::Result<bytes::Bytes>>, count: u64) -> crate::provider::SseStream {
         let plan = MeterPlan {
             provider_id: "p".into(),
             health_id: "p".into(),
@@ -5758,6 +5788,7 @@ mod tests {
             Arc::new(RoutingEvents::new()),
             0,
             plan,
+            count,
         ) {
             ProviderResponse::Stream(stream) => stream,
         }
@@ -5794,6 +5825,19 @@ mod tests {
             assert!(stream.next().await.is_none());
         }
         assert!(!health.is_healthy("p"), "three truncated answers open the breaker");
+    }
+
+    #[tokio::test]
+    async fn clean_eof_requires_a_finish_for_each_requested_choice() {
+        let health = Arc::new(HealthTracker::new());
+        let first = Bytes::from_static(b"data: {\"choices\":[{\"index\":0,\"finish_reason\":\"stop\"},{\"index\":1,\"delta\":{\"content\":\"partial\"}}]}\n\n");
+        let repeated = Bytes::from_static(b"data: {\"choices\":[{\"index\":0,\"finish_reason\":\"stop\"},{\"index\":2,\"finish_reason\":\"stop\"}]}\n\n");
+        let last = Bytes::from_static(b"data: {\"choices\":[{\"index\":1,\"finish_reason\":\"stop\"}]}\n\n");
+        let truncated = metered_choices(&health, vec![Ok(first.clone()), Ok(repeated)], 2).collect::<Vec<_>>().await;
+        assert!(truncated.last().unwrap().is_err());
+        let finished = metered_choices(&health, vec![Ok(first), Ok(last)], 2).collect::<Vec<_>>().await;
+        assert_eq!(finished.len(), 2);
+        assert!(finished.iter().all(Result::is_ok));
     }
 
     #[tokio::test]

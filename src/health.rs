@@ -41,27 +41,30 @@ impl HealthTracker {
     }
 
     pub fn is_healthy(&self, provider_id: &str) -> bool {
+        self.blocked_until(provider_id).is_none()
+    }
+
+    pub(crate) fn blocked_until(&self, provider_id: &str) -> Option<Instant> {
         let provider_id = &crate::tenants::health_key(provider_id);
         let mut states = self.states.lock().unwrap();
         let state = states.entry(provider_id.to_string()).or_insert(HealthState::Healthy);
 
         match state {
-            HealthState::Healthy => true,
-            HealthState::Degraded(_, _) => true,
+            HealthState::Healthy | HealthState::Degraded(_, _) => None,
             HealthState::Broken(broken_at) => {
                 if broken_at.elapsed() > COOLDOWN_PERIOD {
                     *state = HealthState::Healthy;
-                    true
+                    None
                 } else {
-                    false
+                    Some(*broken_at + COOLDOWN_PERIOD)
                 }
             }
             HealthState::CoolingDown(until) => {
                 if Instant::now() >= *until {
                     *state = HealthState::Healthy;
-                    true
+                    None
                 } else {
-                    false
+                    Some(*until)
                 }
             }
         }

@@ -192,6 +192,9 @@ impl MockFleet {
                                     } else if path.contains("/http402") {
                                         (402, error_body("Insufficient credit balance; private synthetic canary br-test-secret-123", "billing_error"))
                                     } else if path.contains("/retry90") || path.contains("/retry120") {
+                                        if path.contains("/retry90delayed") {
+                                            tokio::time::sleep(std::time::Duration::from_millis(1200)).await;
+                                        }
                                         (429, error_body("Too many requests", "rate_limit_error"))
                                     } else if path.contains("/modelthrottle") && body["model"] == "throttled" {
                                         (429, error_body("Too many requests for this model", "rate_limit_error"))
@@ -4042,6 +4045,40 @@ async fn retry_after_excludes_budget_ineligible_routes() {
     assert_eq!(exhausted.retry_after_secs, 90, "{exhausted}");
     assert!(exhausted.hops[1].1.contains("monthly budget"), "{exhausted}");
     assert_eq!(fleet.calls().len(), 1, "the capped route is not dialed");
+}
+
+#[tokio::test]
+async fn retry_after_only_counts_dialable_breaker_skips_even_if_the_deadline_elapsed() {
+    isolate_user_state();
+    let fleet = MockFleet::start().await;
+    let mut missing = record("missing", format!("{}/deep/v1", fleet.url));
+    missing.credential_id = Some("missing-retry-credential".into());
+    let available = record("available", format!("{}/deep/v1", fleet.url));
+    let health = Arc::new(HealthTracker::new());
+    let providers = Arc::new(ProviderStore::in_memory_with(vec![
+        missing,
+        available,
+        record("retry90", format!("{}/retry90delayed/v1", fleet.url)),
+    ]));
+    set_local_base(Some(format!("{}/down/v1", fleet.url)));
+    let mut router = build_router(
+        &fleet.url, Arc::new(RoleCardStore::memory(Default::default())),
+        Arc::clone(&health), providers,
+    );
+    set_local_base(None);
+    router.install_cloud_chat(brainrouter::config::CloudChatConfig {
+        fallback_chain: vec!["cloud/retry90/model-b".into()],
+        local_fallback: false,
+        ..Default::default()
+    });
+    for (provider, expected) in [("missing", 90), ("available", 0)] {
+        health.trip(provider, std::time::Duration::from_secs(1));
+        let error = proxy_chat(&router, &format!("cloud/{provider}/model-a")).await.err().expect("no route served");
+        let exhausted = error.downcast_ref::<brainrouter::router::CloudChatExhausted>().unwrap();
+        assert_eq!(exhausted.retry_after_secs, expected, "{exhausted}");
+        assert!(exhausted.hops[0].1.contains("circuit open"), "{exhausted}");
+    }
+    assert_eq!(fleet.calls().len(), 2, "breaker-skipped routes were not dialed");
 }
 
 #[tokio::test]

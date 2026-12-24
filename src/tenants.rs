@@ -381,6 +381,17 @@ impl TenantSpend {
         window_spend(&ledger, tenant, window_days)
     }
 
+    pub(crate) fn can_reserve(&self, tenant: &str, usd: f64, budget: &Budget) -> bool {
+        let ledger = self.ledger.lock().unwrap_or_else(|e| e.into_inner());
+        !self.dirty.load(std::sync::atomic::Ordering::SeqCst)
+            && Self::fits_budget(&ledger, tenant, usd, budget)
+    }
+
+    fn fits_budget(ledger: &SpendLedger, tenant: &str, usd: f64, budget: &Budget) -> bool {
+        let spent = window_spend(ledger, tenant, budget.window_days);
+        spent < budget.limit_usd && spent + usd <= budget.limit_usd
+    }
+
     /// Hold `usd` against the tenant before a dial: refused at the hard stop,
     /// and on disk (or rolled back) before it returns, under one lock.
     pub fn reserve(&self, tenant: &str, usd: f64, budget: &Budget) -> Result<Reservation, Refusal> {
@@ -391,8 +402,7 @@ impl TenantSpend {
         }
         let reservation = Reservation { day: day(0), usd: if usd.is_finite() && usd > 0.0 { usd } else { 0.0 } };
         // At the stop nothing dials, and the reservation must fit what is left.
-        let spent = window_spend(&ledger, tenant, budget.window_days);
-        if spent >= budget.limit_usd || spent + reservation.usd > budget.limit_usd {
+        if !Self::fits_budget(&ledger, tenant, reservation.usd, budget) {
             return Err(Refusal::BudgetExhausted);
         }
         if reservation.usd == 0.0 {
