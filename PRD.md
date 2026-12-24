@@ -485,6 +485,7 @@ Thin client for core management, roles, and reviews. `--socket <path>` selects t
 | `COOLDOWN_PERIOD` | `60s` | Circuit breaker cooldown before retry |
 | `STREAM_STALL_TIMEOUT` | `180s` | Maximum time between SSE chunks before timeout |
 | `TTFT_TIMEOUT` / deferred routing wait | `600s` | Provider/routing wait budget; not a promised first-output latency |
+| Cloud first-output grace after headers | `30s` (non-LAN, non-Manifest) | Role frames and upstream keepalives do not extend the deadline |
 | `MAX_EVENTS` | `500` | Maximum routing events kept in memory for dashboard feed |
 | `CLASSIFY_MAX_TOKENS` | `10` | Maximum tokens for Bonsai classification response |
 | `USER_MSG_TRUNCATE` | `800 chars` | Truncation limit for user message sent to classifier |

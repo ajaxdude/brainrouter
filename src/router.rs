@@ -4440,22 +4440,40 @@ async fn peek_cloud_stream(
     // Normalized copy for inspection; the raw chunks are what is forwarded.
     let mut buffered = Vec::new();
     let mut normalizer = SseNormalizer::default();
+    let mut complete = 0;
+    let mut metadata = ManifestMetadata::default();
+    let no_output = || ManifestPeek::Failed(anyhow!(
+        "Provider stream sent no output within {}s",
+        first_output.as_secs()
+    ));
     loop {
+        if tokio::time::Instant::now() >= deadline {
+            return no_output();
+        }
         let chunk = match tokio::time::timeout_at(deadline, stream.next()).await {
             Ok(Some(Ok(chunk))) => chunk,
             Ok(Some(Err(error))) => return ManifestPeek::Failed(error),
             Ok(None) => break,
-            Err(_) => {
-                return ManifestPeek::Failed(anyhow!(
-                    "Provider stream sent no output within {}s",
-                    first_output.as_secs()
-                ));
-            }
+            Err(_) => return no_output(),
         };
 
+        if chunk.is_empty() {
+            continue;
+        }
+        // Only newly appended bytes can complete an event; the first LF of a
+        // separator may have arrived in the previous chunk.
+        let scan_from = buffered.len().saturating_sub(1).max(complete);
         normalizer.push(&chunk, &mut buffered);
         chunks.push(chunk);
-        let metadata = extract_manifest_metadata(&buffered[..complete_frames_len(&buffered)], true);
+        let newly_complete = complete_frames_len(&buffered[scan_from..]);
+        if newly_complete > 0 {
+            let end = scan_from + newly_complete;
+            inspect_manifest_metadata(&mut metadata, &buffered[complete..end], true);
+            complete = end;
+        }
+        if tokio::time::Instant::now() >= deadline {
+            return no_output();
+        }
         if let Some(error) = metadata.error(is_manifest) {
             return ManifestPeek::PseudoError(error);
         }
@@ -4466,7 +4484,7 @@ async fn peek_cloud_stream(
             ));
         }
         if metadata.done && !metadata.output {
-            let usage = final_usage(&String::from_utf8_lossy(&buffered[..complete_frames_len(&buffered)]));
+            let usage = final_usage(&String::from_utf8_lossy(&buffered[..complete]));
             return ManifestPeek::Failed(anyhow::Error::new(EmptyFinish { usage }));
         }
         if metadata.output {
@@ -4481,8 +4499,9 @@ async fn peek_cloud_stream(
 
     // The stream ended inside the peek. An unterminated last frame counts
     // only if it is a valid event.
-    let complete = complete_frames_len(&buffered);
-    let mut metadata = extract_manifest_metadata(&buffered[..complete], true);
+    if tokio::time::Instant::now() >= deadline {
+        return no_output();
+    }
     let tail = extract_manifest_metadata(&buffered[complete..], false);
     metadata.output |= tail.output;
     metadata.done |= tail.done;
@@ -4928,8 +4947,13 @@ pub(crate) fn parse_sse_events(text: &str) -> Vec<SseEvent> {
 /// `lenient`: data that is not JSON counts as output (complete frames of an
 /// unknown format are forwarded); strict mode ignores it (a truncated frame).
 fn extract_manifest_metadata(bytes: &[u8], lenient: bool) -> ManifestMetadata {
-    let text = String::from_utf8_lossy(bytes);
     let mut metadata = ManifestMetadata::default();
+    inspect_manifest_metadata(&mut metadata, bytes, lenient);
+    metadata
+}
+
+fn inspect_manifest_metadata(metadata: &mut ManifestMetadata, bytes: &[u8], lenient: bool) {
+    let text = String::from_utf8_lossy(bytes);
     for event in parse_sse_events(&text) {
         if let Some(error) = event.error() {
             // In order: an error after the first output (or a filter's
@@ -4969,7 +4993,6 @@ fn extract_manifest_metadata(bytes: &[u8], lenient: bool) -> ManifestMetadata {
             }
         }
     }
-    metadata
 }
 
 
@@ -6059,6 +6082,30 @@ mod tests {
             ManifestPeek::Failed(_)
         ));
         assert!(started.elapsed() < Duration::from_secs(2));
+    }
+
+    #[tokio::test]
+    async fn a_ready_chunk_does_not_override_an_expired_first_output_budget() {
+        let output = Bytes::from_static(b"data: {\"choices\":[{\"delta\":{\"content\":\"late\"}}]}\n\n");
+        let stream = Box::pin(fstream::iter([Ok(output)]));
+        assert!(matches!(
+            peek_cloud_stream(stream, false, Duration::ZERO).await,
+            ManifestPeek::Failed(_)
+        ));
+    }
+
+    #[tokio::test]
+    async fn a_fragmented_peek_keeps_the_original_bytes_and_serving_model() {
+        let wire = b"data: {\"model\":\"echo\",\"choices\":[{\"delta\":{\"role\":\"assistant\"}}]}\r\n\r\n: ping\r\n\r\ndata: {\"model\":\"served\",\"choices\":[{\"delta\":{\"content\":\"ok\"}}]}\r\n\r\n";
+        let chunks: Vec<_> = wire.iter().map(|byte| Ok(Bytes::copy_from_slice(&[*byte]))).collect();
+        let ManifestPeek::Accepted { stream, model } =
+            peek_cloud_stream(Box::pin(fstream::iter(chunks)), false, TTFT_TIMEOUT).await
+        else {
+            panic!("the answer should be accepted");
+        };
+        assert_eq!(model.as_deref(), Some("served"));
+        let actual: Vec<_> = stream.flat_map(|chunk| fstream::iter(chunk.unwrap().to_vec())).collect().await;
+        assert_eq!(actual, wire);
     }
 
     #[tokio::test]
